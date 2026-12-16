@@ -1,6 +1,6 @@
 'use client';
 
-import { Home, Calendar, TrendingUp, Clock } from 'lucide-react';
+import { Home, Calendar, TrendingUp, Clock, Wallet, Lock, AlertTriangle } from 'lucide-react';
 import type { DashboardSummary } from '@/hooks/useHostDashboard';
 
 interface Props {
@@ -45,6 +45,44 @@ export default function DashboardSummaryCards({ summary }: Props) {
       description: `Gross: ${summary.total_revenue.toLocaleString()} USDC (after 5% fee)`,
       color: 'text-purple-600 bg-purple-50 dark:bg-purple-950 dark:text-purple-400',
     },
+    // ── Ledger-derived balance cards (Feature 4) ──────────────────────────────
+    // available_balance = net − paid_out − disputed. Only funds eligible for
+    // payout under policy. Shown separately from pending/disputed so the host
+    // is never misled about what they can withdraw.
+    {
+      label: 'Available Balance',
+      value:
+        summary.available_balance != null
+          ? `${summary.available_balance.toLocaleString()} USDC`
+          : '—',
+      icon: <Wallet size={22} />,
+      description: 'Settled funds eligible for payout',
+      color: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950 dark:text-emerald-400',
+    },
+    // pending_payout = reserved funds from Pending bookings still in escrow.
+    // Not withdrawable until the booking settles.
+    {
+      label: 'Pending (Escrow)',
+      value:
+        summary.pending_payout != null
+          ? `${summary.pending_payout.toLocaleString()} USDC`
+          : '—',
+      icon: <Lock size={22} />,
+      description: 'Reserved in escrow — not yet withdrawable',
+      color: 'text-yellow-600 bg-yellow-50 dark:bg-yellow-950 dark:text-yellow-400',
+    },
+    // disputed_balance = funds held on Disputed bookings.
+    // Not withdrawable while a dispute is open.
+    {
+      label: 'Disputed (Hold)',
+      value:
+        summary.disputed_balance != null
+          ? `${summary.disputed_balance.toLocaleString()} USDC`
+          : '—',
+      icon: <AlertTriangle size={22} />,
+      description: 'Held on disputed bookings — not withdrawable',
+      color: 'text-red-600 bg-red-50 dark:bg-red-950 dark:text-red-400',
+    },
   ];
 
   return (
@@ -62,7 +100,9 @@ export default function DashboardSummaryCards({ summary }: Props) {
             <p className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-white mt-0.5 break-words">
               {card.value}
             </p>
-            <p className="text-xs text-gray-400 dark:text-gray-500 mt-1 break-words">{card.description}</p>
+            <p className="text-xs text-gray-400 dark:text-gray-500 mt-1 break-words">
+              {card.description}
+            </p>
           </div>
         </div>
       ))}
