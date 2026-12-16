@@ -71,7 +71,8 @@ export type NotificationType =
   | 'dispute_decision_recorded'
   | 'dispute_settlement_pending'
   | 'dispute_settlement_completed'
-  | 'dispute_settlement_failed';
+  | 'dispute_settlement_failed'
+  | 'property_updated';
 
 /** Coarse bucket used for filtering the notification list. */
 export type NotificationCategory =
@@ -199,6 +200,7 @@ const EMAIL_TEMPLATES: Partial<Record<NotificationType, string>> = {
   system_alert: 'System Alert',
   report_created: 'New Report Submitted',
   message_received: 'New Message',
+  property_updated: 'Property Update — Action May Be Required',
 };
 
 const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
@@ -229,6 +231,7 @@ const VALID_NOTIFICATION_TYPES: ReadonlyArray<NotificationType> = [
   'dispute_settlement_pending',
   'dispute_settlement_completed',
   'dispute_settlement_failed',
+  'property_updated',
 ];
 
 /**

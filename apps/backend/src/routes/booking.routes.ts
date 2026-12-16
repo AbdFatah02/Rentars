@@ -14,6 +14,7 @@ import {
   getBookingStatusHistory,
   getCalendarFeedToken,
   getDisputeTimeline,
+  getIdempotencyStatus,
   getRefundPreviewHandler,
   getRefundStatusHandler,
   rotateCalendarFeedToken,
@@ -60,6 +61,11 @@ router.get('/', authenticate, validatePagination, listUserBookings);
 // GET /api/v1/bookings/calendar-feed-token — get (or create) the user's calendar feed token
 // Must be registered BEFORE /:id to avoid being swallowed by the param route.
 router.get('/calendar-feed-token', authenticate, getCalendarFeedToken);
+
+// GET /api/v1/bookings/idempotency-status
+// Reconnect-safe status lookup: returns whether the server committed a booking
+// for the given Idempotency-Key header.  Must be before /:id.
+router.get('/idempotency-status', authenticate, getIdempotencyStatus);
 
 // POST /api/v1/bookings/calendar-feed-token/rotate — revoke old token, issue new one
 router.post('/calendar-feed-token/rotate', authenticate, rotateCalendarFeedToken);

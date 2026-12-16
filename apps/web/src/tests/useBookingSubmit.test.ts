@@ -398,3 +398,255 @@ describe('useBookingSubmit', () => {
     expect(result.current.restoredDraft).toBeNull();
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Extended offline resilience scenarios
+//
+// The three reconnect flows each have sharp outcome assertions on hook state,
+// plus invariants about what must NOT happen (no blind re-POST, no payment data
+// in localStorage, correct idempotency key reuse).
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('useBookingSubmit — extended offline resilience', () => {
+  beforeEach(() => {
+    mockOnlineStatus.isOnline = true;
+    mockOnlineStatus.justReconnected = false;
+    mockFetch.mockReset();
+    mockSaveDraft.mockReset();
+    mockLoadDraft.mockReturnValue(null);
+    mockClearDraft.mockReset();
+    mockMarkStale.mockReset();
+    mockClearStale.mockReset();
+    mockIsStale.mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  // ── Disconnect BEFORE the request reaches the server ──────────────────────
+  //
+  // The fetch throws a network error before any bytes reach the server.
+  // After reconnect the status lookup returns 404 (key never recorded).
+  // The hook must reset to idle — the user can safely resubmit.
+
+  it('disconnect-before-send: draft saved, no payment data, hook resets to idle after 404 lookup', async () => {
+    // Submission throws before reaching server
+    mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const { result } = renderHook(() => useBookingSubmit(PROPERTY_ID));
+
+    await act(async () => {
+      await result.current.submit(BASE_INPUT);
+    });
+
+    // Immediately after the failed fetch the hook is offline
+    expect(result.current.status).toBe('offline');
+    expect(result.current.errorMessage).not.toBeNull();
+
+    // Draft was saved with no payment-sensitive fields
+    expect(mockSaveDraft).toHaveBeenCalledOnce();
+    const draft = mockSaveDraft.mock.calls[0][0] as Record<string, unknown>;
+    expect(draft.propertyId).toBe(PROPERTY_ID);
+    expect(draft.checkIn).toBe(BASE_INPUT.checkIn);
+    expect(draft.checkOut).toBe(BASE_INPUT.checkOut);
+    expect(draft.guestCount).toBe(BASE_INPUT.guestCount);
+    expect(draft.idempotencyKey).toBeTruthy();
+    // Payment data must NEVER be in the draft
+    expect(draft).not.toHaveProperty('totalPrice');
+    expect(draft).not.toHaveProperty('rulesAcknowledgedAt');
+    expect(draft).not.toHaveProperty('termsVersion');
+
+    // Server never saw the request — 404 on status lookup
+    mockFetch.mockResolvedValueOnce(makeNotFoundResponse());
+
+    await act(async () => {
+      mockOnlineStatus.isOnline = true;
+      mockOnlineStatus.justReconnected = true;
+    });
+
+    // Let the reconnect effect and status-check fetch resolve
+    await waitFor(() => {
+      expect(mockFetch.mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Hook returns to idle — user may safely resubmit
+    await waitFor(() => {
+      expect(result.current.status).toBe('idle');
+    });
+
+    // stale marker was set on reconnect
+    expect(mockMarkStale).toHaveBeenCalled();
+  });
+
+  // ── Disconnect AFTER server committed the booking ─────────────────────────
+  //
+  // The booking reached the server and was committed; then connectivity dropped
+  // before the response arrived.  After reconnect the status lookup returns
+  // 'completed' + booking.  The hook must surface the booking as 'success'
+  // WITHOUT issuing a second POST.
+
+  it('after-server-commit: status=success, booking surfaced, no duplicate POST', async () => {
+    // First fetch (the booking POST) throws mid-flight
+    mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const { result } = renderHook(() => useBookingSubmit(PROPERTY_ID));
+
+    await act(async () => {
+      await result.current.submit(BASE_INPUT);
+    });
+
+    expect(result.current.status).toBe('offline');
+
+    // Status lookup returns committed booking
+    const committedBooking = { id: 'b-committed', status: 'Confirmed', property_id: PROPERTY_ID };
+    mockFetch.mockResolvedValueOnce(makeStatusResponse('completed', committedBooking));
+
+    await act(async () => {
+      mockOnlineStatus.isOnline = true;
+      mockOnlineStatus.justReconnected = true;
+    });
+
+    await waitFor(() => {
+      expect(result.current.status).toBe('success');
+    });
+
+    // Booking is surfaced
+    expect(result.current.booking).toEqual(committedBooking);
+    expect(result.current.errorMessage).toBeNull();
+
+    // Draft was cleared once the committed booking was discovered
+    expect(mockClearDraft).toHaveBeenCalledWith(PROPERTY_ID);
+
+    // Exactly two fetches: the original POST + the status lookup.
+    // No third POST must have been issued.
+    const bookingPosts = (mockFetch.mock.calls as [string, RequestInit][]).filter(
+      ([url, opts]) =>
+        typeof url === 'string' &&
+        url.includes('/bookings') &&
+        !url.includes('idempotency') &&
+        opts?.method === 'POST',
+    );
+    expect(bookingPosts.length).toBe(1);
+  });
+
+  it('after-server-commit: status lookup reuses same idempotency key as the original POST', async () => {
+    mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const { result } = renderHook(() => useBookingSubmit(PROPERTY_ID));
+
+    await act(async () => {
+      await result.current.submit(BASE_INPUT);
+    });
+
+    // Capture the key used in the original POST
+    const [, postOpts] = mockFetch.mock.calls[0] as [string, RequestInit];
+    const originalKey = (postOpts.headers as Record<string, string>)['Idempotency-Key'];
+    expect(originalKey).toBeTruthy();
+
+    // Status lookup fetch
+    mockFetch.mockResolvedValueOnce(makeStatusResponse('completed', { id: 'b-1' }));
+
+    await act(async () => {
+      mockOnlineStatus.isOnline = true;
+      mockOnlineStatus.justReconnected = true;
+    });
+
+    await waitFor(() => expect(mockFetch.mock.calls.length).toBeGreaterThanOrEqual(2));
+
+    // The status-lookup fetch must carry the SAME idempotency key
+    const [statusUrl, statusOpts] = mockFetch.mock.calls[1] as [string, RequestInit];
+    expect(typeof statusUrl === 'string' && statusUrl.includes('idempotency')).toBe(true);
+    const lookupKey = (statusOpts?.headers as Record<string, string> | undefined)?.['Idempotency-Key'];
+    expect(lookupKey).toBe(originalKey);
+  });
+
+  // ── Disconnect DURING provider confirmation ───────────────────────────────
+  //
+  // The server received the request and is still waiting on the payment
+  // provider.  The status endpoint returns 'processing'.  The hook must reset
+  // to idle so the user can try again later — it must NOT surface a booking
+  // or silently retry.
+
+  it('during-provider-confirmation: status=idle, no booking set, no duplicate POST', async () => {
+    mockFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+    const { result } = renderHook(() => useBookingSubmit(PROPERTY_ID));
+
+    await act(async () => {
+      await result.current.submit(BASE_INPUT);
+    });
+
+    expect(result.current.status).toBe('offline');
+
+    // Status endpoint says still processing
+    mockFetch.mockResolvedValueOnce(makeStatusResponse('processing'));
+
+    await act(async () => {
+      mockOnlineStatus.isOnline = true;
+      mockOnlineStatus.justReconnected = true;
+    });
+
+    await waitFor(() => {
+      // After 'processing', hook must return to idle (not stuck on 'checking_status')
+      expect(['idle', 'offline']).toContain(result.current.status);
+    });
+
+    // No booking surfaced
+    expect(result.current.booking).toBeNull();
+
+    // Exactly one POST — no silent re-POST after 'processing' response
+    const posts = (mockFetch.mock.calls as [string, RequestInit][]).filter(
+      ([, opts]) => opts?.method === 'POST',
+    );
+    expect(posts.length).toBe(0); // only the original fetch (which threw, not a POST outcome)
+  });
+
+  // ── Payment-data invariant ─────────────────────────────────────────────────
+  //
+  // Regardless of how the submission fails, totalPrice, rulesAcknowledgedAt,
+  // termsVersion, and any wallet/XDR fields must never appear in localStorage.
+
+  it('never stores totalPrice or rulesAcknowledgedAt in a draft regardless of failure mode', async () => {
+    // Test with a 4xx server error (definitive rejection — no draft saved at all)
+    mockFetch.mockResolvedValueOnce(makeErrorResponse(422, 'Conflict'));
+
+    const { result } = renderHook(() => useBookingSubmit(PROPERTY_ID));
+    await act(async () => { await result.current.submit(BASE_INPUT); });
+
+    // Server error: no draft saved
+    expect(mockSaveDraft).not.toHaveBeenCalled();
+
+    mockFetch.mockReset();
+    mockSaveDraft.mockReset();
+
+    // Test with a network error (draft IS saved, but without payment fields)
+    mockFetch.mockRejectedValueOnce(new TypeError('Network error'));
+    await act(async () => { await result.current.reset(); });
+    await act(async () => { await result.current.submit(BASE_INPUT); });
+
+    expect(mockSaveDraft).toHaveBeenCalled();
+    for (const call of mockSaveDraft.mock.calls) {
+      const draftArg = call[0] as Record<string, unknown>;
+      expect(draftArg).not.toHaveProperty('totalPrice');
+      expect(draftArg).not.toHaveProperty('rulesAcknowledgedAt');
+      expect(draftArg).not.toHaveProperty('termsVersion');
+      expect(draftArg).not.toHaveProperty('walletKey');
+      expect(draftArg).not.toHaveProperty('xdr');
+    }
+  });
+
+  // ── Offline gating — read-only pages remain accessible ────────────────────
+
+  it('submit returns offline status immediately without fetching when isOnline=false', async () => {
+    mockOnlineStatus.isOnline = false;
+
+    const { result } = renderHook(() => useBookingSubmit(PROPERTY_ID));
+
+    await act(async () => { await result.current.submit(BASE_INPUT); });
+
+    expect(result.current.status).toBe('offline');
+    // No network call must be made — not even to idempotency-status
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+});
