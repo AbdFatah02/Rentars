@@ -169,6 +169,255 @@ async function isReviewTxConfirmed(txHash: string, network: string): Promise<boo
   return status === 'confirmed';
 }
 
+// ─── Review eligibility ───────────────────────────────────────────────────────
+
+/** Which party a review is directed at. */
+export type ReviewTargetRole = 'host' | 'guest';
+
+/** Machine-readable reasons a review cannot be submitted. */
+export type ReviewIneligibleReason =
+  | 'booking_not_found'
+  | 'not_a_participant'
+  | 'booking_not_completed'
+  | 'booking_cancelled'
+  | 'booking_disputed'
+  | 'policy_window_not_elapsed'
+  | 'invalid_target'
+  | 'property_mismatch'
+  | 'already_reviewed';
+
+/** Result of the server-side eligibility query. */
+export interface ReviewEligibility {
+  eligible: boolean;
+  reason?: ReviewIneligibleReason;
+  message?: string;
+  bookingId: string;
+  reviewerId: string;
+  targetId?: string;
+  propertyId?: string;
+  targetRole?: ReviewTargetRole;
+  /** ISO timestamp when the review window opens (checkout + policy window). */
+  availableAt?: string;
+  /** Existing review id when the relationship has already been reviewed. */
+  existingReviewId?: string;
+}
+
+/** Minimum time after checkout before a review may be submitted (hours). */
+const REVIEW_POLICY_WINDOW_HOURS = Number(process.env.REVIEW_POLICY_WINDOW_HOURS ?? 0);
+
+/** Terminal booking statuses that permit a review. */
+const REVIEWABLE_BOOKING_STATUSES = new Set(['Completed']);
+
+interface EligibilityBookingRow {
+  id: string;
+  status: string;
+  check_out: string | null;
+  property_id: string | null;
+  tenant_id: string | null;
+  host_id: string | null;
+  owner_id?: string | null;
+}
+
+/**
+ * Derive review eligibility from the booking record.
+ *
+ * The booking is the single source of truth: the reviewer must be a verified
+ * participant (guest or host), the booking must be in a terminal completed
+ * state, the checkout/policy window must have elapsed, and the target must be
+ * the counterparty of the booking. Request-supplied target/property values are
+ * never trusted — they are validated against the booking.
+ */
+export async function getReviewEligibility(
+  bookingId: string,
+  reviewerId: string,
+  requestedTargetId?: string,
+  requestedPropertyId?: string,
+): Promise<ServiceResponse<ReviewEligibility>> {
+  const { data: booking, error: bookingError } = await supabase
+    .from('bookings')
+    .select('id, status, check_out, property_id, tenant_id, host_id')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (bookingError || !booking) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_not_found',
+        message: 'Booking not found',
+        bookingId,
+        reviewerId,
+      },
+    };
+  }
+
+  const b = booking as EligibilityBookingRow;
+
+  // ── Participant check ───────────────────────────────────────────────────────
+  const isGuest = b.tenant_id === reviewerId;
+  const isHost = b.host_id === reviewerId;
+  if (!isGuest && !isHost) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'not_a_participant',
+        message: 'You are not a participant in this booking',
+        bookingId,
+        reviewerId,
+      },
+    };
+  }
+
+  const targetRole: ReviewTargetRole = isGuest ? 'host' : 'guest';
+  const derivedTargetId = isGuest ? b.host_id : b.tenant_id;
+
+  // ── Terminal status check ───────────────────────────────────────────────────
+  if (b.status === 'Cancelled') {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_cancelled',
+        message: 'Cannot review a cancelled booking',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+  if (b.status === 'Disputed') {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_disputed',
+        message: 'Cannot review a disputed booking',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+  if (!REVIEWABLE_BOOKING_STATUSES.has(b.status)) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_not_completed',
+        message: 'Can only review after the stay is completed',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+
+  // ── Policy window check ─────────────────────────────────────────────────────
+  if (b.check_out) {
+    const availableAt = new Date(
+      new Date(b.check_out).getTime() + REVIEW_POLICY_WINDOW_HOURS * 3_600_000,
+    );
+    if (availableAt.getTime() > Date.now()) {
+      return {
+        success: true,
+        data: {
+          eligible: false,
+          reason: 'policy_window_not_elapsed',
+          message: 'Cannot review before the checkout date has passed',
+          bookingId,
+          reviewerId,
+          targetRole,
+          availableAt: availableAt.toISOString(),
+        },
+      };
+    }
+  }
+
+  // ── Target relationship check ───────────────────────────────────────────────
+  if (!derivedTargetId) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'invalid_target',
+        message: 'The booking has no counterparty to review',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+  if (requestedTargetId && requestedTargetId !== derivedTargetId) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'invalid_target',
+        message: 'Review target does not match the booking counterparty',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+
+  // ── Property binding check ──────────────────────────────────────────────────
+  if (requestedPropertyId && b.property_id && requestedPropertyId !== b.property_id) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'property_mismatch',
+        message: 'Property does not match the reviewed booking',
+        bookingId,
+        reviewerId,
+        targetRole,
+        propertyId: b.property_id,
+      },
+    };
+  }
+
+  // ── One review per eligible relationship ────────────────────────────────────
+  const { data: existing } = await supabase
+    .from('reviews')
+    .select('id')
+    .eq('booking_id', bookingId)
+    .eq('reviewer_id', reviewerId)
+    .eq('target_id', derivedTargetId)
+    .maybeSingle();
+
+  if (existing) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'already_reviewed',
+        message: 'You have already reviewed this booking',
+        bookingId,
+        reviewerId,
+        targetId: derivedTargetId,
+        propertyId: b.property_id ?? undefined,
+        targetRole,
+        existingReviewId: (existing as { id: string }).id,
+      },
+    };
+  }
+
+  return {
+    success: true,
+    data: {
+      eligible: true,
+      bookingId,
+      reviewerId,
+      targetId: derivedTargetId,
+      propertyId: b.property_id ?? undefined,
+      targetRole,
+    },
+  };
+}
+
 export async function submitReview(
   bookingId: string,
   reviewerId: string,
@@ -190,48 +439,24 @@ export async function submitReview(
     return { success: false, error: 'Comment is required' };
   }
 
-  // Verify booking belongs to reviewer
-  const { data: booking, error: bookingError } = await supabase
-    .from('bookings')
-    .select('id, status, check_out')
-    .eq('id', bookingId)
-    .eq('tenant_id', reviewerId)
-    .single();
-
-  if (bookingError || !booking) {
-    return { success: false, error: 'Booking not found or not owned by reviewer' };
+  // ── Server-side eligibility (derived from the booking, never the request) ───
+  const eligibilityResponse = await getReviewEligibility(
+    bookingId,
+    reviewerId,
+    targetId,
+    propertyId,
+  );
+  if (!eligibilityResponse.success || !eligibilityResponse.data) {
+    return { success: false, error: eligibilityResponse.error ?? 'Unable to verify review eligibility' };
   }
 
-  const b = booking as { id: string; status: string; check_out: string };
-
-  if (b.status === 'Cancelled') {
-    return { success: false, error: 'Cannot review a cancelled booking' };
-  }
-  if (b.status === 'Disputed') {
-    return { success: false, error: 'Cannot review a disputed booking' };
-  }
-  if (b.status !== 'Completed') {
-    return { success: false, error: 'Can only review after the stay is completed' };
-  }
-  if (new Date(b.check_out) >= new Date()) {
-    return { success: false, error: 'Cannot review before the checkout date has passed' };
+  const eligibility = eligibilityResponse.data;
+  if (!eligibility.eligible) {
+    return { success: false, error: eligibility.message ?? 'You are not eligible to review this booking' };
   }
 
-  // ── Bind the review to the completed booking's property ─────────────────────
-  // The booking is the source of truth for which property was actually stayed
-  // at; a caller-supplied propertyId that disagrees is rejected so an on-chain
-  // reference can never point at the wrong property.
-  const { data: bookingProperty } = await supabase
-    .from('bookings')
-    .select('property_id')
-    .eq('id', bookingId)
-    .single();
-
-  const bookingPropertyId = (bookingProperty as { property_id?: string } | null)?.property_id;
-  if (propertyId && bookingPropertyId && propertyId !== bookingPropertyId) {
-    return { success: false, error: 'Property does not match the reviewed booking' };
-  }
-  const resolvedPropertyId = bookingPropertyId ?? propertyId;
+  const resolvedTargetId = eligibility.targetId ?? targetId;
+  const resolvedPropertyId = eligibility.propertyId ?? propertyId;
 
   // ── Prepare the on-chain commitment (privacy-safe) ──────────────────────────
   // The commitment is persisted BEFORE the contract call so a crash mid-call
@@ -249,7 +474,7 @@ export async function submitReview(
     .insert({
       booking_id: bookingId,
       reviewer_id: reviewerId,
-      target_id: targetId,
+      target_id: resolvedTargetId,
       property_id: resolvedPropertyId,
       rating,
       comment: cleanComment,
@@ -269,6 +494,11 @@ export async function submitReview(
     .single();
 
   if (error) {
+    // Unique constraint violation (23505) — a concurrent request won the race.
+    const code = (error as { code?: string }).code;
+    if (code === '23505') {
+      return { success: false, error: 'You have already reviewed this booking' };
+    }
     return { success: false, error: error.message };
   }
 

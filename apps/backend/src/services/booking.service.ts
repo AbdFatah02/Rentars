@@ -3214,6 +3214,223 @@ export class BookingService {
     };
   }
 
+  // ── Review eligibility ──────────────────────────────────────────────────────
+
+  /**
+   * Review eligibility derived from verified booking participation and
+   * completion — never from values supplied by the review request itself.
+   *
+   * Rules:
+   *  - Only a participant of the booking (tenant or property owner/host) may
+   *    review, and each participant may only review the *other* party.
+   *  - The booking must be in a terminal, completed state (`Completed`).
+   *    Pending, Confirmed, Disputed, Cancelled and Expired bookings are not
+   *    reviewable.
+   *  - The review must fall inside the policy window: from completion (or
+   *    check-out for legacy rows without a completion timestamp) until
+   *    `REVIEW_WINDOW_DAYS` after it.
+   *  - One review per eligible relationship (booking + reviewer role) is
+   *    enforced transactionally by the DB unique constraint; this query
+   *    surfaces the existing review so the UI can explain the state.
+   */
+  async getReviewEligibility(
+    bookingId: string,
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<
+    ServiceResponse<{
+      booking_id: string;
+      eligible: boolean;
+      reviewer_role: 'tenant' | 'host' | null;
+      reviewee_id: string | null;
+      property_id: string | null;
+      reason:
+        | 'eligible'
+        | 'not_participant'
+        | 'booking_not_completed'
+        | 'window_not_open'
+        | 'window_expired'
+        | 'already_reviewed';
+      message: string;
+      window_opens_at: string | null;
+      window_closes_at: string | null;
+      existing_review_id: string | null;
+    }>
+  > {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+    if (!userId) {
+      return { success: false, error: 'User ID is required' };
+    }
+
+    const { data: bookingData, error: fetchError } = await supabase
+      .from('bookings')
+      .select('id, property_id, tenant_id, status, check_in, check_out, updated_at, properties(owner_id)')
+      .eq('id', bookingId)
+      .single();
+
+    if (fetchError || !bookingData) {
+      return { success: false, error: 'Booking not found' };
+    }
+
+    const booking = bookingData as {
+      id: string;
+      property_id?: string | null;
+      tenant_id?: string | null;
+      status?: string | null;
+      check_in?: string | null;
+      check_out?: string | null;
+      updated_at?: string | null;
+      properties?: { owner_id?: string | null } | null;
+    };
+
+    const hostId = booking.properties?.owner_id ?? null;
+    const tenantId = booking.tenant_id ?? null;
+    const propertyId = booking.property_id ?? null;
+
+    const isTenant = !!tenantId && tenantId === userId;
+    const isHost = !!hostId && hostId === userId;
+
+    const base = {
+      booking_id: bookingId,
+      property_id: propertyId,
+      window_opens_at: null as string | null,
+      window_closes_at: null as string | null,
+      existing_review_id: null as string | null,
+    };
+
+    if (!isTenant && !isHost) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: null,
+          reviewee_id: null,
+          reason: 'not_participant',
+          message: 'Only the guest or host of this booking can leave a review.',
+        },
+      };
+    }
+
+    const reviewerRole: 'tenant' | 'host' = isTenant ? 'tenant' : 'host';
+    const revieweeId = isTenant ? hostId : tenantId;
+
+    if (!revieweeId) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: null,
+          reason: 'not_participant',
+          message: 'The other party for this booking could not be resolved.',
+        },
+      };
+    }
+
+    if (booking.status !== 'Completed') {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'booking_not_completed',
+          message: 'Reviews become available once the booking is completed.',
+        },
+      };
+    }
+
+    // Policy window: anchored on completion time when available, otherwise on
+    // the check-out date for legacy bookings that predate completion tracking.
+    const anchorRaw = booking.updated_at ?? booking.check_out ?? booking.check_in ?? null;
+    const anchor = anchorRaw ? new Date(anchorRaw) : null;
+    const windowDays = env.REVIEW_WINDOW_DAYS ?? 30;
+    const windowOpensAt = anchor && !isNaN(anchor.getTime()) ? anchor : null;
+    const windowClosesAt = windowOpensAt
+      ? new Date(windowOpensAt.getTime() + windowDays * 24 * 60 * 60 * 1000)
+      : null;
+
+    const windowOpensIso = windowOpensAt ? windowOpensAt.toISOString() : null;
+    const windowClosesIso = windowClosesAt ? windowClosesAt.toISOString() : null;
+
+    if (windowOpensAt && now.getTime() < windowOpensAt.getTime()) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'window_not_open',
+          message: 'Reviews open once the stay has finished.',
+        },
+      };
+    }
+
+    if (windowClosesAt && now.getTime() > windowClosesAt.getTime()) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'window_expired',
+          message: `The review window for this booking closed on ${windowClosesAt.toISOString().slice(0, 10)}.`,
+        },
+      };
+    }
+
+    // One review per eligible relationship. The DB unique constraint is the
+    // authoritative guard; this read lets the UI explain the state.
+    const { data: existingReview } = await supabase
+      .from('reviews')
+      .select('id')
+      .eq('booking_id', bookingId)
+      .eq('reviewer_id', userId)
+      .maybeSingle();
+
+    if (existingReview?.id) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          existing_review_id: existingReview.id,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'already_reviewed',
+          message: 'You have already submitted a review for this booking.',
+        },
+      };
+    }
+
+    return {
+      success: true,
+      data: {
+        ...base,
+        window_opens_at: windowOpensIso,
+        window_closes_at: windowClosesIso,
+        eligible: true,
+        reviewer_role: reviewerRole,
+        reviewee_id: revieweeId,
+        reason: 'eligible',
+        message: 'You can leave a review for this completed booking.',
+      },
+    };
+  }
+
   // ── Modification Request ────────────────────────────────────────────────────
 
   /**

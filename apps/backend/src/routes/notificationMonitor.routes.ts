@@ -4,9 +4,10 @@
  * Visibility into the notification delivery pipeline.
  * All routes require requireAdminRole + admin:notifications:read scope.
  *
- * GET /api/v1/admin/notifications/metrics    — queue depth, latency, failure rates
- * GET /api/v1/admin/notifications/breakdown  — failures grouped by channel + type
- * GET /api/v1/admin/notifications/backlog    — retry backlog (past-due retries)
+ * GET /api/v1/admin/notifications/metrics      — queue depth, latency, failure rates
+ * GET /api/v1/admin/notifications/breakdown    — failures grouped by channel + type
+ * GET /api/v1/admin/notifications/backlog      — retry backlog (past-due retries)
+ * GET /api/v1/admin/notifications/dead-letters — terminal failures awaiting operator action
  */
 
 import { Router } from 'express';
@@ -16,6 +17,7 @@ import {
   getDashboardMetrics,
   getChannelBreakdown,
   getRetryBacklog,
+  getDeadLetters,
 } from '../services/notificationMonitor.service.js';
 
 const router = Router();
@@ -88,6 +90,48 @@ router.get(
       return;
     }
     res.json({ data: result.data, meta: { limit } });
+  },
+);
+
+/**
+ * GET /api/v1/admin/notifications/dead-letters
+ *
+ * Delivery records that exhausted their retry budget or hit a terminal
+ * provider error. Returns metadata only (no message bodies or secrets).
+ *
+ * Query params:
+ *   limit         — max rows (default 50, max 200)
+ *   offset        — pagination offset (default 0)
+ *   channel       — filter by channel (email | push | in_app)
+ *   status        — filter by dead-letter status (default 'dead_letter')
+ *   min_age_hours — only dead letters at least this old (default 0)
+ */
+router.get(
+  '/dead-letters',
+  requireScope('admin:notifications:read'),
+  async (req: Request, res: Response): Promise<void> => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50)));
+    const offset = Math.max(0, Number(req.query.offset ?? 0));
+    const minAgeHours = Math.max(0, Number(req.query.min_age_hours ?? 0));
+    const channel = typeof req.query.channel === 'string' ? req.query.channel : undefined;
+    const status = typeof req.query.status === 'string' ? req.query.status : 'dead_letter';
+
+    const result = await getDeadLetters({ limit, offset, channel, status, minAgeHours });
+    if (!result.success) {
+      res.status(500).json({ error: result.error });
+      return;
+    }
+    res.json({
+      data: result.data.items,
+      meta: {
+        limit,
+        offset,
+        total: result.data.total,
+        channel: channel ?? null,
+        status,
+        minAgeHours,
+      },
+    });
   },
 );
 

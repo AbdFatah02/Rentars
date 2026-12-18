@@ -26,6 +26,7 @@ import {
   resolveRepairTaskHandler,
   getReviewOnChainStatusHandler,
   retryOnChainSubmissionHandler,
+  getReviewEligibilityHandler,
 } from '../controllers/review.controller.js';
 import { validateBody } from '../validators/booking.validator.js';
 import {
@@ -46,7 +47,24 @@ const router = Router();
 // ─── Public / tenant routes ───────────────────────────────────────────────────
 
 // POST /api/v1/reviews — submit a review (tenant only; service checks booking ownership)
+//
+// Eligibility is derived server-side from the referenced booking: the caller
+// must be a verified participant of a completed (terminal) booking, the target
+// party/property must match the booking relationship, and the review must fall
+// within the policy window. Any client-supplied eligibility flags are ignored.
+// Ineligible submissions fail safely with 403/409 (never 500) and duplicate
+// submissions for the same relationship are rejected transactionally.
 router.post('/', authenticate, validateBody(createReviewSchema), createReview);
+
+// GET /api/v1/reviews/eligibility/:bookingId — review eligibility for a booking
+//
+// Returns the caller's eligibility state for the given booking, e.g.:
+//   { eligible: true, target: 'host' | 'property', windowEndsAt: ISO }
+//   { eligible: false, reason: 'BOOKING_NOT_FOUND' | 'NOT_PARTICIPANT' |
+//     'BOOKING_NOT_COMPLETED' | 'BOOKING_CANCELLED' | 'WINDOW_EXPIRED' |
+//     'ALREADY_REVIEWED', message: string }
+// The UI uses this to explain when a review is available or why it is not.
+router.get('/eligibility/:bookingId', authenticate, getReviewEligibilityHandler);
 
 // GET /api/v1/reviews/property/:id — list approved reviews for a property
 router.get('/property/:id', validatePagination, getPropertyReviews);

@@ -13,6 +13,8 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const BACKOFF_MULTIPLIER = 2;
+/** Hard cap on consecutive reconnect attempts before giving up. */
+const MAX_RECONNECT_ATTEMPTS = 8;
 
 /** Exponential backoff with ±25 % jitter so concurrent clients don't stampede. */
 function calcDelay(attempt: number): number {
@@ -23,6 +25,15 @@ function calcDelay(attempt: number): number {
   const jitter = base * 0.25 * (Math.random() * 2 - 1); // ±25 %
   return Math.max(0, base + jitter);
 }
+
+/** Bounded set of processed event ids used to drop duplicate deliveries. */
+const MAX_TRACKED_EVENT_IDS = 500;
+
+function makeEventKey(table: string, id: string | undefined, eventType: string): string | null {
+  if (!id) return null;
+  return `${table}:${eventType}:${id}`;
+}
+=======
 
 // ── Connection status ──────────────────────────────────────────────────────────
 
@@ -37,7 +48,13 @@ export interface RealtimeOptions {
   onEscrowStatusChange?: (escrow: unknown) => void;
   /** Called with notifications missed while disconnected, deduplicated. */
   onMissedNotifications?: (notifications: unknown[]) => void;
+  /**
+   * Called after a reconnect so the caller can refresh authoritative resources
+   * (e.g. refetch bookings/notifications) and converge to persisted server state.
+   */
+  onReconnect?: () => void | Promise<void>;
 }
+=======
 
 export interface RealtimeResult {
   /** Current connection status of the real-time channel. */
@@ -59,15 +76,49 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
   // Persists across reconnection cycles
   const lastSeenIdRef = useRef<string | null>(null);
   const lastSeenAtRef = useRef<string | null>(null);
+  // Bounded set of already-processed event keys for deduplication
+  const processedEventIdsRef = useRef<Set<string>>(new Set());
+  // Whether we have ever successfully subscribed (used to detect reconnects)
+  const hasConnectedOnceRef = useRef(false);
 
   // Reconnection bookkeeping
   const retryAttemptRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef(true);
+  // Incremented on every connect/cleanup cycle so stale callbacks are ignored
+  const generationRef = useRef(0);
 
   // Keep the current Supabase client and its channel subscriptions
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
   const subscriptionsRef = useRef<unknown[]>([]);
+
+  /** Record an event key, returning false if it was already processed. */
+  const markEventProcessed = useCallback((key: string | null): boolean => {
+    if (!key) return true;
+    const set = processedEventIdsRef.current;
+    if (set.has(key)) return false;
+    set.add(key);
+    if (set.size > MAX_TRACKED_EVENT_IDS) {
+      // Drop the oldest entries (Set preserves insertion order)
+      const excess = set.size - MAX_TRACKED_EVENT_IDS;
+      let removed = 0;
+      for (const existing of set) {
+        set.delete(existing);
+        if (++removed >= excess) break;
+      }
+    }
+    return true;
+  }, []);
+
+  /** Reset all per-account state so stale data is never retained. */
+  const resetAccountState = useCallback(() => {
+    lastSeenIdRef.current = null;
+    lastSeenAtRef.current = null;
+    processedEventIdsRef.current = new Set();
+    hasConnectedOnceRef.current = false;
+    retryAttemptRef.current = 0;
+  }, []);
+=======
 
   /** Fetch notifications created after lastSeenAt and merge them in. */
   const catchUpMissedNotifications = useCallback(async () => {
@@ -95,22 +146,30 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
 
       if (items.length === 0) return;
 
-      // Deduplicate against the last seen id
+      // Deduplicate against already-processed event ids
       const fresh = items.filter((n) => {
         const item = n as { id?: string };
-        return item.id !== lastSeenIdRef.current;
+        const key = makeEventKey('notifications', item.id, 'INSERT');
+        return markEventProcessed(key);
       });
 
       if (fresh.length > 0) {
+        const newest = fresh[fresh.length - 1] as { id?: string; created_at?: string };
+        if (newest.id) lastSeenIdRef.current = newest.id;
+        if (newest.created_at) lastSeenAtRef.current = newest.created_at;
         onMissedNotifications?.(fresh);
       }
     } catch {
       // Network errors during catch-up are non-fatal; data will arrive later
     }
-  }, []);
+  }, [markEventProcessed]);
 
   const cleanup = useCallback(() => {
-    if (!supabaseRef.current) return;
+    generationRef.current += 1;
+    if (!supabaseRef.current) {
+      subscriptionsRef.current = [];
+      return;
+    }
     subscriptionsRef.current.forEach((channel) => {
       try {
         supabaseRef.current?.removeChannel(channel);
@@ -120,14 +179,18 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
     });
     subscriptionsRef.current = [];
   }, []);
+=======
 
   const connect = useCallback(() => {
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
       console.warn('[useRealTimeUpdates] Supabase credentials not configured');
+      // Realtime is optional: leave status disconnected so API-driven usage continues.
+      setConnectionStatus('disconnected');
       return;
     }
 
     cleanup();
+    const generation = generationRef.current;
 
     try {
       if (!supabaseRef.current) {
@@ -135,6 +198,31 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
       }
 
       const { userId } = optionsRef.current;
+
+      const handleSubscribeStatus = (status: string) => {
+        if (!isMountedRef.current || generation !== generationRef.current) return;
+
+        if (status === 'SUBSCRIBED') {
+          retryAttemptRef.current = 0;
+          setConnectionStatus('connected');
+
+          const isReconnect = hasConnectedOnceRef.current;
+          hasConnectedOnceRef.current = true;
+
+          // Always reconcile with authoritative server state after (re)connect.
+          void catchUpMissedNotifications();
+          if (isReconnect) {
+            try {
+              void optionsRef.current.onReconnect?.();
+            } catch {
+              /* refresh errors are non-fatal */
+            }
+          }
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          setConnectionStatus('reconnecting');
+          scheduleReconnect();
+        }
+      };
 
       // ── Booking status changes ───────────────────────────────────────────────
       const bookingChannel = supabaseRef.current
@@ -148,8 +236,11 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
             filter: userId ? `tenant_id=eq.${userId}` : undefined,
           },
           (payload) => {
+            if (generation !== generationRef.current) return;
             if (payload.eventType === 'UPDATE') {
               const row = payload.new as { id?: string; updated_at?: string };
+              const key = makeEventKey('bookings', row.id, 'UPDATE');
+              if (!markEventProcessed(key)) return;
               if (row.id) lastSeenIdRef.current = row.id;
               if (row.updated_at) lastSeenAtRef.current = row.updated_at;
               optionsRef.current.onBookingStatusChange?.(payload.new);
@@ -157,18 +248,7 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
             }
           },
         )
-        .subscribe((status) => {
-          if (!isMountedRef.current) return;
-
-          if (status === 'SUBSCRIBED') {
-            retryAttemptRef.current = 0;
-            setConnectionStatus('connected');
-            catchUpMissedNotifications();
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-            setConnectionStatus('reconnecting');
-            scheduleReconnect();
-          }
-        });
+        .subscribe(handleSubscribeStatus);
 
       subscriptionsRef.current.push(bookingChannel);
 
@@ -185,14 +265,17 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
               filter: `owner_id=eq.${userId}`,
             },
             (payload) => {
+              if (generation !== generationRef.current) return;
               const row = payload.new as { id?: string; created_at?: string };
+              const key = makeEventKey('bookings', row.id, 'INSERT');
+              if (!markEventProcessed(key)) return;
               if (row.id) lastSeenIdRef.current = row.id;
               if (row.created_at) lastSeenAtRef.current = row.created_at;
               optionsRef.current.onNewBookingNotification?.(payload.new);
               toast.success('New booking received!');
             },
           )
-          .subscribe();
+          .subscribe(handleSubscribeStatus);
 
         subscriptionsRef.current.push(hostChannel);
       }
@@ -208,7 +291,10 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
             table: 'escrow_transactions',
           },
           (payload) => {
+            if (generation !== generationRef.current) return;
             const row = payload.new as { id?: string; updated_at?: string; status?: string };
+            const key = makeEventKey('escrow_transactions', row.id, payload.eventType);
+            if (!markEventProcessed(key)) return;
             if (row.id) lastSeenIdRef.current = row.id;
             if (row.updated_at) lastSeenAtRef.current = row.updated_at;
             optionsRef.current.onEscrowStatusChange?.(payload.new);
@@ -218,7 +304,7 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
             }
           },
         )
-        .subscribe();
+        .subscribe(handleSubscribeStatus);
 
       subscriptionsRef.current.push(escrowChannel);
 
@@ -228,7 +314,8 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
       scheduleReconnect();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cleanup, catchUpMissedNotifications]);
+  }, [cleanup, catchUpMissedNotifications, markEventProcessed]);
+=======
 
   // Forward-declare so connect() can reference it before it's defined
   // (the real implementation is assigned below)
@@ -241,6 +328,15 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
 
     const attempt = retryAttemptRef.current;
+    if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+      // Bounded retries exhausted: stop trying and let API-driven usage continue.
+      setConnectionStatus('disconnected');
+      console.warn(
+        `[useRealTimeUpdates] Giving up after ${MAX_RECONNECT_ATTEMPTS} reconnect attempts`,
+      );
+      return;
+    }
+
     const delay = calcDelay(attempt);
     retryAttemptRef.current = attempt + 1;
 
@@ -252,13 +348,17 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
       if (isMountedRef.current) connect();
     }, delay);
   }, [connect]);
+=======
 
-  // ── Mount / unmount ──────────────────────────────────────────────────────────
+  // ── Mount / unmount / account change ─────────────────────────────────────────
+  const userId = options.userId;
+
   useEffect(() => {
     isMountedRef.current = true;
 
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
       console.warn('[useRealTimeUpdates] Supabase credentials not configured');
+      setConnectionStatus('disconnected');
       return;
     }
 
@@ -266,10 +366,57 @@ export function useRealTimeUpdates(options: RealtimeOptions = {}): RealtimeResul
 
     return () => {
       isMountedRef.current = false;
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       cleanup();
     };
     // connect / cleanup are stable callbacks — intentional dep list
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Account switch: tear down subscriptions and drop all per-account state so
+  // stale data from the previous account is never retained.
+  const previousUserIdRef = useRef<string | undefined>(userId);
+  useEffect(() => {
+    if (previousUserIdRef.current === userId) return;
+    previousUserIdRef.current = userId;
+
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    cleanup();
+    resetAccountState();
+    setConnectionStatus('disconnected');
+
+    if (isMountedRef.current && SUPABASE_URL && SUPABASE_ANON_KEY) {
+      connect();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
+
+  // Token refresh: when the auth token changes, rebuild channels so they use
+  // the refreshed credentials and reconcile with server state.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== 'token' || !event.newValue) return;
+      if (!isMountedRef.current) return;
+      if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return;
+
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      retryAttemptRef.current = 0;
+      connect();
+    };
+
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

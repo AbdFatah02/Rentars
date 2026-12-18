@@ -29,6 +29,11 @@ import {
   markComplaint,
   markFailed,
 } from '../services/emailDelivery.service.js';
+import {
+  classifyProviderError,
+  computeNextRetryAt,
+  MAX_DELIVERY_ATTEMPTS,
+} from '../services/deliveryRetry.service.js';
 
 // ─── Signature verification ────────────────────────────────────────────────────
 
@@ -260,14 +265,30 @@ export async function handleEmailWebhook(req: Request, res: Response): Promise<v
       await markComplaint(record.id, event.recipientEmail);
       break;
 
-    case 'failed':
-      // Schedule a retry in 30 minutes for transient failures (up to 3 attempts)
+    case 'failed': {
+      // Classify the provider error so transient failures retry with bounded
+      // exponential backoff while permanent failures are dead-lettered
+      // immediately (no further retries).
+      const classification = classifyProviderError({
+        errorCode: event.errorCode,
+        errorMessage: event.errorMessage,
+        isSoftBounce: event.isSoftBounce,
+      });
+
+      const attempts = record.attempt_count ?? 0;
       const nextRetry =
-        record.attempt_count < 3
-          ? new Date(Date.now() + 30 * 60_000).toISOString()
+        classification.retryable && attempts < MAX_DELIVERY_ATTEMPTS
+          ? computeNextRetryAt(attempts + 1)
           : null;
-      await markFailed(record.id, event.errorCode, event.errorMessage, nextRetry);
+
+      await markFailed(
+        record.id,
+        event.errorCode ?? classification.code,
+        event.errorMessage ?? classification.message,
+        nextRetry,
+      );
       break;
+    }
   }
 
   res.status(200).json({ status: 'processed', eventType: event.eventType });

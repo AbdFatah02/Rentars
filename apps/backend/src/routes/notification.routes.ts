@@ -35,13 +35,13 @@ router.get('/', authenticate, validatePagination, listNotifications);
 // GET /api/v1/notifications/cursor  (cursor pagination; ?category=, ?unread=true, ?limit=)
 router.get('/cursor', authenticate, listNotificationsCursorHandler);
 
-// GET /api/v1/notifications/unread-count
+// GET /api/v1/notifications/unread-count  (supports ?category= for filtered totals)
 router.get('/unread-count', authenticate, unreadCountHandler);
 
-// POST /api/v1/notifications/bulk-read
+// POST /api/v1/notifications/bulk-read  (ownership-scoped, idempotent)
 router.post('/bulk-read', authenticate, validateBody(bulkMarkAsReadSchema), bulkReadNotifications);
 
-// PATCH /api/v1/notifications/read-all
+// PATCH /api/v1/notifications/read-all  (ownership-scoped, idempotent; ?category= optional)
 router.patch('/read-all', authenticate, readAllNotifications);
 
 // DELETE /api/v1/notifications/clear-all

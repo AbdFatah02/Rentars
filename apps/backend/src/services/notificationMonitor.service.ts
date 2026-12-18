@@ -103,6 +103,52 @@ export interface RetryBacklogRow {
   last_error: string | null;
 }
 
+export interface DeadLetterRow {
+  id: string;
+  notification_type: string;
+  channel: NotificationChannel;
+  attempt_count: number;
+  dead_lettered_at: string;
+  failure_category: FailureCategory | null;
+  age_minutes: number;
+}
+
+export interface DeadLetterSummary {
+  total: number;
+  agedCount: number;
+  oldestAgeMinutes: number | null;
+  byChannel: Array<{ channel: NotificationChannel; count: number }>;
+  byFailureCategory: Array<{ failure_category: FailureCategory | null; count: number }>;
+}
+
+export interface RetryLagMetrics {
+  backlogCount: number;
+  oldestRetryAgeMinutes: number | null;
+  p95RetryAgeMinutes: number | null;
+  avgRetryAgeMinutes: number | null;
+  maxAttemptsObserved: number;
+}
+
+export interface DeadLetterAlertThresholds {
+  /** A dead letter older than this is considered "aged" and requires operator action. */
+  agedMinutes: number;
+  /** Total dead letters at or above this count triggers an alert. */
+  totalCount: number;
+}
+
+export const DEFAULT_DEAD_LETTER_THRESHOLDS: DeadLetterAlertThresholds = {
+  agedMinutes: 60,
+  totalCount: 25,
+};
+
+export interface DeadLetterAlert {
+  triggered: boolean;
+  reasons: string[];
+  agedCount: number;
+  total: number;
+  thresholds: DeadLetterAlertThresholds;
+}
+
 // ─── Recording ────────────────────────────────────────────────────────────────
 
 export interface RecordAttemptInput {
@@ -478,4 +524,184 @@ export async function getRetryBacklog(limit = 50): Promise<ServiceResponse<Retry
   notificationBacklogSize.set(backlog.length);
 
   return { success: true, data: backlog };
+}
+
+// ─── Dead-letter visibility ───────────────────────────────────────────────────
+
+/**
+ * Returns dead-lettered delivery records (terminal failures that will not be
+ * retried). Only bounded metadata is returned — never message content, payloads,
+ * provider credentials, or recipient addresses.
+ */
+export async function getDeadLetters(
+  limit = 50,
+  minAgeMinutes = 0,
+): Promise<ServiceResponse<DeadLetterRow[]>> {
+  const cutoff = new Date(Date.now() - minAgeMinutes * 60_000).toISOString();
+
+  const { data, error } = await supabase
+    .from('notification_delivery_log')
+    .select('id, notification_type, channel, attempt_count, dead_lettered_at, failure_category')
+    .eq('status', 'dead_letter')
+    .not('dead_lettered_at', 'is', null)
+    .lte('dead_lettered_at', cutoff)
+    .order('dead_lettered_at', { ascending: true })
+    .limit(Math.min(limit, 200));
+
+  if (error) return { success: false, error: error.message };
+
+  const now = Date.now();
+  const rows = ((data ?? []) as Array<{
+    id: string;
+    notification_type: string;
+    channel: NotificationChannel;
+    attempt_count: number;
+    dead_lettered_at: string;
+    failure_category: FailureCategory | null;
+  }>).map((row) => ({
+    ...row,
+    age_minutes: Math.max(0, Math.round((now - new Date(row.dead_lettered_at).getTime()) / 60_000)),
+  }));
+
+  return { success: true, data: rows };
+}
+
+/**
+ * Aggregate dead-letter counts by channel and failure category, plus aged counts.
+ * Safe for operator dashboards: no user identifiers or message content.
+ */
+export async function getDeadLetterSummary(
+  agedMinutes = DEFAULT_DEAD_LETTER_THRESHOLDS.agedMinutes,
+): Promise<ServiceResponse<DeadLetterSummary>> {
+  const { data, error } = await supabase
+    .from('notification_delivery_log')
+    .select('channel, failure_category, dead_lettered_at')
+    .eq('status', 'dead_letter')
+    .not('dead_lettered_at', 'is', null);
+
+  if (error) return { success: false, error: error.message };
+
+  const rows = (data ?? []) as Array<{
+    channel: NotificationChannel;
+    failure_category: FailureCategory | null;
+    dead_lettered_at: string;
+  }>;
+
+  const now = Date.now();
+  const agedCutoffMs = agedMinutes * 60_000;
+
+  const byChannelMap = new Map<NotificationChannel, number>();
+  const byCategoryMap = new Map<string, { failure_category: FailureCategory | null; count: number }>();
+
+  let agedCount = 0;
+  let oldestAgeMinutes: number | null = null;
+
+  for (const row of rows) {
+    byChannelMap.set(row.channel, (byChannelMap.get(row.channel) ?? 0) + 1);
+
+    const catKey = row.failure_category ?? 'unknown';
+    if (!byCategoryMap.has(catKey)) {
+      byCategoryMap.set(catKey, { failure_category: row.failure_category, count: 0 });
+    }
+    byCategoryMap.get(catKey)!.count++;
+
+    const ageMs = now - new Date(row.dead_lettered_at).getTime();
+    if (ageMs >= agedCutoffMs) agedCount++;
+    const ageMinutes = Math.max(0, Math.round(ageMs / 60_000));
+    if (oldestAgeMinutes === null || ageMinutes > oldestAgeMinutes) oldestAgeMinutes = ageMinutes;
+  }
+
+  return {
+    success: true,
+    data: {
+      total: rows.length,
+      agedCount,
+      oldestAgeMinutes,
+      byChannel: Array.from(byChannelMap.entries())
+        .map(([channel, count]) => ({ channel, count }))
+        .sort((a, b) => b.count - a.count),
+      byFailureCategory: Array.from(byCategoryMap.values()).sort((a, b) => b.count - a.count),
+    },
+  };
+}
+
+/**
+ * Retry lag metrics: how far past their scheduled retry time queued records are,
+ * plus the highest attempt count observed. Used to detect stuck retry workers.
+ */
+export async function getRetryLagMetrics(): Promise<ServiceResponse<RetryLagMetrics>> {
+  const nowISO = new Date().toISOString();
+
+  const { data, error } = await supabase
+    .from('notification_delivery_log')
+    .select('next_retry_at, attempt_count')
+    .eq('status', 'queued')
+    .not('next_retry_at', 'is', null)
+    .lte('next_retry_at', nowISO)
+    .order('next_retry_at', { ascending: true })
+    .limit(1000);
+
+  if (error) return { success: false, error: error.message };
+
+  const rows = (data ?? []) as Array<{ next_retry_at: string; attempt_count: number }>;
+  const now = Date.now();
+
+  const ages = rows
+    .map((r) => Math.max(0, (now - new Date(r.next_retry_at).getTime()) / 60_000))
+    .sort((a, b) => a - b);
+
+  const avg = ages.length > 0 ? ages.reduce((s, n) => s + n, 0) / ages.length : null;
+  const p95 =
+    ages.length > 0 ? ages[Math.max(0, Math.ceil(ages.length * 0.95) - 1)] ?? null : null;
+  const maxAttemptsObserved = rows.reduce((m, r) => Math.max(m, r.attempt_count ?? 0), 0);
+
+  return {
+    success: true,
+    data: {
+      backlogCount: rows.length,
+      oldestRetryAgeMinutes: ages.length > 0 ? Math.round(ages[ages.length - 1]) : null,
+      p95RetryAgeMinutes: p95 !== null ? Math.round(p95) : null,
+      avgRetryAgeMinutes: avg !== null ? Math.round(avg) : null,
+      maxAttemptsObserved,
+    },
+  };
+}
+
+/**
+ * Evaluate dead-letter alert thresholds. Returns a structured alert payload that
+ * callers can forward to their alerting sink (e.g. PagerDuty, Slack, log-based alert).
+ * Contains no message content or secrets.
+ */
+export async function evaluateDeadLetterAlerts(
+  thresholds: DeadLetterAlertThresholds = DEFAULT_DEAD_LETTER_THRESHOLDS,
+): Promise<ServiceResponse<DeadLetterAlert>> {
+  const summaryResult = await getDeadLetterSummary(thresholds.agedMinutes);
+  if (!summaryResult.success || !summaryResult.data) {
+    return { success: false, error: summaryResult.error ?? 'Failed to load dead-letter summary' };
+  }
+
+  const summary = summaryResult.data;
+  const reasons: string[] = [];
+
+  if (summary.agedCount > 0) {
+    reasons.push(
+      `${summary.agedCount} dead-letter record(s) older than ${thresholds.agedMinutes} minute(s)`,
+    );
+  }
+  if (summary.total >= thresholds.totalCount) {
+    reasons.push(
+      `dead-letter total ${summary.total} reached threshold ${thresholds.totalCount}`,
+    );
+  }
+
+  return {
+    success: true,
+    data: {
+      triggered: reasons.length > 0,
+      reasons,
+      agedCount: summary.agedCount,
+      total: summary.total,
+      thresholds,
+    },
+  };
 }

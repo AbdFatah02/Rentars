@@ -297,6 +297,261 @@ export async function retryOperation<T>(
   );
 }
 
+// ─── Notification delivery retry helpers (issue #964) ─────────────────────────
+
+/**
+ * Provider error classification for notification delivery attempts.
+ * - `transient`: rate limiting (429), 5xx, timeouts, and network errors.
+ * - `permanent`: 4xx validation/auth errors that will never succeed on retry.
+ * - `ambiguous`: timeouts that may have occurred after the provider accepted
+ *   the message; must be reconciled rather than blindly retried.
+ */
+export type ProviderErrorClass = RetryFailureClass;
+
+export interface ProviderErrorLike {
+  status?: number;
+  statusCode?: number;
+  code?: string;
+  name?: string;
+  message?: string;
+  /** True when the request was known to be accepted before the failure. */
+  accepted?: boolean;
+  /** True when the failure happened after the provider accepted the request. */
+  afterAcceptance?: boolean;
+}
+
+const TRANSIENT_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ABORT_ERR',
+  'RATE_LIMITED',
+]);
+
+const AMBIGUOUS_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'ABORT_ERR',
+]);
+
+function extractStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const e = error as ProviderErrorLike & { response?: { status?: number } };
+  const status = e.status ?? e.statusCode ?? e.response?.status;
+  return typeof status === 'number' && Number.isFinite(status) ? status : undefined;
+}
+
+function extractCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const e = error as ProviderErrorLike;
+  if (typeof e.code === 'string') return e.code.toUpperCase();
+  if (typeof e.name === 'string' && e.name === 'AbortError') return 'ABORT_ERR';
+  return undefined;
+}
+
+function extractMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === 'object' && typeof (error as ProviderErrorLike).message === 'string') {
+    return (error as ProviderErrorLike).message as string;
+  }
+  return typeof error === 'string' ? error : '';
+}
+
+/**
+ * Classify a provider error for notification delivery.
+ *
+ * Rules:
+ * - HTTP 429 and 5xx → `transient` (rate limiting / server errors).
+ * - HTTP 4xx (except 408 and 429) → `permanent` (validation, auth, bad request).
+ * - HTTP 408 → `transient` unless the request was already accepted, in which
+ *   case it is `ambiguous`.
+ * - Timeouts / aborts after acceptance → `ambiguous`.
+ * - Other timeouts and network errors → `transient`.
+ * - Unknown errors default to `transient` so transient blips are retried.
+ */
+export function classifyProviderError(error: unknown): ProviderErrorClass {
+  const status = extractStatus(error);
+  const code = extractCode(error);
+  const message = extractMessage(error).toLowerCase();
+  const e = (error && typeof error === 'object' ? error : {}) as ProviderErrorLike;
+  const afterAcceptance = Boolean(e.afterAcceptance ?? e.accepted);
+
+  if (status !== undefined) {
+    if (status === 429) return 'transient';
+    if (status >= 500) return 'transient';
+    if (status === 408) return afterAcceptance ? 'ambiguous' : 'transient';
+    if (status >= 400) return 'permanent';
+  }
+
+  if (code && AMBIGUOUS_ERROR_CODES.has(code)) {
+    return afterAcceptance ? 'ambiguous' : 'transient';
+  }
+
+  if (code && TRANSIENT_ERROR_CODES.has(code)) {
+    return 'transient';
+  }
+
+  if (
+    message.includes('timeout') ||
+    message.includes('timed out') ||
+    message.includes('aborted')
+  ) {
+    return afterAcceptance ? 'ambiguous' : 'transient';
+  }
+
+  if (
+    message.includes('rate limit') ||
+    message.includes('too many requests') ||
+    message.includes('network') ||
+    message.includes('socket hang up') ||
+    message.includes('econnreset')
+  ) {
+    return 'transient';
+  }
+
+  if (
+    message.includes('invalid') ||
+    message.includes('unauthorized') ||
+    message.includes('forbidden') ||
+    message.includes('not found') ||
+    message.includes('unprocessable')
+  ) {
+    return 'permanent';
+  }
+
+  return 'transient';
+}
+
+export interface DeliveryRetryPolicy {
+  maxAttempts: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+  /** Fraction of the computed delay (0–1) applied as random jitter. */
+  jitterRatio?: number;
+  /** Injectable RNG for deterministic tests. */
+  random?: () => number;
+}
+
+export interface DeliveryRetryDecision {
+  /** Whether another attempt should be scheduled. */
+  shouldRetry: boolean;
+  /** Whether the delivery should move to the dead-letter path. */
+  deadLetter: boolean;
+  /** Delay in ms before the next attempt (0 when not retrying). */
+  delayMs: number;
+  /** Absolute timestamp (ms since epoch) of the next attempt, if any. */
+  nextRetryAt: Date | null;
+  /** Classification of the failure that triggered this decision. */
+  failureClass: ProviderErrorClass;
+}
+
+/**
+ * Compute the bounded exponential backoff delay with optional jitter.
+ * The result is always clamped to `[0, maxDelayMs]` and never NaN/Infinity.
+ */
+export function computeDeliveryBackoff(
+  attempt: number,
+  policy: DeliveryRetryPolicy
+): number {
+  const safeAttempt = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+  const base = calculateNextDelay(safeAttempt, {
+    maxAttempts: policy.maxAttempts,
+    initialDelayMs: policy.initialDelayMs,
+    maxDelayMs: policy.maxDelayMs,
+    backoffMultiplier: policy.backoffMultiplier,
+  });
+  const jitterRatio =
+    policy.jitterRatio !== undefined && Number.isFinite(policy.jitterRatio)
+      ? Math.min(Math.max(policy.jitterRatio, 0), 1)
+      : 0.2;
+  if (jitterRatio === 0) return base;
+  const rng = policy.random ?? Math.random;
+  const jitter = base * jitterRatio * rng();
+  const withJitter = base + jitter;
+  return Math.min(Math.max(Math.round(withJitter), 0), policy.maxDelayMs);
+}
+
+/**
+ * Decide whether a failed delivery attempt should be retried or dead-lettered.
+ *
+ * - `permanent` failures are dead-lettered immediately.
+ * - `ambiguous` failures are dead-lettered (they require reconciliation and
+ *   must not be retried blindly).
+ * - `transient` failures retry until `maxAttempts` is reached, then dead-letter.
+ */
+export function decideDeliveryRetry(
+  attempt: number,
+  error: unknown,
+  policy: DeliveryRetryPolicy,
+  now: Date = new Date()
+): DeliveryRetryDecision {
+  const failureClass = classifyProviderError(error);
+  const maxAttempts = Math.max(1, Math.floor(policy.maxAttempts));
+
+  if (failureClass === 'permanent' || failureClass === 'ambiguous') {
+    return {
+      shouldRetry: false,
+      deadLetter: true,
+      delayMs: 0,
+      nextRetryAt: null,
+      failureClass,
+    };
+  }
+
+  if (attempt >= maxAttempts) {
+    return {
+      shouldRetry: false,
+      deadLetter: true,
+      delayMs: 0,
+      nextRetryAt: null,
+      failureClass,
+    };
+  }
+
+  const delayMs = computeDeliveryBackoff(attempt, policy);
+  return {
+    shouldRetry: true,
+    deadLetter: false,
+    delayMs,
+    nextRetryAt: new Date(now.getTime() + delayMs),
+    failureClass,
+  };
+}
+
+/**
+ * Compute the next retry timestamp for a delivery attempt, or `null` when the
+ * attempt is exhausted or the error is terminal.
+ */
+export function computeNextRetryAt(
+  attempt: number,
+  error: unknown,
+  policy: DeliveryRetryPolicy,
+  now: Date = new Date()
+): Date | null {
+  return decideDeliveryRetry(attempt, error, policy, now).nextRetryAt;
+}
+
+/**
+ * Whether a delivery should transition to the dead-letter path.
+ */
+export function shouldDeadLetter(
+  attempt: number,
+  error: unknown,
+  policy: DeliveryRetryPolicy
+): boolean {
+  return decideDeliveryRetry(attempt, error, policy).deadLetter;
+}
+
 export async function retryDependencyConnections(
   options: RetryOptions = {}
 ): Promise<void> {
