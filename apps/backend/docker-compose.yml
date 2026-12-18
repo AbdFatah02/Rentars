@@ -34,7 +34,8 @@ services:
     ports:
       - "3000:3000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       PORT: "3000"
       NODE_ENV: development

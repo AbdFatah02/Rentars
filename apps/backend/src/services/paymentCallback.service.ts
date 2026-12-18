@@ -37,6 +37,7 @@
 import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { supabase } from '@/config/supabase.js';
+import { redactLogFields } from '@/utils/redact.js';
 import { usdcToStroops } from '@/utils/payment.utils.js';
 import {
   transitionPaymentStatus,
@@ -150,14 +151,14 @@ function logCallback(
   message: string,
   ctx: Partial<CallbackCorrelation> & Record<string, unknown>,
 ): void {
-  const safe = {
+  const safe = redactLogFields({
     correlationId: ctx.correlationId ?? 'unknown',
     bookingId: ctx.bookingId ?? 'unknown',
     operationId: ctx.operationId ?? null,
     operationKey: ctx.operationKey ?? null,
     eventId: ctx.eventId ?? null,
     ...ctx,
-  };
+  });
   const line = `[Callback] ${message} ${JSON.stringify(safe)}`;
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);
