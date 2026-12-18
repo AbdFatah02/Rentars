@@ -40,7 +40,43 @@ import {
   type SupportedCurrency,
 } from '@/utils/payment.utils.js';
 import { supabase } from '@/config/supabase.js';
-import { randomUUID } from 'node:crypto';
+import { checkCircuit, recordFailure, recordSuccess, PaymentCircuitOpenError } from '@/services/circuitBreaker.service.js';
+import { checkAndIncrementAttempts } from '@/services/paymentAttempts.service.js';
+
+// ─── Provider availability (#957) ──────────────────────────────────────────────
+
+/**
+ * Describes whether the escrow/payment provider is currently reachable.
+ * Clients must never infer a paid or escrowed state while the provider is
+ * unavailable; they should surface this signal and wait for reconciliation.
+ */
+interface ProviderAvailability {
+  available: boolean;
+  state: 'available' | 'degraded' | 'unavailable';
+  retryAfterSeconds?: number;
+  message?: string;
+}
+
+async function getProviderAvailability(): Promise<ProviderAvailability> {
+  try {
+    await checkCircuit('stellar_horizon');
+    return { available: true, state: 'available' };
+  } catch (err) {
+    if (err instanceof PaymentCircuitOpenError) {
+      return {
+        available: false,
+        state: 'unavailable',
+        retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
+        message: 'Payment provider is temporarily unavailable. Funds have not been moved; do not retry until status is reconciled.',
+      };
+    }
+    return {
+      available: false,
+      state: 'degraded',
+      message: 'Payment provider health could not be determined. Do not assume funds are held.',
+    };
+  }
+}
 
 // ─── Correlation context (#993) ────────────────────────────────────────────────
 
@@ -175,6 +211,11 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
   const ctx = resolveCorrelation(req, bookingId);
   applyCorrelationHeaders(res, ctx);
 
+  // Surface provider availability so the client knows whether a quote can be
+  // acted on right now (#957). A quote is still issued, but the client must not
+  // imply funds are held while the provider is unavailable.
+  const provider = await getProviderAvailability();
+
   // Booking total_price is the server-computed, persisted price agreed at
   // booking time. Repricing here could change a quote after policy updates.
   const { data: booking, error } = await supabase
@@ -252,6 +293,9 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
       roundingMode: 'half-up',
       roundingApplied: false,
     },
+    // #957 — provider availability signal
+    provider,
+    network: getActiveNetwork(),
   });
 }
 
@@ -346,6 +390,34 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   const operationId = `pay:${bookingId}:${quoteHash.slice(0, 16)}`;
   const ctx = resolveCorrelation(req, bookingId, operationId);
   applyCorrelationHeaders(res, ctx);
+
+  // ── 0b. Verify wallet/backend network agreement (#956) ─────────────────────
+  // A wallet on the wrong network produces an unusable or unsafe transaction.
+  // Reject before any state is created so the user is told explicitly.
+  const networkCheck = validateNetworkAgreement(network, networkPassphrase);
+  if (!networkCheck.ok) {
+    res.status(422).json(
+      correlatedError(ctx, 'NETWORK_MISMATCH', networkCheck.message, {
+        walletNetwork: network,
+        backendNetwork: getActiveNetwork(),
+      }),
+    );
+    return;
+  }
+
+  // ── 0c. Provider availability (#957) ────────────────────────────────────────
+  // Refuse to start a payment while the provider circuit is open so we never
+  // imply funds are held or encourage duplicate attempts during an outage.
+  const provider = await getProviderAvailability();
+  if (!provider.available) {
+    res.status(503).json(
+      correlatedError(ctx, 'PAYMENT_CIRCUIT_OPEN', provider.message ?? 'Payment provider is temporarily unavailable.', {
+        provider,
+        retryAfterSeconds: provider.retryAfterSeconds,
+      }),
+    );
+    return;
+  }
 
   // ── 1. Validate amount and currency (#768) ──────────────────────────────────
   const errors = validatePaymentAmount(amountStroops, currency);
@@ -442,9 +514,11 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
     idempotencyKey,
     correlationId,
     metadata,
+    network: getActiveNetwork(),
     correlationId: ctx.correlationId,
     operationId: ctx.operationId,
   });
+>>>> End of Search
 
   // ── 4. Submit signed XDR to Stellar ─────────────────────────────────────────
   let txHash: string;
@@ -486,6 +560,15 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
     paymentId: payment.id,
     status: 'submitted',
     txHash,
+    network: getActiveNetwork(),
+    // #957 — broadcast is not settlement; never imply escrow until confirmed.
+    escrowed: false,
+    reconciliation: {
+      required: true,
+      state: 'awaiting_confirmation',
+      message: 'Transaction broadcast. Funds are not confirmed as held until the ledger confirms and reconciliation completes.',
+    },
+    provider: await getProviderAvailability(),
     correlationId: ctx.correlationId,
     bookingId,
     operationId: ctx.operationId,
@@ -545,18 +628,42 @@ export async function getStatus(req: AuthRequest, res: Response): Promise<void> 
     retryGuidance = 'do_not_retry_until_reconciled';
   }
 
+  const provider = await getProviderAvailability();
+
+  // #957 — only a confirmed ledger state may be reported as escrowed. During a
+  // provider outage or while reconciliation is pending, escrowed stays false.
+  const escrowed = confirmed;
+  const reconciliationState = confirmed
+    ? 'reconciled'
+    : status === 'failed'
+      ? 'failed'
+      : provider.available
+        ? 'in_progress'
+        : 'deferred_provider_unavailable';
+
   res.json({
     paymentId: payment.id,
     bookingId: payment.booking_id,
     status: payment.status,
     confirmed,
     pending,
+    escrowed,
     txHash: payment.stellar_tx_hash,
     network: getActiveNetwork(),
     amountStroops: payment.amount_stroops.toString(),
     amountDisplay: breakdown.amountDisplay,
     currency: payment.currency,
     retryGuidance,
+    provider,
+    reconciliation: {
+      required: !confirmed,
+      state: reconciliationState,
+      message: confirmed
+        ? 'Payment confirmed on the ledger.'
+        : provider.available
+          ? 'Payment is being confirmed. Do not assume funds are held until status is confirmed.'
+          : 'Provider is unavailable. Payment state will be reconciled when the provider recovers; do not retry.',
+    },
     updatedAt: payment.updated_at,
     correlationId: ctx.correlationId,
     operationId: ctx.operationId,
@@ -724,13 +831,26 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
     await checkCircuit('stellar_horizon');
   } catch (err) {
     if (err instanceof PaymentCircuitOpenError) {
-      res.status(503).json({
-        error: {
-          code: 'PAYMENT_CIRCUIT_OPEN',
-          message: 'Payment processing is temporarily unavailable. Please try again in a few minutes.',
-          retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
-        },
-      });
+      res.status(503).json(
+        correlatedError(
+          ctx,
+          'PAYMENT_CIRCUIT_OPEN',
+          'Payment processing is temporarily unavailable. Please try again in a few minutes.',
+          {
+            retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
+            provider: {
+              available: false,
+              state: 'unavailable',
+              retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
+            },
+            reconciliation: {
+              required: true,
+              state: 'deferred_provider_unavailable',
+              message: 'Provider is unavailable. Do not retry until the payment state is reconciled.',
+            },
+          },
+        ),
+      );
       return;
     }
     throw err;
@@ -761,6 +881,13 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
       paymentId: id,
       txHash: result.txHash,
       status: result.status,
+      network: getActiveNetwork(),
+      escrowed: String(result.status).toLowerCase() === 'confirmed',
+      provider: await getProviderAvailability(),
+      reconciliation: {
+        required: String(result.status).toLowerCase() !== 'confirmed',
+        state: String(result.status).toLowerCase() === 'confirmed' ? 'reconciled' : 'in_progress',
+      },
       correlationId: ctx.correlationId,
       bookingId: payment.booking_id,
       operationId: ctx.operationId,

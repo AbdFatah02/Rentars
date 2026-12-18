@@ -15,9 +15,10 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import {
-  BOOKING_CONTRACT_ID,
-  NETWORK_PASSPHRASE,
-  STELLAR_SOURCE_ACCOUNT,
+  getBookingContractId,
+  getNetworkPassphrase,
+  getStellarSourceAccount,
+  validateStellarConfig,
 } from './config.js';
 import {
   getSorobanServer,
@@ -120,13 +121,42 @@ export class UnverifiedEscrowTransitionError extends ContractError {
   }
 }
 
-function requireContractId(): void {
-  if (!BOOKING_CONTRACT_ID) {
+/**
+ * Resolve and validate the centralized Stellar configuration before any
+ * contract call is built or submitted. Throws a ContractError with an explicit
+ * message when the network, contract ID, RPC endpoint, or source account is
+ * missing or malformed.
+ */
+function requireValidConfig(): {
+  contractId: string;
+  networkPassphrase: string;
+  sourceAccount: string;
+} {
+  try {
+    validateStellarConfig();
+  } catch (err) {
+    throw new ContractError(
+      `Invalid Stellar network configuration: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+      'invalid_network_config',
+    );
+  }
+
+  const contractId = getBookingContractId();
+  if (!contractId) {
     throw new ContractError(
       'BOOKING_CONTRACT_ID environment variable is not set — ' +
         'configure it with a valid Soroban contract address before using booking operations',
+      'missing_contract_id',
     );
   }
+
+  return {
+    contractId,
+    networkPassphrase: getNetworkPassphrase(),
+    sourceAccount: getStellarSourceAccount(),
+  };
 }
 
 function clampPageSize(pageSize: number | undefined): number {
@@ -162,15 +192,16 @@ export async function checkAvailability(
   startDate: bigint,
   endDate: bigint,
 ): Promise<boolean> {
-  requireContractId();
+  const { contractId, networkPassphrase, sourceAccount: sourceAddress } =
+    requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
-  const sourceAccount = await server.getAccount(STELLAR_SOURCE_ACCOUNT);
+  const sourceAccount = await server.getAccount(sourceAddress);
   const tx = new TransactionBuilder(sourceAccount, {
     fee: '100',
-    networkPassphrase: NETWORK_PASSPHRASE,
+    networkPassphrase,
   })
     .addOperation(
       contract.call(
@@ -205,10 +236,10 @@ export async function createBookingOnChain(
   endDate: bigint,
   totalPrice: bigint,
 ): Promise<bigint> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'create_booking',
@@ -243,10 +274,10 @@ export async function cancelBookingOnChain(
   bookingId: bigint,
   callerAddress: string,
 ): Promise<void> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'cancel_booking',
@@ -270,10 +301,10 @@ export async function updateBookingStatusOnChain(
   newStatus: BookingStatus,
   callerAddress: string,
 ): Promise<void> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'update_status',
@@ -298,10 +329,10 @@ export async function setTokenAddressOnChain(
   tokenAddress: string,
   callerAddress: string,
 ): Promise<void> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'set_token_address',
@@ -324,10 +355,10 @@ export async function fundEscrowOnChain(
   tenant: string,
   bookingId: bigint,
 ): Promise<void> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'fund_escrow',
@@ -349,10 +380,10 @@ export async function disputeBookingOnChain(
   tenant: string,
   bookingId: bigint,
 ): Promise<void> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'dispute_booking',
@@ -377,10 +408,10 @@ export async function resolveDisputeOnChain(
   bookingId: bigint,
   releaseToOwner: boolean,
 ): Promise<void> {
-  requireContractId();
+  const { contractId } = requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
   const op = contract.call(
     'resolve_dispute',
@@ -399,15 +430,16 @@ export async function resolveDisputeOnChain(
  * @returns The token contract address.
  */
 export async function getTokenAddressOnChain(): Promise<string> {
-  requireContractId();
+  const { contractId, networkPassphrase, sourceAccount: sourceAddress } =
+    requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
-  const sourceAccount = await server.getAccount(STELLAR_SOURCE_ACCOUNT);
+  const sourceAccount = await server.getAccount(sourceAddress);
   const tx = new TransactionBuilder(sourceAccount, {
     fee: '100',
-    networkPassphrase: NETWORK_PASSPHRASE,
+    networkPassphrase,
   })
     .addOperation(contract.call('get_token_address'))
     .setTimeout(30)
@@ -431,15 +463,16 @@ export async function getBookingWithEscrow(bookingId: bigint): Promise<{
   tenant: string;
   total_price: bigint;
 }> {
-  requireContractId();
+  const { contractId, networkPassphrase, sourceAccount: sourceAddress } =
+    requireValidConfig();
 
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
-  const sourceAccount = await server.getAccount(STELLAR_SOURCE_ACCOUNT);
+  const sourceAccount = await server.getAccount(sourceAddress);
   const tx = new TransactionBuilder(sourceAccount, {
     fee: '100',
-    networkPassphrase: NETWORK_PASSPHRASE,
+    networkPassphrase,
   })
     .addOperation(
       contract.call(
@@ -472,16 +505,17 @@ export async function getBookingsPage(
   cursor: bigint | null = null,
   pageSize?: number,
 ): Promise<BookingPage> {
-  requireContractId();
+  const { contractId, networkPassphrase, sourceAccount: sourceAddress } =
+    requireValidConfig();
 
   const limit = clampPageSize(pageSize);
   const server = getSorobanServer();
-  const contract = new Contract(BOOKING_CONTRACT_ID);
+  const contract = new Contract(contractId);
 
-  const sourceAccount = await server.getAccount(STELLAR_SOURCE_ACCOUNT);
+  const sourceAccount = await server.getAccount(sourceAddress);
   const tx = new TransactionBuilder(sourceAccount, {
     fee: '100',
-    networkPassphrase: NETWORK_PASSPHRASE,
+    networkPassphrase,
   })
     .addOperation(
       contract.call(

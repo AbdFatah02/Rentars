@@ -281,6 +281,24 @@ export interface Booking {
   tx_hash?: string | null;
   /** Explicit payment lifecycle state for UI status + retry guidance. */
   payment_status?: PaymentStatus;
+  /**
+   * Provider availability at the time the booking was created/updated.
+   * When the escrow provider is unavailable the booking is only a reservation
+   * and must never be presented as paid or escrowed.
+   */
+  provider_availability?: ProviderAvailability;
+  /**
+   * Reconciliation state for deferred escrow operations. Present when an
+   * escrow call was queued or its outcome is unresolved.
+   */
+  reconciliation_state?: ReconciliationState;
+  /**
+   * ISO timestamp after which an unpaid reservation hold expires and the
+   * booking is released. Null/absent when no hold applies.
+   */
+  hold_expires_at?: string | null;
+  /** True when the reservation hold has expired and been released. */
+  hold_released?: boolean;
   rules_acknowledged_at?: string | null;
   dispute_reason?: string | null;
   created_at: string;
@@ -291,6 +309,70 @@ export interface Booking {
   display_amount?: string;
   rate_timestamp_ms?: number;
   rate_stale?: boolean;
+}
+
+// ─── Provider availability & reconciliation ──────────────────────────────────
+
+/**
+ * Availability of an external provider (escrow / Stellar) as reported by the
+ * operational health signal. `degraded` means calls may time out or fail
+ * intermittently; `unavailable` means the circuit breaker is open.
+ */
+export type ProviderAvailability = 'available' | 'degraded' | 'unavailable';
+
+/**
+ * Reconciliation state for escrow operations that could not be confirmed
+ * synchronously. Deferred operations are durable and must not be duplicated
+ * on recovery.
+ */
+export type ReconciliationState =
+  | 'not_required'
+  | 'queued'
+  | 'in_progress'
+  | 'reconciled'
+  | 'failed';
+
+/** True when the provider is not fully available. */
+export function isProviderUnavailable(
+  availability?: ProviderAvailability | null,
+): boolean {
+  return availability === 'degraded' || availability === 'unavailable';
+}
+
+/**
+ * True when a booking's escrow/payment state is confirmed by the provider.
+ * Never returns true while the provider is unavailable or reconciliation is
+ * still pending, so UI never implies funds are held.
+ */
+export function isEscrowConfirmed(booking: {
+  escrow_status?: string | null;
+  payment_status?: PaymentStatus | null;
+  provider_availability?: ProviderAvailability | null;
+  reconciliation_state?: ReconciliationState | null;
+}): boolean {
+  if (isProviderUnavailable(booking.provider_availability)) return false;
+  if (
+    booking.reconciliation_state === 'queued' ||
+    booking.reconciliation_state === 'in_progress' ||
+    booking.reconciliation_state === 'failed'
+  ) {
+    return false;
+  }
+  return (
+    booking.escrow_status === 'locked' ||
+    booking.escrow_status === 'released' ||
+    isPaymentConfirmed(booking.payment_status)
+  );
+}
+
+/** True when an unpaid reservation hold has passed its expiry timestamp. */
+export function isHoldExpired(
+  holdExpiresAt?: string | null,
+  now: number = Date.now(),
+): boolean {
+  if (!holdExpiresAt) return false;
+  const expires = Date.parse(holdExpiresAt);
+  return Number.isFinite(expires) && expires <= now;
 }
 
 // ─── Dispute timeline (participant-safe read model) ──────────────────────────

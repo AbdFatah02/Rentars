@@ -52,6 +52,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_event_id_user
   ON notifications (user_id, event_id)
   WHERE event_id IS NOT NULL;
 
+-- Message notifications must carry a stable, deterministic event ID derived
+-- from the durable message row (e.g. 'message:<message_id>') so that retried
+-- or duplicated realtime deliveries collapse onto a single notification.
+-- Backfill any legacy message notifications that lack an event_id.
+UPDATE notifications
+   SET event_id = 'message:' || COALESCE(
+         NULLIF(metadata->>'message_id', ''),
+         NULLIF(metadata->>'messageId', ''),
+         id::text
+       )
+ WHERE type = 'message_received'
+   AND event_id IS NULL;
+
+-- Enforce that message notifications always have an event_id so the unique
+-- index above is guaranteed to deduplicate them.
+ALTER TABLE notifications
+  DROP CONSTRAINT IF EXISTS notifications_message_event_id_check;
+ALTER TABLE notifications
+  ADD CONSTRAINT notifications_message_event_id_check
+    CHECK (type <> 'message_received' OR event_id IS NOT NULL);
+
+-- Delivery of a notification is not a read receipt: a notification row must
+-- never be created already marked as read for a message event.  Read state
+-- lives on the durable per-user message read markers, not on notifications.
+ALTER TABLE notifications
+  DROP CONSTRAINT IF EXISTS notifications_message_not_preread_check;
+ALTER TABLE notifications
+  ADD CONSTRAINT notifications_message_not_preread_check
+    CHECK (type <> 'message_received' OR read_at IS NULL);
+
 -- Category-filtered listing index.
 CREATE INDEX IF NOT EXISTS idx_notifications_user_category_created
   ON notifications (user_id, category, created_at DESC);

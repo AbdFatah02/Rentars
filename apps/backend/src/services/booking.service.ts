@@ -1384,8 +1384,22 @@ export class BookingService {
       }
     }
 
-    // 6. Create TrustlessWork escrow (after local reservation succeeds).
+    // 6. Separate booking reservation from escrow confirmation.
+    //
+    // The local reservation (step 5) already holds the dates in `Pending`
+    // status. Escrow creation is a provider-dependent operation: during a
+    // Trustless Work / Stellar outage we must NOT imply funds are held, and we
+    // must not roll back the reservation (which would invite unsafe duplicate
+    // payment attempts). Instead we keep the booking as an unpaid hold with an
+    // explicit expiry and durably queue the escrow creation for idempotent
+    // replay on recovery.
+    const expiresAt = new Date(
+      Date.now() + (env.PENDING_BOOKING_EXPIRY_HOURS ?? 24) * 3_600_000,
+    ).toISOString();
+
     let escrowId: string | undefined;
+    let escrowDeferred = false;
+    let escrowDeferralReason: string | undefined;
 
     loggingService.logBlockchainOperation('createEscrow', {
       propertyId: property_id,
@@ -1417,28 +1431,23 @@ export class BookingService {
         String(err),
       );
       incCounter(escrowFailuresTotal, { operation: 'create_escrow' });
-      // Roll back the DB reservation so the slot is freed
-      await supabase.from('bookings').delete().eq('id', bookingId);
-      return {
-        success: false,
-        error: `Failed to create escrow: ${String(err)}`,
-      };
+      escrowDeferred = true;
+      escrowDeferralReason = String(err);
     }
 
-    // 7. Attach escrow_id and expiry timestamp to the reserved booking.
-    const expiresAt = new Date(
-      Date.now() + (env.PENDING_BOOKING_EXPIRY_HOURS ?? 24) * 3_600_000,
-    ).toISOString();
-
+    // 7. Attach escrow_id (when available) and the hold expiry to the reserved
+    //    booking. When escrow creation was deferred, the booking remains an
+    //    unpaid hold: no escrow_id is recorded and no paid/escrowed state is
+    //    implied.
     const { data: bookingData, error: updateError } = await supabase
       .from('bookings')
-      .update({ escrow_id: escrowId, expires_at: expiresAt })
+      .update({ escrow_id: escrowId ?? null, expires_at: expiresAt })
       .eq('id', bookingId)
       .select()
       .single();
 
     if (updateError) {
-      // Attempt escrow rollback
+      // Attempt escrow rollback only if we actually created one.
       try {
         if (escrowId) await trustlessWorkClient.cancelEscrow(escrowId);
       } catch (rollbackErr) {
@@ -1448,6 +1457,48 @@ export class BookingService {
     }
 
     const booking = bookingData as Booking;
+
+    if (escrowDeferred) {
+      // Durably queue the deferred escrow creation so recovery replays it
+      // exactly once (idempotency key scoped to the booking). The hold expires
+      // at `expiresAt` if the provider does not recover in time.
+      const idempotencyKey = `escrow-create:${booking.id}`;
+      const { error: queueError } = await supabase
+        .from('deferred_provider_operations')
+        .upsert(
+          {
+            idempotency_key: idempotencyKey,
+            operation: 'create_escrow',
+            booking_id: booking.id,
+            payload: {
+              propertyId: property_id,
+              bookingId: booking.id,
+              buyerAddress: buyerStellarAddress,
+              sellerAddress: ownerStellarAddress,
+              amountUsdc: String(chargedTotal),
+              checkIn: check_in,
+              checkOut: check_out,
+            },
+            status: 'pending',
+            attempts: 0,
+            last_error: escrowDeferralReason ?? null,
+            expires_at: expiresAt,
+          },
+          { onConflict: 'idempotency_key' },
+        );
+
+      if (queueError) {
+        console.warn('[BookingService] Failed to queue deferred escrow creation:', queueError);
+      }
+
+      // Tell the tenant the hold is reserved but payment is not yet confirmed.
+      createNotification(tenant_id, 'booking_escrow_pending', {
+        booking_id: booking.id,
+        property_id,
+        expires_at: expiresAt,
+        provider_unavailable: true,
+      }).catch(() => {});
+    }
 
     // Record initial history entry for the Pending state.
     supabase
@@ -1868,6 +1919,67 @@ export class BookingService {
     return { success: true, data: updatedData };
   }
 
+  // ── Expire unpaid holds ────────────────────────────────────────────────────
+
+  /**
+   * Release expired unpaid holds.
+   *
+   * A `Pending` booking whose `expires_at` has passed and which has no
+   * confirmed escrow is an unpaid hold: it must be released so the dates are
+   * freed and no false paid/escrowed state lingers. Bookings that do have an
+   * escrow_id are left to the refund/cancellation flow.
+   *
+   * @param now - Current time (injectable for tests)
+   * @returns Number of holds expired
+   */
+  async expireUnpaidHolds(now: Date = new Date()): Promise<ServiceResponse<{ expired: number }>> {
+    const nowIso = now.toISOString();
+
+    const { data: staleHolds, error: fetchError } = await supabase
+      .from('bookings')
+      .select('id, tenant_id, property_id')
+      .eq('status', 'Pending')
+      .is('escrow_id', null)
+      .lt('expires_at', nowIso);
+
+    if (fetchError) {
+      return { success: false, error: fetchError.message };
+    }
+
+    let expired = 0;
+    for (const hold of staleHolds ?? []) {
+      const transitionResult = await this.transitionStatus(
+        hold.id,
+        'Pending',
+        'Expired',
+        hold.tenant_id ?? 'system',
+        'Unpaid hold expired',
+      );
+      if (!transitionResult.success) {
+        console.warn('[BookingService] Failed to expire unpaid hold:', hold.id, transitionResult.error);
+        continue;
+      }
+      expired += 1;
+
+      // Cancel any deferred escrow creation for this hold so recovery does not
+      // create an escrow for an expired reservation.
+      await supabase
+        .from('deferred_provider_operations')
+        .update({ status: 'cancelled', updated_at: nowIso })
+        .eq('booking_id', hold.id)
+        .eq('status', 'pending');
+
+      if (hold.tenant_id) {
+        createNotification(hold.tenant_id, 'booking_hold_expired', {
+          booking_id: hold.id,
+          property_id: hold.property_id,
+        }).catch(() => {});
+      }
+    }
+
+    return { success: true, data: { expired } };
+  }
+
   // ── Confirm ────────────────────────────────────────────────────────────────
 
   /**
@@ -1918,25 +2030,34 @@ export class BookingService {
       };
     }
 
-    // Release escrow to owner
-    if (booking.escrow_id) {
-      loggingService.logBlockchainOperation('releaseEscrow', {
-        bookingId,
-        userId,
-        escrowId: booking.escrow_id,
-      });
+    // Release escrow to owner. A booking without an escrow_id is an unpaid
+    // hold (escrow creation was deferred during a provider outage) — it must
+    // not be confirmed as paid/escrowed until the provider confirms escrow.
+    if (!booking.escrow_id) {
+      return {
+        success: false,
+        error: 'Escrow has not been confirmed for this booking yet — payment is pending provider availability',
+        statusCode: 409,
+        code: 'ESCROW_PENDING',
+      };
+    }
 
-      try {
-        await trustlessWorkClient.releaseEscrow(booking.escrow_id, 'Booking confirmed by host');
-      } catch (err) {
-        loggingService.logBlockchainOperation(
-          'releaseEscrow',
-          { bookingId, userId, escrowId: booking.escrow_id },
-          undefined,
-          String(err),
-        );
-        return { success: false, error: `Failed to release escrow: ${String(err)}` };
-      }
+    loggingService.logBlockchainOperation('releaseEscrow', {
+      bookingId,
+      userId,
+      escrowId: booking.escrow_id,
+    });
+
+    try {
+      await trustlessWorkClient.releaseEscrow(booking.escrow_id, 'Booking confirmed by host');
+    } catch (err) {
+      loggingService.logBlockchainOperation(
+        'releaseEscrow',
+        { bookingId, userId, escrowId: booking.escrow_id },
+        undefined,
+        String(err),
+      );
+      return { success: false, error: `Failed to release escrow: ${String(err)}` };
     }
 
     const transitionResult = await this.transitionStatus(
@@ -2038,6 +2159,17 @@ export class BookingService {
         success: false,
         error: 'Forbidden: only the tenant can complete a booking',
         statusCode: 403,
+      };
+    }
+
+    // A booking without an escrow_id is an unpaid hold — it cannot be completed
+    // as paid/escrowed until the provider confirms escrow.
+    if (!booking.escrow_id) {
+      return {
+        success: false,
+        error: 'Escrow has not been confirmed for this booking yet — payment is pending provider availability',
+        statusCode: 409,
+        code: 'ESCROW_PENDING',
       };
     }
 

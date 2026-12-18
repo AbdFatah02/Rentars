@@ -22,6 +22,16 @@
  *  - When on-chain and provider state disagree, the payment is quarantined
  *    (under_review) and the disagreement is recorded — never silently resolved.
  *
+ * Outage / reconciliation behavior (#957):
+ *  - A callback is the only path that may move a payment to a paid/escrowed
+ *    state. Booking reservation never implies funds are held.
+ *  - Callback processing is idempotent: the replay ledger, the append-only
+ *    ledger and escrow-operation reconciliation are all keyed on the provider
+ *    event / operation key, so a provider retry after a timeout-after-success
+ *    cannot duplicate financial effects.
+ *  - When the provider or on-chain verification is unavailable we return 503
+ *    so the provider retries; we never optimistically settle.
+ *
  * Provider responses follow HTTP semantics:
  *  - 200 with { status: 'acknowledged' } on valid new event
  *  - 200 with { status: 'replayed' } on recognised duplicate
@@ -72,6 +82,17 @@ const REPLAY_TTL_HOURS = 24;
 const TERMINAL_SETTLEMENT_STATUSES: ReadonlySet<string> = new Set([
   'paid',
   'refunded',
+]);
+
+/**
+ * Canonical statuses that imply funds are held / escrowed. These may only be
+ * reached from a provider-confirmed callback — never from a booking
+ * reservation or an optimistic local write during a provider outage.
+ */
+const ESCROWED_STATUSES: ReadonlySet<string> = new Set([
+  'paid',
+  'escrowed',
+  'funded',
 ]);
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────
@@ -231,12 +252,56 @@ async function recordEvent(
 }
 
 /**
+ * Append a validated provider event to the canonical, append-only payment
+ * ledger. The ledger is idempotent on `eventId`, so a provider retry after a
+ * timeout-after-success cannot create duplicate ledger rows.
+ */
+async function appendLedgerEvent(input: {
+  paymentId: string;
+  bookingId: string;
+  providerAccountId: string;
+  eventId: string;
+  eventHash: string;
+  canonicalStatus: string;
+  amountStroops: bigint;
+  txHash: string | null;
+  correlationId: string;
+  rawPayload: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    await appendPaymentEvent({
+      paymentId: input.paymentId,
+      bookingId: input.bookingId,
+      providerAccountId: input.providerAccountId,
+      eventId: input.eventId,
+      eventHash: input.eventHash,
+      status: input.canonicalStatus,
+      amountStroops: input.amountStroops,
+      txHash: input.txHash,
+      correlationId: input.correlationId,
+      payload: input.rawPayload,
+    } as unknown as Parameters<typeof appendPaymentEvent>[0]);
+  } catch (err) {
+    // The ledger append is best-effort relative to the replay ledger: a
+    // duplicate eventId is expected on retries and must not fail the callback.
+    logCallback('warn', 'failed to append payment ledger event', {
+      correlationId: input.correlationId,
+      bookingId: input.bookingId,
+      eventId: input.eventId,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+  }
+}
+
+/**
  * Reconcile an escrow operation referenced by a callback.
  *
  * When the callback carries an operation key/type, the operation state
  * machine is advanced from `pending`/`ambiguous` to a terminal state using
  * the provider's authoritative outcome. This is what allows a timed-out
- * submission to be resolved without a second external call.
+ * submission to be resolved without a second external call, and it is
+ * idempotent on the operation key so a retried callback cannot duplicate
+ * the operation.
  */
 async function reconcileFromCallback(
   body: CallbackBody,
@@ -356,7 +421,7 @@ export async function verifyAndProcessCallback(
       ...ctx,
       eventAgeMs: eventAge,
     });
-    return {
+    return finish({
       status: 'invalid_timestamp',
       httpStatus: 400,
       message: 'Event timestamp outside acceptable window',
@@ -370,7 +435,7 @@ export async function verifyAndProcessCallback(
       ...ctx,
       providerAccountId: body.providerAccountId,
     });
-    return {
+    return finish({
       status: 'mismatch',
       httpStatus: 422,
       message: 'Provider account identity mismatch',
@@ -382,7 +447,7 @@ export async function verifyAndProcessCallback(
 
   if (await isReplay(body.eventId)) {
     logCallback('info', 'duplicate callback event ignored', ctx);
-    return {
+    return finish({
       status: 'replayed',
       httpStatus: 200,
       message: 'Event already processed',
@@ -395,7 +460,7 @@ export async function verifyAndProcessCallback(
   if (!payment) {
     // Booking not found — could be a test event or mis-routed webhook
     logCallback('warn', 'no payment found for booking', ctx);
-    return {
+    return finish({
       status: 'mismatch',
       httpStatus: 422,
       message: 'Booking not found',
@@ -414,7 +479,7 @@ export async function verifyAndProcessCallback(
       ...ctx,
       error: bookingError.message,
     });
-    return {
+    return finish({
       status: 'quarantined',
       httpStatus: 503,
       message: 'Booking verification is temporarily unavailable; retry the event',
@@ -450,12 +515,12 @@ export async function verifyAndProcessCallback(
       {
         ...body,
         _reason: 'amount_mismatch',
-        _correlationId: correlationId,
+        _correlationId: ctx.correlationId,
       } as unknown as Record<string, unknown>,
     );
     // Record in replay ledger to avoid re-processing
     await recordEvent(body.eventId, body.bookingId, eventHash, ctx);
-    return {
+    return finish({
       status: 'mismatch',
       httpStatus: 422,
       message: 'Amount mismatch — payment under review',
@@ -498,7 +563,8 @@ export async function verifyAndProcessCallback(
 
     if (verification.status === 'unavailable') {
       // Do NOT transition; ask the provider to retry so we never settle on
-      // unverifiable evidence.
+      // unverifiable evidence. The event is not recorded in the replay ledger
+      // so the retry is processed as new.
       logCallback('error', 'on-chain verification unavailable', {
         ...ctx,
         reason: verification.reason,
@@ -548,7 +614,7 @@ export async function verifyAndProcessCallback(
     canonicalStatus,
     amountStroops: incomingStroops,
     txHash: body.txHash ?? null,
-    correlationId,
+    correlationId: ctx.correlationId,
     rawPayload: body as unknown as Record<string, unknown>,
   });
 
@@ -556,7 +622,7 @@ export async function verifyAndProcessCallback(
   const derived = await derivePaymentStatus(payment.id);
   if (!derived.success) {
     console.error(
-      `[Callback] Failed to derive status for payment=${payment.id} correlationId=${correlationId}:`,
+      `[Callback] Failed to derive status for payment=${payment.id} correlationId=${ctx.correlationId}:`,
       derived.error,
     );
   }
@@ -566,7 +632,7 @@ export async function verifyAndProcessCallback(
     canonicalStatus,
     {
       ...body,
-      _correlationId: correlationId,
+      _correlationId: ctx.correlationId,
     } as unknown as Record<string, unknown>,
     body.txHash ?? null,
   );
@@ -595,7 +661,36 @@ export async function verifyAndProcessCallback(
       ...ctx,
       paymentId: payment.id,
     });
-    return {
+    return finish({
+      status: 'quarantined',
+      httpStatus: 200,
+      message: 'Event received; payment under review',
+    });
+  }
+
+  // ── 8c. Never imply escrowed funds without provider confirmation ──────────
+  // A booking reservation must never surface a paid/escrowed state. If the
+  // transition produced an escrowed status for a non-terminal provider event
+  // that we could not corroborate, quarantine instead of advertising funds.
+  if (
+    ESCROWED_STATUSES.has(transition.payment.status) &&
+    !TERMINAL_SETTLEMENT_STATUSES.has(canonicalStatus)
+  ) {
+    logCallback('error', 'escrowed state without provider confirmation', {
+      ...ctx,
+      paymentId: payment.id,
+      canonicalStatus,
+      resultingStatus: transition.payment.status,
+    });
+    await transitionPaymentStatus(
+      payment.id,
+      'under_review',
+      {
+        ...body,
+        _reason: 'escrowed_without_provider_confirmation',
+      } as unknown as Record<string, unknown>,
+    );
+    return finish({
       status: 'quarantined',
       httpStatus: 200,
       message: 'Event received; payment under review',
@@ -606,7 +701,9 @@ export async function verifyAndProcessCallback(
   // Runs after the payment transition so the operation state machine sees
   // the authoritative provider outcome. Duplicate callbacks are already
   // filtered by the replay ledger above, and reconciliation itself is
-  // idempotent on the operation key.
+  // idempotent on the operation key — so a provider retry after a
+  // timeout-after-success resolves the pending operation without creating a
+  // second one.
   await reconcileFromCallback(body, canonicalStatus, ctx);
 
   const { replayed } = transition;
@@ -616,7 +713,7 @@ export async function verifyAndProcessCallback(
       ...ctx,
       paymentId: payment.id,
     });
-    return {
+    return finish({
       status: 'quarantined',
       httpStatus: 200,
       message: 'Event received; payment under review',
@@ -629,7 +726,7 @@ export async function verifyAndProcessCallback(
     canonicalStatus,
   });
 
-  return {
+  return finish({
     status: replayed ? 'replayed' : 'acknowledged',
     httpStatus: 200,
     message: replayed ? 'Event already processed' : 'Event acknowledged',

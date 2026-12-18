@@ -29,7 +29,33 @@ export interface RetryCorrelationContext {
  */
 export type RetryFailureClass = 'transient' | 'ambiguous' | 'permanent';
 
-export interface OperationRetryOptions extends RetryOptions {
+/**
+ * Bounded retry policy for provider-facing operations (escrow, payments).
+ * Every field is optional so existing callers keep working; when supplied the
+ * policy is enforced on top of `RetryOptions`.
+ */
+export interface RetryPolicy extends RetryOptions {
+  /**
+   * Hard ceiling on the total wall-clock time spent retrying (including
+   * sleeps). When exceeded the operation fails with
+   * `OperationRetryExhaustedError` instead of retrying indefinitely.
+   */
+  totalTimeoutMs?: number;
+  /**
+   * Per-attempt timeout. If `fn` does not settle within this window the
+   * attempt is aborted and classified as `ambiguous` (the provider may have
+   * accepted the request), so it is never retried blindly.
+   */
+  attemptTimeoutMs?: number;
+  /**
+   * Maximum number of retries allowed for `transient` failures. Defaults to
+   * `maxAttempts - 1`. Useful for circuit-breaker style callers that want a
+   * small retry budget while keeping `maxAttempts` semantics explicit.
+   */
+  maxRetries?: number;
+}
+
+export interface OperationRetryOptions extends RetryPolicy {
   /** Durable operation key; all attempts are tied to this key. */
   operationKey: string;
   /** Correlation identifiers propagated into logs. */
@@ -47,6 +73,68 @@ export interface OperationRetryOptions extends RetryOptions {
   reconcileAmbiguous?: (error: unknown) => Promise<boolean>;
   /** Optional logger override (defaults to console). */
   logger?: Pick<Console, 'log' | 'warn' | 'error'>;
+}
+
+/**
+ * Thrown when an individual attempt exceeds `attemptTimeoutMs`. Treated as an
+ * ambiguous outcome by default because the provider may have processed the
+ * request before the timeout fired.
+ */
+export class AttemptTimeoutError extends Error {
+  constructor(
+    message: string,
+    public readonly operationKey: string,
+    public readonly timeoutMs: number
+  ) {
+    super(message);
+    this.name = 'AttemptTimeoutError';
+  }
+}
+
+/**
+ * Default classifier for provider-facing operations. Maps common HTTP/network
+ * error shapes to a failure class so escrow and payment calls behave
+ * consistently during provider outages:
+ * - timeouts / aborted requests / 5xx / 429 / network errors → `transient`
+ * - explicit "outcome unknown" markers → `ambiguous`
+ * - 4xx validation / business-rule errors → `permanent`
+ */
+export function classifyProviderError(error: unknown): RetryFailureClass {
+  if (error instanceof AttemptTimeoutError) return 'ambiguous';
+  if (error instanceof AmbiguousOperationError) return 'ambiguous';
+
+  const anyErr = error as { status?: number; statusCode?: number; code?: string; name?: string; message?: string } | null;
+  const status = anyErr?.status ?? anyErr?.statusCode;
+  const code = (anyErr?.code ?? '').toUpperCase();
+  const name = (anyErr?.name ?? '').toUpperCase();
+  const message = (anyErr?.message ?? String(error ?? '')).toLowerCase();
+
+  if (
+    name.includes('ABORT') ||
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    message.includes('timeout') ||
+    message.includes('timed out') ||
+    message.includes('outcome unknown') ||
+    message.includes('ambiguous')
+  ) {
+    return 'ambiguous';
+  }
+
+  if (typeof status === 'number') {
+    if (status === 429 || status >= 500) return 'transient';
+    if (status >= 400) return 'permanent';
+  }
+
+  if (message.includes('network') || message.includes('socket hang up')) {
+    return 'transient';
+  }
+
+  return 'transient';
 }
 
 export class AmbiguousOperationError extends Error {
@@ -123,6 +211,41 @@ const DEFAULT_RETRY_OPTIONS: Required<RetryOptions> = {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Race a promise against a timeout. The timer is always cleared so no dangling
+ * handles keep the process alive. On timeout an `AttemptTimeoutError` is
+ * thrown; the underlying promise is left to settle (its result is ignored).
+ */
+async function withAttemptTimeout<T>(
+  fn: () => Promise<T>,
+  timeoutMs: number | undefined,
+  operationKey: string
+): Promise<T> {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fn();
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new AttemptTimeoutError(
+              `Operation ${operationKey} timed out after ${timeoutMs}ms`,
+              operationKey,
+              timeoutMs
+            )
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
@@ -215,15 +338,51 @@ export async function retryOperation<T>(
   };
   const prefix = formatCorrelation(correlation);
 
+  // Bounded retry policy: cap total retries and total wall-clock time.
+  const maxRetries =
+    options.maxRetries !== undefined &&
+    Number.isFinite(options.maxRetries) &&
+    options.maxRetries >= 0
+      ? Math.floor(options.maxRetries)
+      : config.maxAttempts - 1;
+  const maxAttempts = Math.min(config.maxAttempts, maxRetries + 1);
+  const totalTimeoutMs =
+    options.totalTimeoutMs !== undefined &&
+    Number.isFinite(options.totalTimeoutMs) &&
+    options.totalTimeoutMs > 0
+      ? Math.floor(options.totalTimeoutMs)
+      : undefined;
+  const attemptTimeoutMs =
+    options.attemptTimeoutMs !== undefined &&
+    Number.isFinite(options.attemptTimeoutMs) &&
+    options.attemptTimeoutMs > 0
+      ? Math.floor(options.attemptTimeoutMs)
+      : undefined;
+  const startedAt = Date.now();
+
   let attempt = 0;
   let lastError: unknown;
 
-  while (attempt < config.maxAttempts) {
+  while (attempt < maxAttempts) {
+    if (totalTimeoutMs !== undefined && Date.now() - startedAt >= totalTimeoutMs) {
+      logger.error(`${prefix}operation exceeded total timeout of ${totalTimeoutMs}ms`);
+      throw new OperationRetryExhaustedError(
+        `Operation ${options.operationKey} exceeded total timeout of ${totalTimeoutMs}ms`,
+        options.operationKey,
+        attempt,
+        lastError
+      );
+    }
+
     attempt++;
-    logger.log(`${prefix}operation attempt ${attempt}/${config.maxAttempts}`);
+    logger.log(`${prefix}operation attempt ${attempt}/${maxAttempts}`);
 
     try {
-      const result = await fn(attempt);
+      const result = await withAttemptTimeout(
+        () => fn(attempt),
+        attemptTimeoutMs,
+        options.operationKey
+      );
       if (attempt > 1) {
         logger.log(`${prefix}operation succeeded on attempt ${attempt}`);
       }
@@ -269,19 +428,32 @@ export async function retryOperation<T>(
         logger.warn(`${prefix}operation transient failure: ${message}`);
       }
 
-      if (attempt >= config.maxAttempts) {
+      if (attempt >= maxAttempts) {
         logger.error(
-          `${prefix}operation exhausted ${config.maxAttempts} attempts`
+          `${prefix}operation exhausted ${maxAttempts} attempts`
         );
         throw new OperationRetryExhaustedError(
-          `Operation ${options.operationKey} failed after ${config.maxAttempts} attempts`,
+          `Operation ${options.operationKey} failed after ${maxAttempts} attempts`,
           options.operationKey,
           attempt,
           lastError
         );
       }
 
-      const delay = calculateNextDelay(attempt - 1, config);
+      let delay = calculateNextDelay(attempt - 1, config);
+      if (totalTimeoutMs !== undefined) {
+        const remaining = totalTimeoutMs - (Date.now() - startedAt);
+        if (remaining <= 0) {
+          logger.error(`${prefix}operation exceeded total timeout of ${totalTimeoutMs}ms`);
+          throw new OperationRetryExhaustedError(
+            `Operation ${options.operationKey} exceeded total timeout of ${totalTimeoutMs}ms`,
+            options.operationKey,
+            attempt,
+            lastError
+          );
+        }
+        delay = Math.min(delay, remaining);
+      }
       logger.log(`${prefix}retrying in ${delay}ms`);
       await sleep(delay);
     }

@@ -15,46 +15,33 @@
  * wallet layer and is fully independent of the auth mechanism.
  */
 
-import { Horizon, Networks, Transaction } from '@stellar/stellar-sdk';
+import { Horizon, Transaction } from '@stellar/stellar-sdk';
 import { updatePaymentStatus, getPaymentStatus } from './payment.service.js';
 import { usdcToStroops } from '@/utils/payment.utils.js';
+import {
+  getStellarConfig,
+  assertWalletNetworkMatches,
+  type StellarNetwork,
+} from '@/config/stellar.config.js';
 
 const CONFIRMATION_TIMEOUT_MS = 120_000; // 2 minutes max wait (was 60 s)
 /** Starting interval; doubles each attempt up to MAX_POLL_INTERVAL_MS. */
 const INITIAL_POLL_INTERVAL_MS = 2_000;
 const MAX_POLL_INTERVAL_MS = 15_000;
 
-export type StellarNetwork = 'testnet' | 'mainnet';
-
-interface NetworkConfig {
-  network: StellarNetwork;
-  passphrase: string;
-  horizonUrl: string;
-}
+export type { StellarNetwork };
 
 /**
- * Centralized network configuration. The active network is resolved from the
- * environment exactly once per call so that wallet, backend and Horizon all
- * agree on the same passphrase and endpoint.
+ * Resolve the active network configuration from the centralized config module.
+ * No network defaults or endpoints are hardcoded here — the config module is
+ * the single source of truth for passphrase, RPC/Horizon URL and contract IDs.
  */
-export function getNetworkConfig(): NetworkConfig {
-  const raw = (process.env.STELLAR_NETWORK ?? 'testnet').toLowerCase();
-  if (raw !== 'testnet' && raw !== 'mainnet') {
-    throw new Error(`Unsupported STELLAR_NETWORK: ${raw}`);
-  }
-  const network = raw as StellarNetwork;
-  return {
-    network,
-    passphrase: network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET,
-    horizonUrl:
-      network === 'mainnet'
-        ? 'https://horizon.stellar.org'
-        : 'https://horizon-testnet.stellar.org',
-  };
+export function getNetworkConfig() {
+  return getStellarConfig();
 }
 
 function getHorizonServer(): Horizon.Server {
-  return new Horizon.Server(getNetworkConfig().horizonUrl);
+  return new Horizon.Server(getStellarConfig().rpcUrl);
 }
 
 /**
@@ -63,13 +50,7 @@ function getHorizonServer(): Horizon.Server {
  * submitted or accepted for a booking.
  */
 export function assertNetworkMatches(walletNetwork?: string): StellarNetwork {
-  const { network } = getNetworkConfig();
-  if (walletNetwork && walletNetwork.toLowerCase() !== network) {
-    throw new Error(
-      `Network mismatch: wallet is on ${walletNetwork} but backend is on ${network}`,
-    );
-  }
-  return network;
+  return assertWalletNetworkMatches(walletNetwork);
 }
 
 /**
@@ -80,10 +61,10 @@ export function assertNetworkMatches(walletNetwork?: string): StellarNetwork {
 export function validateSignedPaymentTransaction(
   signedXdr: string,
   expectedAmountStroops: bigint,
+  walletNetwork?: string,
 ): void {
-  const { passphrase } = getNetworkConfig();
-  const issuer = process.env.STELLAR_USDC_ISSUER;
-  if (!issuer) throw new Error('STELLAR_USDC_ISSUER is not configured');
+  assertNetworkMatches(walletNetwork);
+  const { passphrase, usdcIssuer: issuer } = getStellarConfig();
 
   const transaction = new Transaction(signedXdr, passphrase);
   if (transaction.operations.length !== 1) {
@@ -119,7 +100,7 @@ export async function submitTransaction(
   signedXdr: string,
   walletNetwork?: string,
 ): Promise<SubmitResult> {
-  const { network, passphrase } = getNetworkConfig();
+  const { network, passphrase } = getStellarConfig();
   assertNetworkMatches(walletNetwork);
 
   const server = getHorizonServer();
@@ -208,7 +189,7 @@ export async function retryTransaction(
     throw new Error(`Cannot retry payment in status: ${payment.status}`);
   }
 
-  const { network } = getNetworkConfig();
+  const { network } = getStellarConfig();
   assertNetworkMatches(walletNetwork);
 
   let txHash: string;
@@ -218,7 +199,7 @@ export async function retryTransaction(
     txHash = payment.stellar_tx_hash;
   } else {
     if (!signedXdr) throw new Error('signedXdr required for payments that were never submitted');
-    validateSignedPaymentTransaction(signedXdr, payment.amount_stroops);
+    validateSignedPaymentTransaction(signedXdr, payment.amount_stroops, walletNetwork);
     const result = await submitTransaction(signedXdr, walletNetwork);
     txHash = result.txHash;
     await updatePaymentStatus(paymentId, txHash, 'submitted');

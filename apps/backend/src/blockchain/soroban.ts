@@ -15,7 +15,42 @@ const MAX_POLL_ATTEMPTS = 30;
 
 const SIMULATION_CACHE_TTL_MS = 5000;
 
+/**
+ * Validate the centralized Stellar network configuration before any RPC
+ * client is constructed. A missing/malformed RPC URL or network passphrase
+ * must fail loudly rather than silently falling back to a default network.
+ */
+function assertValidNetworkConfig(): void {
+  if (!STELLAR_RPC_URL || typeof STELLAR_RPC_URL !== 'string') {
+    throw new TransactionError(
+      'Stellar RPC URL is not configured (STELLAR_RPC_URL)',
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(STELLAR_RPC_URL);
+  } catch {
+    throw new TransactionError(
+      `Stellar RPC URL is malformed: ${STELLAR_RPC_URL}`,
+    );
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new TransactionError(
+      `Stellar RPC URL must use http(s): ${STELLAR_RPC_URL}`,
+    );
+  }
+
+  if (!NETWORK_PASSPHRASE || typeof NETWORK_PASSPHRASE !== 'string') {
+    throw new TransactionError(
+      'Stellar network passphrase is not configured (STELLAR_NETWORK_PASSPHRASE)',
+    );
+  }
+}
+
 export function getSorobanServer(): rpc.Server {
+  assertValidNetworkConfig();
   return new rpc.Server(STELLAR_RPC_URL, {
     allowHttp: STELLAR_RPC_URL.startsWith('http://'),
   });
@@ -91,6 +126,7 @@ export function buildFeeBump(
   innerTx: Transaction,
   feeSourceKeypair: Keypair,
 ): FeeBumpTransaction {
+  assertValidNetworkConfig();
   const bumpFee = String(Math.max(200, Number(BASE_FEE) * 10));
   const feeBump = TransactionBuilder.buildFeeBumpTransaction(
     feeSourceKeypair,
@@ -323,6 +359,7 @@ export function buildSimulationTransaction(
   operations: xdr.Operation[],
   fee = BASE_FEE,
 ): Transaction {
+  assertValidNetworkConfig();
   const builder = new TransactionBuilder(sourceAccount, {
     fee,
     networkPassphrase: NETWORK_PASSPHRASE,

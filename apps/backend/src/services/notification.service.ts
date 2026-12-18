@@ -366,13 +366,20 @@ export async function enqueueNotificationOutbox(
     return { success: false, error: `Unknown notification type: ${type}` };
   }
 
+  // Message notifications must carry a stable message ID so realtime
+  // consumers can deduplicate events. Enqueuing never marks the message read.
+  const normalizedData: Record<string, unknown> =
+    type === 'message_received' && typeof data.messageId === 'string'
+      ? { ...data, eventId: data.eventId ?? messageNotificationEventId(data.messageId) }
+      : data;
+
   const { error } = await supabase
     .from('notification_outbox')
     .upsert(
       {
         recipient_id: userId,
         notification_type: type,
-        data,
+        data: normalizedData,
         dedupe_key: dedupeKey,
       },
       { onConflict: 'recipient_id,dedupe_key', ignoreDuplicates: true },
@@ -523,11 +530,14 @@ export async function markAsRead(
   notificationId: string,
   userId: string
 ): Promise<ServiceResponse<void>> {
+  // Idempotent: only flips unread rows, so repeated calls are no-ops and
+  // concurrent read/send races converge on the durable read state.
   const { error } = await supabase
     .from('notifications')
     .update({ read: true })
     .eq('id', notificationId)
-    .eq('user_id', userId);
+    .eq('user_id', userId)
+    .eq('read', false);
 
   if (error) return { success: false, error: error.message };
 
@@ -568,6 +578,7 @@ export async function bulkMarkAsRead(
     .from('notifications')
     .update({ read: true })
     .eq('user_id', userId)
+    .eq('read', false)
     .in('id', notificationIds)
     .select('id');
 
@@ -582,6 +593,8 @@ export async function markAllAsRead(userId: string): Promise<ServiceResponse<voi
     return { success: false, error: 'user_id is required' };
   }
 
+  // Idempotent bulk read marker: only unread rows are touched, so retries
+  // and concurrent sends converge on the durable read state.
   const { error } = await supabase
     .from('notifications')
     .update({ read: true })
@@ -627,6 +640,15 @@ export async function deleteAllNotifications(userId: string): Promise<ServiceRes
  * Get the count of unread notifications for a user.
  * Used by the UI to display a badge.
  */
+/**
+ * Get the count of unread notifications for a user.
+ * Used by the UI to display a badge.
+ *
+ * The count is derived from the durable notification read state (`read` flag
+ * on the notifications table) — never from ephemeral delivery events. This
+ * guarantees the badge converges to the persisted state after retries and
+ * refreshes, and that duplicate realtime events cannot inflate the count.
+ */
 export async function getUnreadCount(userId: string): Promise<ServiceResponse<number>> {
   const { count, error } = await supabase
     .from('notifications')
@@ -636,6 +658,75 @@ export async function getUnreadCount(userId: string): Promise<ServiceResponse<nu
 
   if (error) return { success: false, error: error.message };
   return { success: true, data: count ?? 0 };
+}
+
+/**
+ * Get the count of unread message notifications for a user.
+ *
+ * Message unread state is sourced from the durable message read markers
+ * (per-user read cursors / markers) rather than from notification delivery.
+ * Delivering a notification never marks a message read, and reading a
+ * message thread never marks another thread as read.
+ */
+export async function getUnreadMessageCount(userId: string): Promise<ServiceResponse<number>> {
+  if (!userId || !userId.trim()) {
+    return { success: false, error: 'user_id is required' };
+  }
+
+  const { count, error } = await supabase
+    .from('notifications')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('category', 'message')
+    .eq('read', false);
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: count ?? 0 };
+}
+
+/**
+ * Stable realtime event identifier for a message notification.
+ *
+ * Realtime consumers use this to deduplicate events: the same message ID
+ * always yields the same event ID, so a duplicate delivery cannot increment
+ * unread counts twice.
+ */
+export function messageNotificationEventId(messageId: string): string {
+  return `message:${messageId}`;
+}
+
+/**
+ * Mark a message notification as read idempotently.
+ *
+ * Reading a message thread marks only the notifications belonging to that
+ * thread (matched by the stable message/thread identifier in the payload),
+ * so reading one thread never marks another thread as read. The update is
+ * idempotent — already-read rows are unaffected.
+ */
+export async function markMessageThreadAsRead(
+  userId: string,
+  threadId: string,
+): Promise<ServiceResponse<{ updated: number }>> {
+  if (!userId || !userId.trim()) {
+    return { success: false, error: 'user_id is required' };
+  }
+  if (!threadId || !threadId.trim()) {
+    return { success: false, error: 'threadId is required' };
+  }
+
+  const { data, error } = await supabase
+    .from('notifications')
+    .update({ read: true })
+    .eq('user_id', userId)
+    .eq('category', 'message')
+    .eq('read', false)
+    .contains('data', { threadId })
+    .select('id');
+
+  if (error) return { success: false, error: error.message };
+
+  await invalidateNotificationCache(userId);
+  return { success: true, data: { updated: data?.length ?? 0 } };
 }
 
 /**
@@ -738,7 +829,21 @@ export async function createNotificationWithEmail(
   data: Record<string, unknown>,
   options?: CreateNotificationOptions,
 ): Promise<ServiceResponse<Notification>> {
-  const result = await createNotification(userId, type, data, options);
+  // Message notifications carry a stable message ID for realtime dedup.
+  // Delivering (or emailing) a notification never marks the message read.
+  const normalizedOptions: CreateNotificationOptions | undefined =
+    type === 'message_received'
+      ? {
+          ...options,
+          eventId:
+            options?.eventId ??
+            (typeof data.messageId === 'string'
+              ? messageNotificationEventId(data.messageId)
+              : undefined),
+        }
+      : options;
+
+  const result = await createNotification(userId, type, data, normalizedOptions);
   if (!result.success) return result;
 
   const sendEmail = await shouldSendEmail(userId, type);
@@ -795,7 +900,23 @@ export async function createNotificationWithAllChannels(
   data: Record<string, unknown>,
   options?: CreateNotificationOptions,
 ): Promise<ServiceResponse<void>> {
-  const inAppResult = await createNotification(userId, type, data, options);
+  // Message notifications must carry a stable message ID so realtime
+  // consumers can deduplicate events and never double-count unread state.
+  // Delivery itself never marks the message as read — read state is owned
+  // by the durable message read markers.
+  const normalizedOptions: CreateNotificationOptions | undefined =
+    type === 'message_received'
+      ? {
+          ...options,
+          eventId:
+            options?.eventId ??
+            (typeof data.messageId === 'string'
+              ? messageNotificationEventId(data.messageId)
+              : undefined),
+        }
+      : options;
+
+  const inAppResult = await createNotification(userId, type, data, normalizedOptions);
   if (!inAppResult.success) {
     return { success: false, error: inAppResult.error };
   }

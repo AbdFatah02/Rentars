@@ -12,8 +12,11 @@
  */
 
 import type { Request, Response } from 'express';
-import { env } from '@/config/env.js';
-import { NETWORK_PASSPHRASE, STELLAR_RPC_URL } from '@/blockchain/config.js';
+import {
+  NETWORK_PASSPHRASE,
+  STELLAR_NETWORK,
+  STELLAR_RPC_URL,
+} from '@/blockchain/config.js';
 
 /**
  * GET /api/v1/stellar/network
@@ -30,7 +33,7 @@ import { NETWORK_PASSPHRASE, STELLAR_RPC_URL } from '@/blockchain/config.js';
  */
 export function getNetworkIdentity(_req: Request, res: Response): void {
   res.json({
-    network: env.STELLAR_NETWORK,
+    network: STELLAR_NETWORK,
     passphrase: NETWORK_PASSPHRASE,
     rpcUrl: STELLAR_RPC_URL,
   });
@@ -46,5 +49,5 @@ export function getNetworkIdentity(_req: Request, res: Response): void {
  *   style.
  */
 export function isNetworkMatch(clientNetwork: string): boolean {
-  return clientNetwork === env.STELLAR_NETWORK;
+  return clientNetwork === STELLAR_NETWORK;
 }

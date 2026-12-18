@@ -56,6 +56,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { supabase } from '@/config/supabase.js';
 import { auditLogger } from './auditLogger.service.js';
+import { getStellarNetworkConfig } from '@/config/stellar.config.js';
 import {
   amountUsdcToStroops,
   assertSupportedPrecision,
@@ -834,6 +835,61 @@ export const SUSPENDED_TENANT_PAYMENT_ERROR =
   'Tenant account is suspended; new payments cannot be initiated';
 
 /**
+ * Explicit error raised when a payment operation is attempted against a
+ * network/contract configuration that does not match the active backend
+ * network. Payment operations are refused rather than misdirected.
+ */
+export class PaymentNetworkMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PaymentNetworkMismatchError';
+  }
+}
+
+/**
+ * Validate the active Stellar network configuration and, when supplied,
+ * ensure the requested network matches the configured backend network.
+ *
+ * @param requestedNetwork - Network the caller intends to operate on.
+ * @param escrowId         - Optional escrow contract ID to validate.
+ * @returns The validated canonical network identifier.
+ * @throws  PaymentNetworkMismatchError when the configuration is invalid or
+ *          the requested network does not match the configured network.
+ */
+export function assertPaymentNetworkConfig(
+  requestedNetwork?: string | null,
+  escrowId?: string | null,
+): string {
+  let config: ReturnType<typeof getStellarNetworkConfig>;
+  try {
+    config = getStellarNetworkConfig();
+  } catch (err) {
+    throw new PaymentNetworkMismatchError(
+      `Stellar network configuration is invalid: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const configuredNetwork = config.network;
+  if (requestedNetwork && requestedNetwork !== configuredNetwork) {
+    throw new PaymentNetworkMismatchError(
+      `Network mismatch: backend is configured for ${configuredNetwork}, ` +
+        `but the payment operation requested ${requestedNetwork}`,
+    );
+  }
+
+  if (escrowId) {
+    const validationError = config.validateContractId(escrowId);
+    if (validationError) {
+      throw new PaymentNetworkMismatchError(
+        `Invalid escrow contract ID for network ${configuredNetwork}: ${validationError}`,
+      );
+    }
+  }
+
+  return configuredNetwork;
+}
+
+/**
  * Create a new payment intent in `pending` state.
  *
  * @returns The newly created Payment record.
@@ -852,6 +908,11 @@ export async function createPaymentIntent(
     conversion,
     tenantSuspended,
   } = params;
+
+  // ── Network/contract configuration guard ──────────────────────────────────
+  // Refuse to create an intent when the configured network is invalid or the
+  // requested network / escrow contract does not match the backend network.
+  const configuredNetwork = assertPaymentNetworkConfig(params.network, escrowId);
 
   // ── Suspension guard: block NEW intents only; never touch existing state ──
   if (tenantSuspended) {
@@ -920,6 +981,8 @@ export async function createPaymentIntent(
       amount_stroops: amountStroops.toString(), // stored as text to avoid JS bigint loss
       currency: 'USDC',
       status: 'pending',
+      network: configuredNetwork,
+      source_account: params.sourceAccount ?? null,
       escrow_id: escrowId ?? null,
       quote_hash: quoteHash ?? null,
       original_amount_minor: originalAmountMinor?.toString() ?? null,
@@ -947,7 +1010,7 @@ export async function createPaymentIntent(
     eventType: 'intent_created',
     status: 'pending',
     provider: escrowId ? 'trustlesswork' : 'stellar',
-    network: metadata?.network as string | undefined ?? null,
+    network: configuredNetwork,
     externalRef: escrowId ?? null,
     payload: { bookingId, amountStroops: amountStroops.toString(), quoteHash },
     actorId: tenantId,
@@ -981,6 +1044,16 @@ export async function bindPaymentNetwork(
   const payment = await getPaymentStatus(paymentId);
   if (!payment) {
     return { success: false, error: 'Payment not found' };
+  }
+
+  // Refuse operations on a network that does not match the backend config.
+  try {
+    assertPaymentNetworkConfig(network, payment.escrow_id);
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   // Once a network is bound it must not silently change (account switching /
@@ -1031,6 +1104,17 @@ export async function recordSubmittedTx(
   const payment = await getPaymentStatus(paymentId);
   if (!payment) {
     return { success: false, error: 'Payment not found' };
+  }
+
+  // Refuse to record a transaction submitted on a network that does not match
+  // the backend configuration (prevents misdirected settlement records).
+  try {
+    assertPaymentNetworkConfig(network, payment.escrow_id);
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   if (payment.network && payment.network !== network) {
@@ -1098,6 +1182,19 @@ export async function transitionPaymentStatus(
   const payment = await getPaymentStatus(paymentId);
   if (!payment) {
     return { success: false, error: 'Payment not found' };
+  }
+
+  // Refuse transitions that carry a network which does not match the backend
+  // configuration, or that reference an invalid escrow contract ID.
+  const payloadNetwork =
+    typeof eventPayload.network === 'string' ? eventPayload.network : null;
+  try {
+    assertPaymentNetworkConfig(payloadNetwork ?? payment.network, payment.escrow_id);
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
   const eventHash = hashEventPayload(eventPayload);
