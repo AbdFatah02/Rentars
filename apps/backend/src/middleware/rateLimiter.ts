@@ -29,6 +29,7 @@ export type EndpointClass =
   | 'search'
   | 'upload'
   | 'message'
+  | 'messageReport'
   | 'expensive'
   | 'general';
 
@@ -63,6 +64,10 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
   message: {
     user: { endpoint: 'message', identity: 'user', points: 60, durationSeconds: 60 },
     ip: { endpoint: 'message', identity: 'ip', points: 10, durationSeconds: 60 },
+  },
+  messageReport: {
+    user: { endpoint: 'messageReport', identity: 'user', points: 10, durationSeconds: 60 },
+    ip: { endpoint: 'messageReport', identity: 'ip', points: 5, durationSeconds: 60 },
   },
   expensive: {
     user: { endpoint: 'expensive', identity: 'user', points: 20, durationSeconds: 60 },
@@ -324,6 +329,12 @@ export const messageRateLimiter = createRateLimiter(
   'message',
   undefined,
   'Too many messages sent, please slow down.',
+);
+
+export const messageReportRateLimiter = createRateLimiter(
+  'messageReport',
+  undefined,
+  'Too many message reports submitted, please try again later.',
 );
 
 /**

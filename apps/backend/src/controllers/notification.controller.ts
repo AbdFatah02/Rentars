@@ -23,6 +23,42 @@ import {
 import { verifyPreferenceToken } from '../services/preferenceToken.js';
 
 /**
+ * Generic error returned for any token failure (missing, malformed, invalid
+ * signature, expired, revoked, wrong scope).  Deliberately identical in all
+ * cases so callers cannot distinguish account existence or token state.
+ */
+const GENERIC_TOKEN_ERROR = 'Invalid or expired token';
+
+/**
+ * Extract the preference token from the query string or request body.
+ * Accepts `token` (query or body) so both GET links and POST form submissions
+ * work without exposing the token in a URL when a body is available.
+ */
+function extractPreferenceToken(req: Request): string {
+  const fromQuery = typeof req.query.token === 'string' ? req.query.token : '';
+  if (fromQuery) return fromQuery;
+  const body = req.body as { token?: unknown } | undefined;
+  return typeof body?.token === 'string' ? body.token : '';
+}
+
+/**
+ * Validate a preference token and return the scoped recipient id, or null.
+ *
+ * The token is only ever accepted for the preference-management scope; any
+ * other scope (or a token that fails signature/expiry/revocation checks) is
+ * rejected.  Never throws and never reveals why validation failed.
+ */
+function resolvePreferenceToken(token: string): string | null {
+  if (!token) return null;
+  try {
+    const userId = verifyPreferenceToken(token);
+    return typeof userId === 'string' && userId.length > 0 ? userId : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Validate that a deep_link path is safe to return to the client.
  *
  * Rules:
@@ -452,50 +488,58 @@ export async function unregisterPushSubscription(req: AuthRequest, res: Response
 /**
  * GET /api/v1/notifications/manage-preferences?token=<signed-token>
  *
- * Resolves the token and returns the current preferences for the encoded user.
- * Intended for use by the public /preferences/manage frontend page.
+ * Read-only.  Validates the token and returns the current preferences for the
+ * encoded recipient so the public /preferences/manage page can render them.
+ *
+ * This handler NEVER mutates state.  Email clients and link scanners that
+ * prefetch GET links therefore cannot accidentally unsubscribe a recipient.
+ * Destructive changes require an explicit POST/PATCH with confirmation.
+ *
+ * The response is limited to notification preferences — the token grants no
+ * access to profile, booking, or payment data.
  */
 export async function getPreferencesByToken(req: Request, res: Response): Promise<void> {
-  const token = typeof req.query.token === 'string' ? req.query.token : '';
-  if (!token) {
-    res.status(400).json({ error: 'Missing token' });
-    return;
-  }
-
-  const userId = verifyPreferenceToken(token);
+  const token = extractPreferenceToken(req);
+  const userId = resolvePreferenceToken(token);
   if (!userId) {
-    res.status(401).json({ error: 'Invalid or expired token' });
+    // Generic 401 for missing, malformed, invalid, expired, or revoked tokens.
+    res.status(401).json({ error: GENERIC_TOKEN_ERROR });
     return;
   }
 
   const result = await getPreferences(userId);
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    res.status(400).json({ error: 'Unable to load preferences' });
     return;
   }
-  res.json(result.data);
+
+  res.json({
+    ...result.data,
+    // Signals to the UI that any change requires an explicit confirmation step.
+    requires_confirmation: true,
+  });
 }
 
 /**
- * PATCH /api/v1/notifications/manage-preferences?token=<signed-token>
+ * POST/PATCH /api/v1/notifications/manage-preferences?token=<signed-token>
  *
- * Updates notification preferences using the token-encoded user — no auth
+ * Updates notification preferences using the token-encoded recipient — no auth
  * header required.  Accepts the same body shape as the authenticated PATCH
  * /preferences endpoint.
  *
- * A special `unsubscribe_all=true` shorthand disables all optional
- * email notifications in a single call (honour the unsubscribe link).
+ * Safety:
+ *  - Only preference fields are honoured; any other payload keys are ignored.
+ *  - A destructive change (e.g. `unsubscribe_all=true`) requires an explicit
+ *    `confirm=true` flag so a prefetched or replayed request cannot silently
+ *    unsubscribe the recipient.
+ *  - Invalid/expired/revoked tokens return a generic error that does not
+ *    reveal whether the account exists.
  */
 export async function updatePreferencesByToken(req: Request, res: Response): Promise<void> {
-  const token = typeof req.query.token === 'string' ? req.query.token : '';
-  if (!token) {
-    res.status(400).json({ error: 'Missing token' });
-    return;
-  }
-
-  const userId = verifyPreferenceToken(token);
+  const token = extractPreferenceToken(req);
+  const userId = resolvePreferenceToken(token);
   if (!userId) {
-    res.status(401).json({ error: 'Invalid or expired token' });
+    res.status(401).json({ error: GENERIC_TOKEN_ERROR });
     return;
   }
 
@@ -504,32 +548,53 @@ export async function updatePreferencesByToken(req: Request, res: Response): Pro
     push_notifications,
     notification_types,
     unsubscribe_all,
-  } = req.body as {
+    confirm,
+  } = (req.body ?? {}) as {
     email_notifications?: boolean;
     push_notifications?: boolean;
     notification_types?: Record<string, boolean>;
     unsubscribe_all?: boolean;
+    confirm?: boolean;
   };
 
-  // Honour the one-click unsubscribe shorthand
+  // Destructive shorthand: require an explicit confirmation flag.
   if (unsubscribe_all) {
+    if (confirm !== true) {
+      res.status(409).json({
+        error: 'Confirmation required',
+        requires_confirmation: true,
+      });
+      return;
+    }
     const result = await updatePreferences(userId, { email_notifications: false });
     if (!result.success) {
-      res.status(400).json({ error: result.error });
+      res.status(400).json({ error: 'Unable to update preferences' });
       return;
     }
     res.json(result.data);
     return;
   }
 
-  const result = await updatePreferences(userId, {
-    ...(email_notifications !== undefined && { email_notifications }),
-    ...(push_notifications !== undefined && { push_notifications }),
-    ...(notification_types !== undefined && { notification_types }),
-  });
+  // Only whitelisted preference fields are forwarded to the service.
+  const updates: {
+    email_notifications?: boolean;
+    push_notifications?: boolean;
+    notification_types?: Record<string, boolean>;
+  } = {};
+  if (typeof email_notifications === 'boolean') updates.email_notifications = email_notifications;
+  if (typeof push_notifications === 'boolean') updates.push_notifications = push_notifications;
+  if (notification_types !== undefined && typeof notification_types === 'object' && notification_types !== null) {
+    updates.notification_types = notification_types;
+  }
 
+  if (Object.keys(updates).length === 0) {
+    res.status(400).json({ error: 'No preference changes provided' });
+    return;
+  }
+
+  const result = await updatePreferences(userId, updates);
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    res.status(400).json({ error: 'Unable to update preferences' });
     return;
   }
   res.json(result.data);

@@ -239,6 +239,60 @@ export async function getReportImpactHandler(req: AuthRequest, res: Response): P
   res.json(result.data);
 }
 
+// ─── Message Reports ─────────────────────────────────────────────────────────
+
+export async function createMessageReportHandler(req: AuthRequest, res: Response): Promise<void> {
+  const reporterId = req.userId;
+  if (!reporterId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { messageId, reason, details } = req.body ?? {};
+  if (!messageId || typeof messageId !== 'string') {
+    res.status(400).json({ error: 'messageId is required' });
+    return;
+  }
+  if (!reason || typeof reason !== 'string') {
+    res.status(400).json({ error: 'reason is required' });
+    return;
+  }
+
+  const { submitMessageReport } = await import('../services/report.service.js');
+  const result = await submitMessageReport(reporterId, messageId, reason, details);
+
+  if (!result.success) {
+    res.status(result.statusCode ?? 400).json({ error: result.error });
+    return;
+  }
+
+  res.status(201).json(result.data);
+}
+
+export async function getMessageReportEvidenceHandler(req: AuthRequest, res: Response): Promise<void> {
+  const reviewerId = req.userId;
+  if (!reviewerId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { hasModerationEvidenceScope } = await import('../middleware/auth.middleware.js');
+  if (!hasModerationEvidenceScope(req)) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  const { getMessageReportEvidence } = await import('../services/report.service.js');
+  const result = await getMessageReportEvidence(req.params.id as string, reviewerId);
+
+  if (!result.success) {
+    res.status(result.statusCode ?? 404).json({ error: result.error });
+    return;
+  }
+
+  res.json(result.data);
+}
+
 // ─── Report & Analytics Exports ──────────────────────────────────────────────
 
 export async function createExportHandler(req: AuthRequest, res: Response): Promise<void> {

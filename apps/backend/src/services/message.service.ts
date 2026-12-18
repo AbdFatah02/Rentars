@@ -19,6 +19,7 @@ import { createNotification, shouldSendInApp } from './notification.service.js';
 import { isBlocked } from './blockList.service.js';
 import { createAbuseReport } from './blockList.service.js';
 import { isUserSuspended } from './userModeration.service.js';
+import { writeAuditLog } from './auditLog.service.js';
 import type { ServiceResponse } from './index.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
@@ -27,10 +28,39 @@ import type { ServiceResponse } from './index.js';
 const MAX_BODY_LENGTH = 2_000;
 
 /**
+ * Maximum raw payload size accepted before sanitisation. Anything larger is
+ * rejected outright so oversized payloads never reach the sanitiser.
+ */
+const MAX_RAW_BODY_LENGTH = 10_000;
+
+/**
  * Maximum messages exchanged in a single (property, conversation) pair per day.
  * Hosts and tenants share this budget so each side effectively gets ~15 sends.
  */
 const MESSAGE_DAILY_LIMIT = 30;
+
+/**
+ * Per-user burst guard: maximum messages a single user may send across all
+ * conversations within a rolling hour. Calibrated well above normal
+ * conversation rates (a typical booking thread is a handful of messages).
+ */
+const USER_HOURLY_LIMIT = 60;
+
+/** Minimum interval (ms) between two consecutive messages from the same user. */
+const USER_MIN_INTERVAL_MS = 1_000;
+
+/** Allowed report reasons for message abuse reports. */
+const REPORT_REASONS = new Set([
+  'spam',
+  'harassment',
+  'unsafe_link',
+  'external_payment',
+  'prohibited_content',
+  'other',
+]);
+
+/** Roles permitted to review reported message evidence. */
+const REVIEWER_ROLES = new Set(['moderator', 'admin', 'support']);
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -42,6 +72,18 @@ export interface Message {
   body: string;
   read_at: string | null;
   created_at: string;
+}
+
+export interface MessageReportEvidence {
+  id: string;
+  report_id: string;
+  message_id: string;
+  property_id: string;
+  sender_id: string;
+  recipient_id: string;
+  body: string;
+  message_created_at: string;
+  captured_at: string;
 }
 
 // ─── Daily limit helpers ──────────────────────────────────────────────────────
@@ -118,6 +160,52 @@ async function incrementDailyCount(
   );
 }
 
+// ─── Per-user rate limit helpers ──────────────────────────────────────────────
+
+/**
+ * Per-user rate guard: enforces a minimum interval between sends and a rolling
+ * hourly cap across all conversations. Returns true if the sender may proceed.
+ */
+async function checkUserRateLimit(
+  senderId: string,
+): Promise<{ allowed: boolean; reason?: string }> {
+  const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
+  const { data: recent, error } = await supabase
+    .from('messages')
+    .select('created_at')
+    .eq('sender_id', senderId)
+    .gte('created_at', since)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    // Fail open on infrastructure errors so legitimate users are not blocked.
+    console.error('[checkUserRateLimit] Query failed:', error.message);
+    return { allowed: true };
+  }
+
+  const rows = (recent ?? []) as { created_at: string }[];
+
+  if (rows.length >= USER_HOURLY_LIMIT) {
+    return {
+      allowed: false,
+      reason: 'You are sending messages too quickly. Please try again later.',
+    };
+  }
+
+  if (rows.length > 0) {
+    const lastSent = new Date(rows[0].created_at).getTime();
+    if (Date.now() - lastSent < USER_MIN_INTERVAL_MS) {
+      return {
+        allowed: false,
+        reason: 'Please wait a moment before sending another message.',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
@@ -176,7 +264,24 @@ export async function sendMessage(
     };
   }
 
-  // ── 2. Daily limit ────────────────────────────────────────────────────────────
+  // ── 2. Payload size guard ─────────────────────────────────────────────────────
+  if (typeof body !== 'string' || body.trim().length === 0) {
+    return { success: false, error: 'Message body is required' };
+  }
+  if (body.length > MAX_RAW_BODY_LENGTH) {
+    return {
+      success: false,
+      error: `Message is too long. Maximum length is ${MAX_BODY_LENGTH} characters.`,
+    };
+  }
+
+  // ── 2b. Per-user rate limit ───────────────────────────────────────────────────
+  const userRate = await checkUserRateLimit(senderId);
+  if (!userRate.allowed) {
+    return { success: false, error: userRate.reason ?? 'Rate limit exceeded' };
+  }
+
+  // ── 2c. Daily limit ───────────────────────────────────────────────────────────
   const { allowed, current } = await checkDailyLimit(propertyId, senderId, resolvedRecipientId);
   if (!allowed) {
     return {
@@ -199,6 +304,12 @@ export async function sendMessage(
   const cleanBody = sanitizeResponse(linkCheck.sanitizedText, MAX_BODY_LENGTH);
   if (!cleanBody) {
     return { success: false, error: 'Message body is required' };
+  }
+  if (cleanBody.length > MAX_BODY_LENGTH) {
+    return {
+      success: false,
+      error: `Message is too long. Maximum length is ${MAX_BODY_LENGTH} characters.`,
+    };
   }
 
   // ── 5. Persist ────────────────────────────────────────────────────────────────
@@ -301,4 +412,164 @@ export async function markMessageRead(
   if (!data) return { success: false, error: 'Message not found' };
 
   return { success: true, data: data as Message };
+}
+
+/**
+ * Report a message for abuse. Only a participant in the message (sender or
+ * recipient) may report it. The message body is snapshotted into
+ * `message_report_evidence` so reviewers can inspect it even if the original
+ * message is later deleted or the reporter's account is removed.
+ *
+ * Deleted users are handled gracefully: if the message no longer exists (or
+ * the reporter is not a participant), a generic not-found error is returned so
+ * existence is never leaked.
+ */
+export async function reportMessage(
+  reporterId: string,
+  messageId: string,
+  reason: string,
+  details?: string,
+): Promise<ServiceResponse<{ reportId: string }>> {
+  if (!REPORT_REASONS.has(reason)) {
+    return { success: false, error: 'Invalid report reason' };
+  }
+
+  const { data: message, error: messageError } = await supabase
+    .from('messages')
+    .select('id, property_id, sender_id, recipient_id, body, created_at')
+    .eq('id', messageId)
+    .maybeSingle();
+
+  if (messageError) return { success: false, error: messageError.message };
+
+  const msg = message as
+    | {
+        id: string;
+        property_id: string;
+        sender_id: string;
+        recipient_id: string;
+        body: string;
+        created_at: string;
+      }
+    | null;
+
+  // Non-participants and missing messages get the same response.
+  if (!msg || (msg.sender_id !== reporterId && msg.recipient_id !== reporterId)) {
+    return { success: false, error: 'Message not found' };
+  }
+
+  const cleanDetails = details
+    ? sanitizeResponse(details, 1_000)
+    : null;
+
+  // Create the abuse report row (target_type = 'message').
+  const { data: report, error: reportError } = await supabase
+    .from('abuse_reports')
+    .insert({
+      reporter_id: reporterId,
+      target_type: 'message',
+      target_id: messageId,
+      reason,
+      details: cleanDetails,
+      status: 'open',
+    })
+    .select('id')
+    .single();
+
+  if (reportError || !report) {
+    return { success: false, error: reportError?.message ?? 'Failed to create report' };
+  }
+
+  const reportId = (report as { id: string }).id;
+
+  // Snapshot the message into evidence storage, separate from normal access.
+  const { error: evidenceError } = await supabase
+    .from('message_report_evidence')
+    .insert({
+      report_id: reportId,
+      message_id: msg.id,
+      property_id: msg.property_id,
+      sender_id: msg.sender_id,
+      recipient_id: msg.recipient_id,
+      body: msg.body,
+      message_created_at: msg.created_at,
+      captured_at: new Date().toISOString(),
+    });
+
+  if (evidenceError) {
+    console.error('[reportMessage] Failed to store evidence:', evidenceError.message);
+  }
+
+  // Audit the report action.
+  await writeAuditLog({
+    actor_id: reporterId,
+    action: 'message.report.create',
+    target_type: 'message',
+    target_id: messageId,
+    metadata: { report_id: reportId, reason },
+  }).catch((err) => console.error('[reportMessage] Audit log failed:', err));
+
+  // Notify moderators (best-effort; failures must not block the report).
+  try {
+    const { data: moderators } = await supabase
+      .from('users')
+      .select('id')
+      .in('role', Array.from(REVIEWER_ROLES));
+
+    for (const mod of (moderators ?? []) as { id: string }[]) {
+      await createNotification(mod.id, 'abuse_report_created', {
+        reportId,
+        targetType: 'message',
+        targetId: messageId,
+        reason,
+      });
+    }
+  } catch (err) {
+    console.error('[reportMessage] Failed to notify moderators:', err);
+  }
+
+  return { success: true, data: { reportId } };
+}
+
+/**
+ * Retrieve the snapshotted evidence for a reported message. Only authorized
+ * reviewers (moderator/admin/support) may access it, and every access is
+ * recorded in the audit log. Non-reviewers receive a generic not-found error.
+ */
+export async function getReportedMessageEvidence(
+  reportId: string,
+  reviewerId: string,
+): Promise<ServiceResponse<MessageReportEvidence>> {
+  const { data: reviewer, error: reviewerError } = await supabase
+    .from('users')
+    .select('id, role')
+    .eq('id', reviewerId)
+    .maybeSingle();
+
+  if (reviewerError) return { success: false, error: reviewerError.message };
+
+  const role = (reviewer as { role?: string } | null)?.role;
+  if (!reviewer || !role || !REVIEWER_ROLES.has(role)) {
+    return { success: false, error: 'Report not found' };
+  }
+
+  const { data: evidence, error: evidenceError } = await supabase
+    .from('message_report_evidence')
+    .select('*')
+    .eq('report_id', reportId)
+    .maybeSingle();
+
+  if (evidenceError) return { success: false, error: evidenceError.message };
+  if (!evidence) return { success: false, error: 'Report not found' };
+
+  // Audit every reviewer access to reported evidence.
+  await writeAuditLog({
+    actor_id: reviewerId,
+    action: 'message.report.evidence.view',
+    target_type: 'message_report',
+    target_id: reportId,
+    metadata: { message_id: (evidence as MessageReportEvidence).message_id },
+  }).catch((err) => console.error('[getReportedMessageEvidence] Audit log failed:', err));
+
+  return { success: true, data: evidence as MessageReportEvidence };
 }
