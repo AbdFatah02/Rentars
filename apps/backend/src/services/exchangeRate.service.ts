@@ -90,6 +90,35 @@ export const USDC_MINOR_UNITS_PER_UNIT = 10 ** USDC_DECIMALS;
 export const CONVERSION_ROUNDING_MODE = 'HALF_UP' as const;
 export type ConversionRoundingMode = typeof CONVERSION_ROUNDING_MODE;
 
+/**
+ * Freshness classification of a rates snapshot.
+ *  - `fresh`: within the approved freshness threshold.
+ *  - `stale`: older than the threshold but still usable for display-only
+ *    conversions (must be labelled indicative).
+ *  - `indicative`: fabricated/fallback data (e.g. 1:1 USD anchor) that must
+ *    never be used for payment-critical calculations.
+ */
+export type RateFreshness = 'fresh' | 'stale' | 'indicative';
+
+/** Classified provider failure reasons. */
+export type ProviderErrorKind =
+  | 'timeout'
+  | 'malformed_response'
+  | 'upstream_failure'
+  | 'network_error';
+
+export class ExchangeRateProviderError extends Error {
+  readonly kind: ProviderErrorKind;
+  readonly status?: number;
+
+  constructor(kind: ProviderErrorKind, message: string, status?: number) {
+    super(message);
+    this.name = 'ExchangeRateProviderError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
 export interface ExchangeRates {
   /** Base currency — always USDC (pegged 1:1 to USD). */
   base: 'USDC';
@@ -103,6 +132,16 @@ export interface ExchangeRates {
   source: string;
   /** Rounding mode used when converting USDC to a display currency. */
   rounding: ConversionRoundingMode;
+  /** Freshness classification of this snapshot. */
+  freshness?: RateFreshness;
+  /** Age of the snapshot in seconds at retrieval time. */
+  cache_age_seconds?: number;
+  /** True when the snapshot is not fresh (stale or indicative). */
+  stale?: boolean;
+  /** True when the snapshot is display-only and must be labelled indicative. */
+  indicative?: boolean;
+  /** Classified provider error that caused a fallback, if any. */
+  provider_error?: ProviderErrorKind;
 }
 
 /** Conversion details attached to a quote for support & user disclosure. */
@@ -123,6 +162,10 @@ export interface ConversionDetails {
   rate_age_seconds: number;
   /** True when the rate is older than its expiry. */
   stale: boolean;
+  /** Freshness classification of the rate used. */
+  freshness: RateFreshness;
+  /** True when the conversion is display-only (indicative) and not a locked quote. */
+  indicative: boolean;
   /** Rounding mode applied. */
   rounding: ConversionRoundingMode;
   /** Decimal precision of the target currency. */
@@ -137,8 +180,19 @@ export interface ConversionDetails {
  */
 const CACHE_TTL_SECONDS = Number(process.env.EXCHANGE_RATE_CACHE_TTL ?? 300); // 5 min default
 
+/**
+ * Maximum age (seconds) of a rate that may be used for payment-critical quote
+ * creation.  Overrideable via EXCHANGE_RATE_MAX_QUOTE_AGE_SECONDS.
+ */
+const MAX_QUOTE_AGE_SECONDS = Number(
+  process.env.EXCHANGE_RATE_MAX_QUOTE_AGE_SECONDS ?? 300,
+);
+
 /** Redis key for the cached rates object. */
 const CACHE_KEY = 'exchange_rates:usdc';
+
+/** Redis key for the last known good rates (survives TTL expiry for display fallback). */
+const LAST_KNOWN_KEY = 'exchange_rates:usdc:last_known';
 
 /**
  * Upstream exchange-rate API endpoint.
@@ -167,19 +221,60 @@ interface ErApiResponse {
  * the ExchangeRates envelope.  Throws on network/parse error.
  */
 async function fetchFreshRates(): Promise<ExchangeRates> {
-  const res = await fetch(API_URL, {
-    headers: { Accept: 'application/json' },
-    signal: AbortSignal.timeout(8_000),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Exchange-rate API responded with ${res.status} ${res.statusText}`);
+  let res: Response;
+  try {
+    res = await fetch(API_URL, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error &&
+      (err.name === 'TimeoutError' ||
+        err.name === 'AbortError' ||
+        /timeout|aborted/i.test(err.message));
+    if (isTimeout) {
+      throw new ExchangeRateProviderError(
+        'timeout',
+        `Exchange-rate API request timed out: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    throw new ExchangeRateProviderError(
+      'network_error',
+      `Exchange-rate API network error: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
-  const body = (await res.json()) as ErApiResponse;
+  if (!res.ok) {
+    throw new ExchangeRateProviderError(
+      'upstream_failure',
+      `Exchange-rate API responded with ${res.status} ${res.statusText}`,
+      res.status,
+    );
+  }
+
+  let body: ErApiResponse;
+  try {
+    body = (await res.json()) as ErApiResponse;
+  } catch (err) {
+    throw new ExchangeRateProviderError(
+      'malformed_response',
+      `Exchange-rate API returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!body || typeof body !== 'object' || typeof body.rates !== 'object' || body.rates === null) {
+    throw new ExchangeRateProviderError(
+      'malformed_response',
+      'Exchange-rate API response missing rates object',
+    );
+  }
 
   if (body.result && body.result !== 'success') {
-    throw new Error(`Exchange-rate API error: ${body.result}`);
+    throw new ExchangeRateProviderError(
+      'upstream_failure',
+      `Exchange-rate API error: ${body.result}`,
+    );
   }
 
   const now = Date.now();
@@ -187,7 +282,18 @@ async function fetchFreshRates(): Promise<ExchangeRates> {
   // Build filtered rates — always include USD=1.0 as the USDC anchor.
   const rates = {} as Record<DisplayCurrency, number>;
   for (const code of SUPPORTED_DISPLAY_CURRENCIES) {
-    rates[code] = code === 'USD' ? 1.0 : (body.rates[code] ?? 0);
+    if (code === 'USD') {
+      rates[code] = 1.0;
+      continue;
+    }
+    const raw = body.rates[code];
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+      throw new ExchangeRateProviderError(
+        'malformed_response',
+        `Exchange-rate API returned invalid rate for ${code}: ${String(raw)}`,
+      );
+    }
+    rates[code] = raw;
   }
 
   return {
@@ -197,6 +303,10 @@ async function fetchFreshRates(): Promise<ExchangeRates> {
     expires_at: now + CACHE_TTL_SECONDS * 1_000,
     source: API_URL,
     rounding: CONVERSION_ROUNDING_MODE,
+    freshness: 'fresh',
+    cache_age_seconds: 0,
+    stale: false,
+    indicative: false,
   };
 }
 
@@ -328,12 +438,12 @@ function minorUnitsToDecimalString(minorUnits: bigint, decimals: number): string
  * Never throws — returns the best available data plus a `stale` flag so the
  * consumer can decide whether to surface a UI warning.
  */
-export async function getExchangeRates(): Promise<ExchangeRates & { stale?: boolean }> {
+export async function getExchangeRates(): Promise<ExchangeRates> {
   // 1. Try Redis
   try {
     const cached = await cache.get<ExchangeRates>(CACHE_KEY);
     if (cached) {
-      return cached;
+      return annotateFreshness(cached);
     }
   } catch {
     // Redis unavailable — fall through
@@ -344,21 +454,77 @@ export async function getExchangeRates(): Promise<ExchangeRates & { stale?: bool
     const fresh = await fetchFreshRates();
     // Persist to Redis and in-process cache
     await cache.set(CACHE_KEY, fresh, CACHE_TTL_SECONDS).catch(() => {});
+    await cache.set(LAST_KNOWN_KEY, fresh, 7 * 24 * 60 * 60).catch(() => {});
     inProcessCache = fresh;
-    return fresh;
+    return annotateFreshness(fresh);
   } catch (err) {
-    console.warn('[ExchangeRateService] Upstream fetch failed:', err);
+    const kind = err instanceof ExchangeRateProviderError ? err.kind : 'network_error';
+    console.warn(
+      `[ExchangeRateService] Upstream fetch failed (${kind}):`,
+      err instanceof Error ? err.message : err,
+    );
+    return fallbackRates(kind);
+  }
+}
+
+/**
+ * Annotate a rates snapshot with freshness metadata derived from its
+ * timestamps (cache age, fresh/stale classification).
+ */
+function annotateFreshness(rates: ExchangeRates): ExchangeRates {
+  const ageSeconds = rateAgeSeconds(rates);
+  const stale = Date.now() > rates.expires_at;
+  const freshness: RateFreshness = stale ? 'stale' : 'fresh';
+  return {
+    ...rates,
+    freshness,
+    cache_age_seconds: ageSeconds,
+    stale,
+    indicative: rates.indicative === true,
+  };
+}
+
+/**
+ * Build a fallback snapshot when upstream is unavailable.  Prefers the last
+ * known good rates (marked stale + indicative) and only fabricates a 1:1 USD
+ * anchor as a last resort (marked indicative, never usable for quotes).
+ */
+async function fallbackRates(providerError: ProviderErrorKind): Promise<ExchangeRates> {
+  // 3a. Last known good rates from Redis (survives TTL expiry)
+  try {
+    const lastKnown = await cache.get<ExchangeRates>(LAST_KNOWN_KEY);
+    if (lastKnown) {
+      console.warn('[ExchangeRateService] Returning stale last-known rates');
+      return {
+        ...lastKnown,
+        freshness: 'stale',
+        cache_age_seconds: rateAgeSeconds(lastKnown),
+        stale: true,
+        indicative: true,
+        provider_error: providerError,
+      };
+    }
+  } catch {
+    // Redis unavailable — fall through
   }
 
-  // 3. Stale in-process fallback
+  // 3b. Stale in-process fallback
   if (inProcessCache) {
     console.warn('[ExchangeRateService] Returning stale in-process rates');
-    return { ...inProcessCache, stale: true };
+    return {
+      ...inProcessCache,
+      freshness: 'stale',
+      cache_age_seconds: rateAgeSeconds(inProcessCache),
+      stale: true,
+      indicative: true,
+      provider_error: providerError,
+    };
   }
 
-  // 4. Last resort — return 1:1 rates so the UI shows USDC = USD
+  // 4. Last resort — fabricated 1:1 anchor, explicitly indicative only
   const now = Date.now();
-  const fallback: ExchangeRates & { stale: boolean } = {
+  console.warn('[ExchangeRateService] Returning indicative fallback rates');
+  return {
     base: 'USDC',
     rates: Object.fromEntries(
       SUPPORTED_DISPLAY_CURRENCIES.map((c) => [c, c === 'USD' ? 1 : 0]),
@@ -367,9 +533,12 @@ export async function getExchangeRates(): Promise<ExchangeRates & { stale?: bool
     expires_at: now,
     source: 'fallback',
     rounding: CONVERSION_ROUNDING_MODE,
+    freshness: 'indicative',
+    cache_age_seconds: 0,
     stale: true,
+    indicative: true,
+    provider_error: providerError,
   };
-  return fallback;
 }
 
 /**
@@ -379,6 +548,43 @@ export async function getExchangeRates(): Promise<ExchangeRates & { stale?: bool
 export function isRateStale(rates: ExchangeRates & { stale?: boolean }): boolean {
   if (rates.stale) return true;
   return Date.now() > rates.expires_at;
+}
+
+/**
+ * Determine the freshness classification of a rates snapshot.
+ */
+export function getRateFreshness(rates: ExchangeRates): RateFreshness {
+  if (rates.freshness) return rates.freshness;
+  if (rates.indicative || rates.source === 'fallback') return 'indicative';
+  return isRateStale(rates) ? 'stale' : 'fresh';
+}
+
+/**
+ * Assert that the given rates are fresh enough to be used for payment-critical
+ * quote creation.  Throws when the rates are indicative, stale beyond the
+ * approved threshold, or missing a valid rate for the target currency.
+ */
+export function assertRatesFreshForQuote(
+  rates: ExchangeRates,
+  targetCurrency: DisplayCurrency,
+  maxAgeSeconds: number = MAX_QUOTE_AGE_SECONDS,
+): void {
+  const freshness = getRateFreshness(rates);
+  if (freshness === 'indicative') {
+    throw new Error(
+      'Cannot create a payment quote using indicative/fallback exchange rates',
+    );
+  }
+  const age = rateAgeSeconds(rates);
+  if (freshness === 'stale' || age > maxAgeSeconds) {
+    throw new Error(
+      `Exchange rates are stale (age ${age}s exceeds approved threshold ${maxAgeSeconds}s)`,
+    );
+  }
+  const rate = rates.rates[targetCurrency];
+  if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) {
+    throw new Error(`No valid exchange rate available for ${targetCurrency}`);
+  }
 }
 
 /**
@@ -395,8 +601,9 @@ export function rateAgeSeconds(rates: ExchangeRates): number {
 export async function refreshExchangeRates(): Promise<ExchangeRates> {
   const fresh = await fetchFreshRates();
   await cache.set(CACHE_KEY, fresh, CACHE_TTL_SECONDS).catch(() => {});
+  await cache.set(LAST_KNOWN_KEY, fresh, 7 * 24 * 60 * 60).catch(() => {});
   inProcessCache = fresh;
-  return fresh;
+  return annotateFreshness(fresh);
 }
 
 /**
@@ -463,6 +670,7 @@ export function convertUsdcWithDetails(
   const convertedMinor = (scaledProduct + targetDivisor / 2n) / targetDivisor; // HALF_UP
 
   const convertedAmount = minorUnitsToDecimalString(convertedMinor, decimals);
+  const freshness = getRateFreshness(rates);
 
   return {
     original_amount_usdc: minorUnitsToUsdc(usdcMinor),
@@ -473,9 +681,36 @@ export function convertUsdcWithDetails(
     rate_fetched_at: rates.fetched_at,
     rate_age_seconds: rateAgeSeconds(rates),
     stale: isRateStale(rates),
+    freshness,
+    indicative: freshness !== 'fresh',
     rounding: CONVERSION_ROUNDING_MODE,
     decimals,
   };
+}
+
+/**
+ * Convert a USDC amount for payment-critical quote creation.  Requires the
+ * rates to pass the approved freshness threshold and never silently uses an
+ * expired or fabricated rate.
+ *
+ * @throws Error when rates are stale/indicative or the currency is unsupported.
+ */
+export function convertUsdcForQuote(
+  amountUsdc: number | string,
+  targetCurrency: string,
+  rates: ExchangeRates,
+  maxAgeSeconds: number = MAX_QUOTE_AGE_SECONDS,
+): ConversionDetails {
+  const currency = targetCurrency as DisplayCurrency;
+  if (CURRENCY_DECIMALS[currency] === undefined) {
+    throw new Error(`Unsupported currency: ${targetCurrency}`);
+  }
+  assertRatesFreshForQuote(rates, currency, maxAgeSeconds);
+  const details = convertUsdcWithDetails(amountUsdc, currency, rates);
+  if (details === null) {
+    throw new Error(`No valid exchange rate available for ${currency}`);
+  }
+  return details;
 }
 
 // ─── Background refresh ───────────────────────────────────────────────────────

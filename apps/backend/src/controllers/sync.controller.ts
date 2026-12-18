@@ -5,6 +5,11 @@ import {
   syncBookingFromChain,
   syncPropertyFromChain,
 } from '@/services/sync.service.js';
+import {
+  getReconciliationWorkerStatus,
+  getReconciliationQueueMetrics,
+  getReconciliationCheckpoints,
+} from '@/services/reconciliation.service.js';
 import { getCorrelationContext } from '@/middleware/correlation.middleware.js';
 
 const DEFAULT_PAGE_SIZE = 50;
@@ -127,6 +132,57 @@ export async function syncAllBookingsHandler(req: Request, res: Response): Promi
   res.json({
     message: 'Bookings page synced',
     ...result.data,
+    correlation_id: context.correlationId,
+    operation_id: context.operationId,
+  });
+}
+
+export async function reconciliationStatusHandler(req: Request, res: Response): Promise<void> {
+  const context = getCorrelationContext(req);
+  const status = await getReconciliationWorkerStatus();
+
+  if (!status.success) {
+    res.status(500).json({ error: status.error, correlation_id: context.correlationId });
+    return;
+  }
+
+  res.json({
+    message: 'Reconciliation worker status',
+    ...status.data,
+    correlation_id: context.correlationId,
+    operation_id: context.operationId,
+  });
+}
+
+export async function reconciliationCheckpointsHandler(req: Request, res: Response): Promise<void> {
+  const context = getCorrelationContext(req);
+  const checkpoints = await getReconciliationCheckpoints();
+
+  if (!checkpoints.success) {
+    res.status(500).json({ error: checkpoints.error, correlation_id: context.correlationId });
+    return;
+  }
+
+  res.json({
+    message: 'Reconciliation checkpoints',
+    ...checkpoints.data,
+    correlation_id: context.correlationId,
+    operation_id: context.operationId,
+  });
+}
+
+export async function reconciliationQueueMetricsHandler(req: Request, res: Response): Promise<void> {
+  const context = getCorrelationContext(req);
+  const metrics = await getReconciliationQueueMetrics();
+
+  if (!metrics.success) {
+    res.status(500).json({ error: metrics.error, correlation_id: context.correlationId });
+    return;
+  }
+
+  res.json({
+    message: 'Reconciliation queue metrics',
+    ...metrics.data,
     correlation_id: context.correlationId,
     operation_id: context.operationId,
   });

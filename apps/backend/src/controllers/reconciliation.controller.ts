@@ -29,12 +29,32 @@ const DEFAULT_PAGE_SIZE = 20;
 
 // ─── Validators ───────────────────────────────────────────────────────────────
 
+const FAILURE_CLASSES = [
+  'transient_delay',
+  'amount_mismatch',
+  'account_mismatch',
+  'booking_mismatch',
+  'unmatched_event',
+  'unknown',
+] as const;
+
 const listQuerySchema = z.object({
   page:   z.coerce.number().int().min(1).default(1),
   limit:  z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
   status: z.enum(['pending', 'mismatch', 'failed', 'escalated', 'resolved']).optional(),
   /** Only return cases older than this many minutes (default: 0 = all). */
   olderThanMinutes: z.coerce.number().int().min(0).default(0),
+  /** Filter the operator review queue by discrepancy classification. */
+  failureClass: z.enum(FAILURE_CLASSES).optional(),
+  /** Only return cases that are unmatched/inconsistent and awaiting review. */
+  needsReview: z.coerce.boolean().optional(),
+});
+
+const reviewSchema = z.object({
+  reason: z.string().min(5, 'reason must be at least 5 characters').max(500),
+  /** Operator decision for the review queue. Never settles a booking implicitly. */
+  decision: z.enum(['acknowledge', 'mark_mismatch', 'escalate']).default('acknowledge'),
+  failureClass: z.enum(FAILURE_CLASSES).optional(),
 });
 
 const retrySchema = z.object({
@@ -63,6 +83,10 @@ function toReconciliationDTO(row: any) {
     tenantId:             row.tenant_id,          // pseudonymised; no email/name
     propertyId:           row.property_id,
     status:               row.status,
+    failureClass:         row.failure_class ?? null,
+    needsReview:          row.needs_review ?? false,
+    providerEventId:      row.provider_event_id ?? null,
+    checkpoint:           row.checkpoint ?? null,
     reconcileAttempts:    row.reconcile_attempts ?? 0,
     escrowHash:           row.escrow_hash ?? null, // on-chain TX reference
     onChainId:            row.on_chain_id ?? null,
@@ -110,13 +134,14 @@ export async function listReconciliationCases(req: AdminRequest, res: Response):
     return;
   }
 
-  const { page, limit, status, olderThanMinutes } = parsed.data;
+  const { page, limit, status, olderThanMinutes, failureClass, needsReview } = parsed.data;
   const offset = (page - 1) * limit;
 
   let query = supabase
     .from('reconciliation_cases')
     .select(
       'id, booking_id, payment_id, tenant_id, property_id, status, ' +
+      'failure_class, needs_review, provider_event_id, checkpoint, ' +
       'reconcile_attempts, escrow_hash, on_chain_id, last_reconcile_at, ' +
       'last_reconcile_error, escalated_reason, escalated_to, escalated_at, ' +
       'correlation_id, operation_id, created_at, updated_at',
@@ -127,6 +152,14 @@ export async function listReconciliationCases(req: AdminRequest, res: Response):
 
   if (status) {
     query = query.eq('status', status);
+  }
+
+  if (failureClass) {
+    query = query.eq('failure_class', failureClass);
+  }
+
+  if (needsReview) {
+    query = query.eq('needs_review', true);
   }
 
   if (olderThanMinutes > 0) {
@@ -166,6 +199,7 @@ export async function getReconciliationCase(req: AdminRequest, res: Response): P
     .from('reconciliation_cases')
     .select(
       'id, booking_id, payment_id, tenant_id, property_id, status, ' +
+      'failure_class, needs_review, provider_event_id, checkpoint, ' +
       'reconcile_attempts, escrow_hash, on_chain_id, last_reconcile_at, ' +
       'last_reconcile_error, escalated_reason, escalated_to, escalated_at, ' +
       'correlation_id, operation_id, created_at, updated_at',
@@ -426,4 +460,133 @@ export async function resolveReconciliationCase(req: AdminRequest, res: Response
   });
 
   res.json({ data: toReconciliationDTO(updated), message: 'Case resolved.' });
+}
+
+/**
+ * GET /api/v1/admin/reconciliation/queue/metrics
+ *
+ * Operator review queue metrics: queue age, failure class distribution and
+ * retry counts. Read-only and bounded (no raw payloads).
+ *
+ * Scopes required: admin:reconciliation:read
+ */
+export async function getReconciliationQueueMetrics(req: AdminRequest, res: Response): Promise<void> {
+  const { data, error } = await supabase
+    .from('reconciliation_cases')
+    .select('status, failure_class, reconcile_attempts, created_at, needs_review')
+    .in('status', ['pending', 'mismatch', 'failed', 'escalated']);
+
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: 'Unable to compute queue metrics.' } });
+    return;
+  }
+
+  const rows = data ?? [];
+  const now = Date.now();
+  const byFailureClass: Record<string, number> = {};
+  let totalRetries = 0;
+  let oldestAgeMinutes = 0;
+  let totalAgeMinutes = 0;
+  let needsReviewCount = 0;
+
+  for (const row of rows) {
+    const cls = row.failure_class ?? 'unknown';
+    byFailureClass[cls] = (byFailureClass[cls] ?? 0) + 1;
+    totalRetries += row.reconcile_attempts ?? 0;
+    const ageMinutes = Math.max(0, Math.floor((now - new Date(row.created_at).getTime()) / 60_000));
+    totalAgeMinutes += ageMinutes;
+    if (ageMinutes > oldestAgeMinutes) oldestAgeMinutes = ageMinutes;
+    if (row.needs_review) needsReviewCount += 1;
+  }
+
+  res.json({
+    data: {
+      queueDepth: rows.length,
+      needsReview: needsReviewCount,
+      oldestAgeMinutes,
+      averageAgeMinutes: rows.length > 0 ? Math.round(totalAgeMinutes / rows.length) : 0,
+      totalRetries,
+      byFailureClass,
+    },
+  });
+}
+
+/**
+ * POST /api/v1/admin/reconciliation/:id/review
+ *
+ * Record an operator review decision for an unmatched or inconsistent event.
+ * Reviewing never settles a booking: it only classifies/acknowledges the case
+ * so it stays visible in the review queue until explicitly resolved.
+ *
+ * Scopes required: admin:reconciliation:write
+ */
+export async function reviewReconciliationCase(req: AdminRequest, res: Response): Promise<void> {
+  const { id } = req.params;
+
+  const parsed = reviewSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const { reason, decision, failureClass } = parsed.data;
+  const { correlationId, operationId } = correlationContext(req);
+
+  const { data: existing, error: fetchErr } = await supabase
+    .from('reconciliation_cases')
+    .select('id, status, booking_id, failure_class')
+    .eq('id', id)
+    .single();
+
+  if (fetchErr || !existing) {
+    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Reconciliation case not found.' } });
+    return;
+  }
+
+  if (existing.status === 'resolved') {
+    res.status(409).json({
+      error: { code: 'ALREADY_RESOLVED', message: 'Cannot review a resolved case.' },
+    });
+    return;
+  }
+
+  const nextStatus = decision === 'escalate' ? 'escalated' : existing.status;
+
+  const { data: updated, error: updateErr } = await supabase
+    .from('reconciliation_cases')
+    .update({
+      status: nextStatus,
+      failure_class: failureClass ?? existing.failure_class ?? 'unknown',
+      needs_review: decision === 'acknowledge' ? false : true,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', id)
+    .select()
+    .single();
+
+  if (updateErr || !updated) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: 'Failed to record review.' } });
+    return;
+  }
+
+  await auditLogger.log({
+    actorId: req.adminId,
+    action: 'admin.settings_change',
+    resourceType: 'booking',
+    resourceId: existing.booking_id,
+    success: true,
+    meta: {
+      operation: 'reconciliation_review',
+      caseId: id,
+      bookingId: existing.booking_id,
+      correlationId,
+      operationId,
+      reason,
+      decision,
+      failureClass: failureClass ?? existing.failure_class ?? 'unknown',
+      previousStatus: existing.status,
+    },
+  });
+
+  res.json({ data: toReconciliationDTO(updated), message: 'Review recorded.' });
 }

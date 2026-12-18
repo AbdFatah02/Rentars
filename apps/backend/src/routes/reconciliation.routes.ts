@@ -8,10 +8,14 @@
  *
  * Scope mapping:
  *   GET    /                  admin:reconciliation:read   (admin, finance, support)
+ *   GET    /metrics           admin:reconciliation:read
+ *   GET    /review-queue      admin:reconciliation:read
  *   GET    /:id               admin:reconciliation:read
  *   POST   /:id/retry         admin:reconciliation:write  (admin, finance)
  *   POST   /:id/escalate      admin:reconciliation:write
  *   POST   /:id/resolve       admin:reconciliation:write
+ *   POST   /review-queue/:id/assign   admin:reconciliation:write
+ *   POST   /review-queue/:id/dismiss  admin:reconciliation:write
  */
 
 import { Router } from 'express';
@@ -22,6 +26,10 @@ import {
   retryReconciliationCase,
   escalateReconciliationCase,
   resolveReconciliationCase,
+  getReconciliationMetrics,
+  listReviewQueue,
+  assignReviewQueueItem,
+  dismissReviewQueueItem,
 } from '@/controllers/reconciliation.controller.js';
 
 const router = Router();
@@ -34,6 +42,20 @@ const router = Router();
  * Roles: admin, finance, support
  */
 router.get('/', requireScope('admin:reconciliation:read'), listReconciliationCases);
+
+/**
+ * GET /api/v1/admin/reconciliation/metrics
+ * Queue age, failure-class breakdown and retry counters for the worker.
+ * Roles: admin, finance, support
+ */
+router.get('/metrics', requireScope('admin:reconciliation:read'), getReconciliationMetrics);
+
+/**
+ * GET /api/v1/admin/reconciliation/review-queue
+ * Operator review queue of unmatched or inconsistent provider/chain events.
+ * Roles: admin, finance, support
+ */
+router.get('/review-queue', requireScope('admin:reconciliation:read'), listReviewQueue);
 
 /**
  * GET /api/v1/admin/reconciliation/:id
@@ -67,5 +89,29 @@ router.post('/:id/escalate', requireScope('admin:reconciliation:write'), escalat
  * Body: { reason: string }
  */
 router.post('/:id/resolve', requireScope('admin:reconciliation:write'), resolveReconciliationCase);
+
+/**
+ * POST /api/v1/admin/reconciliation/review-queue/:id/assign
+ * Assign a queued discrepancy to an operator for review.
+ * Roles: admin, finance
+ * Body: { assignee: string; reason?: string }
+ */
+router.post(
+  '/review-queue/:id/assign',
+  requireScope('admin:reconciliation:write'),
+  assignReviewQueueItem,
+);
+
+/**
+ * POST /api/v1/admin/reconciliation/review-queue/:id/dismiss
+ * Dismiss a queued discrepancy without settling the booking.
+ * Roles: admin, finance
+ * Body: { reason: string }
+ */
+router.post(
+  '/review-queue/:id/dismiss',
+  requireScope('admin:reconciliation:write'),
+  dismissReviewQueueItem,
+);
 
 export default router;

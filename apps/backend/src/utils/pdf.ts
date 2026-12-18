@@ -55,15 +55,85 @@ export function hexToRgb(hex: string): [number, number, number] {
 /**
  * Escape a string for use in a PDF string literal.
  * Exported so callers can sanitise dynamic text before passing it to PdfBuilder.
+ *
+ * Handles backslashes, parentheses, control characters, and non-ASCII text.
+ * Characters outside the WinAnsi (Latin-1) range are transliterated to a
+ * safe ASCII fallback so that user-controlled text can never break the PDF
+ * string literal or inject raw stream operators (issue #954).
  */
 export function pdfStr(s: string): string {
-  return s
+  if (s === null || s === undefined) return '';
+  const str = typeof s === 'string' ? s : String(s);
+  return str
     .replace(/\\/g, '\\\\')
     .replace(/\(/g, '\\(')
     .replace(/\)/g, '\\)')
     .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n');
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, ' ')
+    // Strip remaining control characters (0x00–0x1F, 0x7F)
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    // Transliterate common international characters to ASCII equivalents
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    // Any remaining non-ASCII characters fall back to '?'
+    .replace(/[^\x20-\x7e]/g, '?');
 }
+
+/**
+ * Format a monetary amount for display in a PDF, supporting internationalized
+ * currency codes and locale-aware grouping/decimal separators.
+ *
+ * Uses Intl.NumberFormat when available and falls back to a deterministic
+ * ASCII representation. Missing/invalid amounts render as an em dash so that
+ * optional fields never throw or leak "NaN"/"undefined" into the document.
+ */
+export function formatAmount(
+  amount: number | string | null | undefined,
+  currency?: string | null,
+  locale = 'en-US',
+): string {
+  if (amount === null || amount === undefined || amount === '') return '—';
+  const numeric = typeof amount === 'number' ? amount : Number(amount);
+  if (!Number.isFinite(numeric)) return '—';
+
+  const code = (currency ?? '').trim().toUpperCase();
+  const validCode = /^[A-Z]{3}$/.test(code) ? code : undefined;
+
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: validCode ? 'currency' : 'decimal',
+      currency: validCode,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(numeric);
+  } catch {
+    // Fallback: plain fixed-point with the currency code prefix.
+    const fixed = numeric.toFixed(2);
+    return validCode ? `${validCode} ${fixed}` : fixed;
+  }
+}
+
+/**
+ * Redact values that look like secrets or unnecessary personal data before
+ * they are written into a generated document. Callers should still avoid
+ * passing such data, but this provides defence in depth (issue #954).
+ */
+export function redactSensitive(text: string | null | undefined): string {
+  if (text === null || text === undefined) return '';
+  return String(text)
+    // Long digit runs that resemble card numbers
+    .replace(/\b(?:\d[ -]?){13,19}\b/g, '[REDACTED]')
+    // Bearer tokens / API keys
+    .replace(/\b(?:sk|pk|rk)_[A-Za-z0-9]{8,}\b/g, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, 'Bearer [REDACTED]')
+    // Email addresses
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED]');
+}
+=======
 
 /**
  * Approximate character width for Helvetica at size 1.
@@ -284,6 +354,14 @@ export class PdfBuilder {
     const align = opts.align ?? 'left';
     const width = opts.width ?? 0;
 
+    // Gracefully handle missing/optional text and guard against non-finite
+    // coordinates so a malformed field can never corrupt the content stream.
+    const safeContent = content === null || content === undefined ? '' : String(content);
+    const safeX = Number.isFinite(x) ? x : 0;
+    const safeY = Number.isFinite(yFromTop) ? yFromTop : 0;
+    if (safeContent.length === 0) return this;
+=======
+
     // Font selection: F1=Helvetica, F2=Helvetica-Bold, F3=Helvetica-Oblique, F4=Helvetica-BoldOblique
     let fontRef = 'F1';
     if (bold && italic) fontRef = 'F4';
@@ -293,20 +371,20 @@ export class PdfBuilder {
     const [r, g, b] = hexToRgb(colour);
 
     // Compute x offset for alignment
-    let xPos = x;
+    let xPos = safeX;
     if ((align === 'center' || align === 'right') && width > 0) {
-      const tw = measureText(content, size, bold);
-      if (align === 'center') xPos = x + (width - tw) / 2;
-      else xPos = x + width - tw;
+      const tw = measureText(safeContent, size, bold);
+      if (align === 'center') xPos = safeX + (width - tw) / 2;
+      else xPos = safeX + width - tw;
     }
 
-    const yPdf = PdfBuilder.PAGE_HEIGHT - yFromTop;
+    const yPdf = PdfBuilder.PAGE_HEIGHT - safeY;
 
     this.op('BT');
     this.op(`/${fontRef} ${size} Tf`);
     this.op(`${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg`);
     this.op(`${xPos.toFixed(2)} ${yPdf.toFixed(2)} Td`);
-    this.op(`(${pdfStr(content)}) Tj`);
+    this.op(`(${pdfStr(safeContent)}) Tj`);
     this.op('ET');
     return this;
   }

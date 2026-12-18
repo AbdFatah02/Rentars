@@ -29,6 +29,87 @@ export interface RetryCorrelationContext {
  */
 export type RetryFailureClass = 'transient' | 'ambiguous' | 'permanent';
 
+/**
+ * Finer-grained classification used by the reconciliation worker (issue #952).
+ * - `transient_delay`: provider/chain event has not arrived yet; safe to retry.
+ * - `amount_mismatch`: settled amount differs from the booking expectation.
+ * - `account_mismatch`: payer/payee account differs from the booking expectation.
+ * - `booking_mismatch`: event references an unknown or mismatched booking.
+ * - `permanent`: any other non-retryable failure.
+ */
+export type ReconciliationFailureClass =
+  | 'transient_delay'
+  | 'amount_mismatch'
+  | 'account_mismatch'
+  | 'booking_mismatch'
+  | 'permanent';
+
+/**
+ * Map a reconciliation failure class onto the generic retry classification so
+ * the worker can reuse `retryOperation` semantics. Only `transient_delay` is
+ * retryable; every mismatch is permanent and must surface for operator review.
+ */
+export function toRetryFailureClass(
+  failureClass: ReconciliationFailureClass
+): RetryFailureClass {
+  return failureClass === 'transient_delay' ? 'transient' : 'permanent';
+}
+
+/**
+ * Lightweight in-process metrics sink for retries and failure classes. The
+ * reconciliation worker exposes these counters so queue age, failure class and
+ * retry volume can be scraped without an external dependency.
+ */
+export interface RetryMetricsSnapshot {
+  retries: number;
+  exhausted: number;
+  ambiguous: number;
+  failureClasses: Record<string, number>;
+}
+
+const retryMetrics: RetryMetricsSnapshot = {
+  retries: 0,
+  exhausted: 0,
+  ambiguous: 0,
+  failureClasses: {},
+};
+
+export function recordRetryMetric(
+  kind: 'retry' | 'exhausted' | 'ambiguous',
+  failureClass?: string
+): void {
+  if (kind === 'retry') retryMetrics.retries++;
+  if (kind === 'exhausted') retryMetrics.exhausted++;
+  if (kind === 'ambiguous') retryMetrics.ambiguous++;
+  if (failureClass) {
+    retryMetrics.failureClasses[failureClass] =
+      (retryMetrics.failureClasses[failureClass] ?? 0) + 1;
+  }
+}
+
+export function getRetryMetrics(): RetryMetricsSnapshot {
+  return {
+    ...retryMetrics,
+    failureClasses: { ...retryMetrics.failureClasses },
+  };
+}
+
+export function resetRetryMetrics(): void {
+  retryMetrics.retries = 0;
+  retryMetrics.exhausted = 0;
+  retryMetrics.ambiguous = 0;
+  retryMetrics.failureClasses = {};
+}
+
+/**
+ * Durable checkpoint store used by the reconciliation worker to resume from
+ * the last processed event without skipping or replaying terminal events.
+ */
+export interface RetryCheckpointStore {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+}
+
 export interface OperationRetryOptions extends RetryOptions {
   /** Durable operation key; all attempts are tied to this key. */
   operationKey: string;
@@ -45,6 +126,12 @@ export interface OperationRetryOptions extends RetryOptions {
    * query provider state and return `true` only when it is safe to retry.
    */
   reconcileAmbiguous?: (error: unknown) => Promise<boolean>;
+  /**
+   * Optional durable checkpoint store. When supplied, the attempt counter is
+   * persisted under `operationKey` so a restarted worker resumes scheduling
+   * from the durable state instead of resetting to attempt 1.
+   */
+  checkpointStore?: RetryCheckpointStore;
   /** Optional logger override (defaults to console). */
   logger?: Pick<Console, 'log' | 'warn' | 'error'>;
 }
@@ -218,9 +305,37 @@ export async function retryOperation<T>(
   let attempt = 0;
   let lastError: unknown;
 
+  if (options.checkpointStore) {
+    try {
+      const persisted = await options.checkpointStore.get(options.operationKey);
+      const parsed = persisted ? parseInt(persisted, 10) : 0;
+      if (Number.isFinite(parsed) && parsed > 0) {
+        attempt = parsed;
+        logger.log(`${prefix}resuming from durable checkpoint attempt ${attempt}`);
+      }
+    } catch (checkpointError) {
+      logger.warn(
+        `${prefix}failed to read checkpoint: ${
+          checkpointError instanceof Error ? checkpointError.message : String(checkpointError)
+        }`
+      );
+    }
+  }
+
   while (attempt < config.maxAttempts) {
     attempt++;
     logger.log(`${prefix}operation attempt ${attempt}/${config.maxAttempts}`);
+    if (options.checkpointStore) {
+      try {
+        await options.checkpointStore.set(options.operationKey, String(attempt));
+      } catch (checkpointError) {
+        logger.warn(
+          `${prefix}failed to persist checkpoint: ${
+            checkpointError instanceof Error ? checkpointError.message : String(checkpointError)
+          }`
+        );
+      }
+    }
 
     try {
       const result = await fn(attempt);
@@ -234,11 +349,13 @@ export async function retryOperation<T>(
       const message = error instanceof Error ? error.message : String(error);
 
       if (failureClass === 'permanent') {
+        recordRetryMetric('exhausted', 'permanent');
         logger.error(`${prefix}operation failed permanently: ${message}`);
         throw error;
       }
 
       if (failureClass === 'ambiguous') {
+        recordRetryMetric('ambiguous', 'ambiguous');
         logger.warn(`${prefix}operation outcome ambiguous: ${message}`);
         if (!options.reconcileAmbiguous) {
           throw new AmbiguousOperationError(
@@ -266,10 +383,12 @@ export async function retryOperation<T>(
         }
         logger.log(`${prefix}reconciliation confirmed retry is safe`);
       } else {
+        recordRetryMetric('retry', 'transient');
         logger.warn(`${prefix}operation transient failure: ${message}`);
       }
 
       if (attempt >= config.maxAttempts) {
+        recordRetryMetric('exhausted', failureClass);
         logger.error(
           `${prefix}operation exhausted ${config.maxAttempts} attempts`
         );
