@@ -11,12 +11,14 @@ import type { Request, Response, NextFunction } from 'express';
 process.env.REDIS_URL = '';
 
 // ── Stub redis and logging dependencies ──────────────────────────────────────
-const redisMod = await import('../../src/config/redis.js');
-(redisMod as any).redisClient = null;
-(redisMod as any).connectRedis = mock(async () => {});
+mock.module('../../src/config/redis.js', () => ({
+  redisClient: null,
+  connectRedis: mock(async () => {}),
+}));
 
-const loggingMod = await import('../../src/services/logging.service.js');
-(loggingMod as any).loggingService = { logBlockchainOperation: mock(async () => {}) };
+mock.module('../../src/services/logging.service.js', () => ({
+  loggingService: { logBlockchainOperation: mock(async () => {}) },
+}));
 
 // ── Import middleware after stubs are in place ────────────────────────────────
 const { generalRateLimiter, authRateLimiter, bookingRateLimiter } = await import(
@@ -72,7 +74,7 @@ describe('generalRateLimiter', () => {
       generalRateLimiter(req, res, () => resolve());
     });
 
-    expect(res.setHeader).toHaveBeenCalledWith('X-RateLimit-Remaining', expect.any(Number));
+    expect(res.setHeader).toHaveBeenCalledWith('X-RateLimit-Remaining', expect.any(String));
   });
 
   it('sets X-RateLimit-Reset header', async () => {

@@ -37,6 +37,22 @@ export function withFixedTime(time: Date = TEST_DATES.NOW): void {
 }
 
 /**
+ * Runs a callback with a fixed clock and guarantees Clock.reset() afterwards
+ * so fixed time never leaks into unrelated tests.
+ */
+export async function withClockScope<T>(
+  time: Date,
+  fn: () => T | Promise<T>,
+): Promise<T> {
+  Clock.setFixed(time);
+  try {
+    return await fn();
+  } finally {
+    Clock.reset();
+  }
+}
+
+/**
  * Cleanup helper to reset clock to real time.
  */
 export function resetClock(): void {

@@ -12,12 +12,17 @@ import type { Request, Response, NextFunction } from 'express';
 process.env.REDIS_URL = '';
 
 // ── Stub redis and logging before importing any services ──────────────────────
-const redisMod = await import('../../src/config/redis.js');
-(redisMod as any).redisClient = null;
-(redisMod as any).connectRedis = mock(async () => {});
+mock.module('../../src/config/redis.js', () => ({
+  redisClient: null,
+  connectRedis: mock(async () => {}),
+}));
+mock.module('../../src/services/logging.service.js', () => ({
+  loggingService: { logBlockchainOperation: mock(async () => {}) },
+}));
 
-const loggingMod = await import('../../src/services/logging.service.js');
-(loggingMod as any).loggingService = { logBlockchainOperation: mock(async () => {}) };
+const { getRateLimitSummary } = await import('../../src/controllers/admin.controller.js');
+const { requireAdmin } = await import('../../src/middleware/admin.middleware.js');
+const jwt = await import('jsonwebtoken');
 
 // ── Import the service under test ─────────────────────────────────────────────
 const { rateLimitStore } = await import('../../src/services/rateLimitStore.service.js');
@@ -143,8 +148,6 @@ describe('rateLimitStore (in-memory)', () => {
 // Admin controller
 // ─────────────────────────────────────────────────────────────────────────────
 describe('getRateLimitSummary controller', () => {
-  const { getRateLimitSummary } = await import('../../src/controllers/admin.controller.js');
-
   beforeEach(() => {
     rateLimitStore._clearMemoryStore();
   });
@@ -218,9 +221,6 @@ describe('getRateLimitSummary controller', () => {
 // requireAdmin middleware
 // ─────────────────────────────────────────────────────────────────────────────
 describe('requireAdmin middleware', () => {
-  const { requireAdmin } = await import('../../src/middleware/admin.middleware.js');
-  const jwt = await import('jsonwebtoken');
-
   const secret = process.env.JWT_SECRET || 'mock-jwt-secret-min-32-characters-long';
 
   function makeAdminToken() {

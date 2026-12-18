@@ -80,6 +80,8 @@ export function resolveClientIp(req: ClientIpRequest): string {
   return 'unknown';
 }
 
+export const getClientIp = resolveClientIp;
+
 /**
  * Normalizes an IP string: trims whitespace, strips IPv6 brackets and an
  * IPv4-mapped IPv6 prefix so the same client always maps to one key.

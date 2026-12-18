@@ -115,3 +115,8 @@ export function assertValueSize(serialized: string): void {
     throw new Error(`redis: value size ${size}B exceeds limit ${REDIS_MAX_VALUE_BYTES}B`);
   }
 }
+
+export const redisKeys = {
+  rateLimit: (endpoint: string, identity: string) => redisKey('ratelimit', endpoint, identity),
+  rateLimitCustom: (prefix: string) => redisKey('ratelimit', prefix),
+};

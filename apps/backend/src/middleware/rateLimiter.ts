@@ -112,21 +112,6 @@ function getLimiter(policy: RateLimitPolicy): Limiter {
   return limiter;
 }
 
-  messageLimiter = new RateLimiterRedis({
-    storeClient: redisClient,
-    keyPrefix: 'rl:message',
-    points: 10,
-    duration: 60,
-  });
-} else {
-  const isTest = process.env.NODE_ENV === 'test';
-  generalLimiter = new RateLimiterMemory({ points: isTest ? 10000 : 100, duration: 60 });
-  authLimiter = new RateLimiterMemory({ points: isTest ? 10000 : 10, duration: 60 });
-  bookingLimiter = new RateLimiterMemory({ points: isTest ? 10000 : 5, duration: 60 });
-  blockchainLimiter = new RateLimiterMemory({ points: isTest ? 10000 : 20, duration: 60 });
-  messageLimiter = new RateLimiterMemory({ points: isTest ? 10000 : 10, duration: 60 });
-}
-
 function setRateLimitHeaders(res: Response, limiterRes: any): void {
   if (!limiterRes) return;
   if (limiterRes.consumedPoints !== undefined) {
@@ -244,20 +229,14 @@ async function handleRejection(
   });
 }
 
-export function generalRateLimiter(req: Request, res: Response, next: NextFunction): void {
-  if (process.env.NODE_ENV === 'test') return next();
-  const key = req.ip || 'unknown';
-
-  generalLimiter
-    .consume(key)
-    .then((limiterRes) => {
-      setRateLimitHeaders(res, limiterRes);
-      next();
-    })
-    .catch((limiterRes) => {
-      handleRejection(req, res, limiterRes, 'general', key, 'Too many requests, please try again later.');
-    });
-}
+export function createRateLimiter(
+  endpoint: EndpointClass,
+  policies?: { user?: Partial<RateLimitPolicy>; ip?: Partial<RateLimitPolicy> },
+  message?: string,
+) {
+  const defaults = DEFAULT_POLICIES[endpoint];
+  const userPolicy: RateLimitPolicy = { ...defaults.user, ...policies?.user, endpoint, identity: 'user' };
+  const ipPolicy: RateLimitPolicy = { ...defaults.ip, ...policies?.ip, endpoint, identity: 'ip' };
 
   const userLimiter = getLimiter(userPolicy);
   const ipLimiter = getLimiter(ipPolicy);
