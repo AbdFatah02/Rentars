@@ -808,10 +808,45 @@ JSON report was produced. `ADMIN_JWT` is sourced from the
 Every row has an owner and a due date. The Incident Commander verifies closure
 at the retrospective (§7) before issue #905 is closed.
 
+#### 7.2.6 Follow-up risks — recovery drill 2026-11-22 (FAILED)
+
+The recovery drill run on **2026-11-22** failed. The full logs are in the
+workflow run for
+[`.github/workflows/recovery-drill.yml`](../.github/workflows/recovery-drill.yml)
+and the machine-readable results are in the uploaded `recovery_drill_*.json`
+artifact attached to that run (issue #1051).
+
+**Root cause.** The drill aborted during preflight, before any phase ran. The
+workflow log reports `Missing required env var: STAGING_API_URL` and
+`Missing required env var: ADMIN_JWT`, so no staging calls were made and no
+JSON report was produced. `ADMIN_JWT` is sourced from the
+`RECOVERY_DRILL_ADMIN_JWT` secret in
+[`.github/workflows/recovery-drill.yml`](../.github/workflows/recovery-drill.yml).
+This is the same preflight failure seen on 2026-11-01 through 2026-11-04
+(§7.2.2–§7.2.5); the remediation tracked in #902–#905 has not yet landed, so
+the drill cannot progress to §6.2–§6.7.
+
+**Remediation.** Populate `STAGING_API_URL` in the `staging` environment and
+set the `RECOVERY_DRILL_ADMIN_JWT` secret, then add a workflow preflight step
+that fails fast with the names of any missing staging secrets. Re-run the
+drill once the secrets are in place and record the result in §7.3.
+
+| # | Risk / gap (from the 2026-11-22 drill report) | Source (step) | Owner (A) | Due date | Tracking link | Status |
+|---|---|---|---|---|---|---|
+| N5-1 | `STAGING_API_URL` is unavailable in the `staging` environment; the drill aborts before §6.2–§6.7 can run. | §6.1 | Infra Owner | 2026-12-01 | [#1051](https://github.com/Rentars/Rentars/issues/1051) | Open |
+| N5-2 | `ADMIN_JWT` (from secret `RECOVERY_DRILL_ADMIN_JWT`) is missing, so authenticated admin phases cannot run. | §6.1 | Infra Owner | 2026-12-01 | [#1051](https://github.com/Rentars/Rentars/issues/1051) | Open |
+| N5-3 | No workflow preflight check names the missing staging secrets before the drill starts, delaying diagnosis. | §6.1 | On-Call SRE | 2026-12-08 | [#1051](https://github.com/Rentars/Rentars/issues/1051) | Open |
+| N5-4 | Preflight secret failures have recurred on five consecutive drills (2026-11-01, 11-02, 11-03, 11-04, 11-22) with no blocking gate; add a scheduled check that alerts when staging drill secrets are absent. | §6.1 | Incident Commander | 2026-12-15 | [#1051](https://github.com/Rentars/Rentars/issues/1051) | Open |
+
+Every row has an owner and a due date. The Incident Commander verifies closure
+at the retrospective (§7) before issue #1051 is closed.
+
 ### 7.3 Drill history
+=======
 
 | Date | Env | Commander | Result | Aggregate reads | Lookup+recon | Report |
 |---|---|---|---|---|---|---|
+| 2026-11-22 | staging | @handle | FAIL | n/a (preflight) | n/a (preflight) | no report produced (see #1051) |
 | 2026-11-15 | staging | @handle | FAIL | __ min | __ min | `recovery_drill_*.json` (see #910) |
 | YYYY-MM-DD | staging | @handle | PASS/FAIL | __ min | __ min | `recovery_drill_*.json` |
 

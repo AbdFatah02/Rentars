@@ -13,6 +13,9 @@ import {
   assignReportHandler,
   setSeverityHandler,
   addEvidenceHandler,
+  getEvidenceHandler,
+  deleteEvidenceHandler,
+  cleanupEvidenceHandler,
   hidePropertyHandler,
   unhidePropertyHandler,
   escalateReportHandler,
@@ -52,8 +55,27 @@ router.patch('/:id/escalate', authenticate, requireRole('admin'), escalateReport
 // PATCH /api/v1/reports/:id/severity — set severity level
 router.patch('/:id/severity', authenticate, requireRole('admin'), setSeverityHandler);
 
-// POST /api/v1/reports/:id/evidence — add evidence
+// POST /api/v1/reports/:id/evidence — add evidence (moderator-only, assigned reports)
 router.post('/:id/evidence', authenticate, requireRole('admin'), addEvidenceHandler);
+
+// GET /api/v1/reports/:id/evidence — view retained evidence (moderator-only, assigned reports)
+router.get('/:id/evidence', authenticate, requireRole('admin'), getEvidenceHandler);
+
+// DELETE /api/v1/reports/:id/evidence/:evidenceId — remove retained evidence (moderator-only)
+router.delete(
+  '/:id/evidence/:evidenceId',
+  authenticate,
+  requireRole('admin'),
+  deleteEvidenceHandler,
+);
+
+// POST /api/v1/reports/evidence/cleanup — run retention cleanup (admin-only, audited)
+router.post(
+  '/evidence/cleanup',
+  authenticate,
+  requireRole('admin'),
+  cleanupEvidenceHandler,
+);
 
 // PATCH /api/v1/reports/:id/hide — hide property from search
 router.patch('/:id/hide', authenticate, requireRole('admin'), hidePropertyHandler);

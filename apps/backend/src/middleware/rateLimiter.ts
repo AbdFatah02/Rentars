@@ -30,7 +30,11 @@ export type EndpointClass =
   | 'upload'
   | 'message'
   | 'expensive'
-  | 'general';
+  | 'general'
+  | 'review'
+  | 'flag'
+  | 'response'
+  | 'follow';
 
 export interface RateLimitPolicy {
   /** Endpoint class this policy applies to. */
@@ -72,6 +76,43 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
     user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
     ip: { endpoint: 'general', identity: 'ip', points: 100, durationSeconds: 60 },
   },
+  review: {
+    user: { endpoint: 'review', identity: 'user', points: 10, durationSeconds: 60 },
+    ip: { endpoint: 'review', identity: 'ip', points: 3, durationSeconds: 60 },
+  },
+  flag: {
+    user: { endpoint: 'flag', identity: 'user', points: 20, durationSeconds: 60 },
+    ip: { endpoint: 'flag', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  response: {
+    user: { endpoint: 'response', identity: 'user', points: 20, durationSeconds: 60 },
+    ip: { endpoint: 'response', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  follow: {
+    user: { endpoint: 'follow', identity: 'user', points: 30, durationSeconds: 60 },
+    ip: { endpoint: 'follow', identity: 'ip', points: 10, durationSeconds: 60 },
+  },
+};
+
+/**
+ * Per-target budgets for domain actions. These bound abuse aimed at a single
+ * target (e.g. review-bombing one property, or mass-following one host) even
+ * when the caller rotates IPs or uses multiple accounts.
+ */
+export interface TargetRateLimitPolicy {
+  /** Domain action this policy applies to. */
+  endpoint: EndpointClass;
+  /** Maximum number of actions allowed against a single target within the window. */
+  points: number;
+  /** Window length in seconds. */
+  durationSeconds: number;
+}
+
+export const DEFAULT_TARGET_POLICIES: Record<'review' | 'flag' | 'response' | 'follow', TargetRateLimitPolicy> = {
+  review: { endpoint: 'review', points: 3, durationSeconds: 3600 },
+  flag: { endpoint: 'flag', points: 10, durationSeconds: 3600 },
+  response: { endpoint: 'response', points: 10, durationSeconds: 3600 },
+  follow: { endpoint: 'follow', points: 5, durationSeconds: 3600 },
 };
 
 const useRedis = !!process.env.REDIS_URL;
@@ -233,6 +274,8 @@ async function handleRejection(
     await new Promise(resolve => setTimeout(resolve, progressiveDelay));
   }
 
+  const retryAfterSeconds = Math.ceil((limiterRes?.msBeforeNext ?? 0) / 1000);
+
   res.status(429).json({
     error: {
       code: 'RATE_LIMIT_EXCEEDED',
@@ -324,6 +367,117 @@ export const messageRateLimiter = createRateLimiter(
   'message',
   undefined,
   'Too many messages sent, please slow down.',
+);
+
+export const reviewRateLimiter = createRateLimiter(
+  'review',
+  undefined,
+  'Too many review actions, please slow down and try again later.',
+);
+
+export const flagRateLimiter = createRateLimiter(
+  'flag',
+  undefined,
+  'Too many flag actions, please slow down and try again later.',
+);
+
+export const responseRateLimiter = createRateLimiter(
+  'response',
+  undefined,
+  'Too many responses, please slow down and try again later.',
+);
+
+export const followRateLimiter = createRateLimiter(
+  'follow',
+  undefined,
+  'Too many follow actions, please slow down and try again later.',
+);
+
+/**
+ * Extract the target identifier for a domain action from the request.
+ * Only trusted, non-sensitive identifiers are used (route params or body ids);
+ * request content is never logged.
+ */
+function resolveTargetId(req: AuthRequest, targetParam: string): string | undefined {
+  const fromParams = (req.params as Record<string, unknown> | undefined)?.[targetParam];
+  if (typeof fromParams === 'string' && fromParams.length > 0) return fromParams;
+  const body = req.body as Record<string, unknown> | undefined;
+  const fromBody = body?.[targetParam];
+  if (typeof fromBody === 'string' && fromBody.length > 0) return fromBody;
+  return undefined;
+}
+
+/**
+ * Factory for domain-specific rate limiters that enforce both a per-identity
+ * budget (keyed by authenticated user id, falling back to client IP) and a
+ * per-target budget (keyed by the target id) so that abusive bursts are bounded
+ * across API instances while ordinary usage stays usable.
+ *
+ * @param endpoint    - Domain action class (review, flag, response, follow).
+ * @param targetParam - Request param/body field holding the target id.
+ * @param message     - Optional custom 429 message.
+ */
+export function createDomainActionRateLimiter(
+  endpoint: 'review' | 'flag' | 'response' | 'follow',
+  targetParam: string,
+  message?: string,
+): (req: AuthRequest, res: Response, next: NextFunction) => void {
+  const identityLimiter = createRateLimiter(endpoint, undefined, message);
+  const targetPolicy = DEFAULT_TARGET_POLICIES[endpoint];
+  const targetLimiter = getLimiter({
+    endpoint: endpoint,
+    identity: 'user',
+    points: targetPolicy.points,
+    durationSeconds: targetPolicy.durationSeconds,
+  });
+  const rejectionMessage = message ?? 'Too many requests, please try again later.';
+
+  return function domainActionRateLimiterMiddleware(
+    req: AuthRequest,
+    res: Response,
+    next: NextFunction,
+  ): void {
+    // First enforce the per-identity budget (user id preferred over IP).
+    identityLimiter(req, res, () => {
+      const targetId = resolveTargetId(req, targetParam);
+      if (!targetId) return next();
+
+      const targetKey = `target:${endpoint}:${targetId}`;
+      targetLimiter
+        .consume(targetKey)
+        .then((limiterRes) => {
+          setRateLimitHeaders(res, limiterRes);
+          next();
+        })
+        .catch((limiterRes) => {
+          handleRejection(req, res, limiterRes, `${endpoint}:target`, targetKey, rejectionMessage);
+        });
+    });
+  };
+}
+
+export const reviewActionRateLimiter = createDomainActionRateLimiter(
+  'review',
+  'propertyId',
+  'Too many review actions, please slow down and try again later.',
+);
+
+export const flagActionRateLimiter = createDomainActionRateLimiter(
+  'flag',
+  'reviewId',
+  'Too many flag actions, please slow down and try again later.',
+);
+
+export const responseActionRateLimiter = createDomainActionRateLimiter(
+  'response',
+  'reviewId',
+  'Too many responses, please slow down and try again later.',
+);
+
+export const followActionRateLimiter = createDomainActionRateLimiter(
+  'follow',
+  'hostId',
+  'Too many follow actions, please slow down and try again later.',
 );
 
 /**

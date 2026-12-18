@@ -7,6 +7,32 @@ import { auditLogger } from './auditLogger.service.js';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
+ * Retention policy for structured moderation evidence (see Issue 079).
+ * Evidence is stored as scoped references, not duplicated message content, and
+ * is retained for a fixed period unless a legal hold is active.
+ */
+export const MODERATION_EVIDENCE_RETENTION_DAYS = 180;
+export const MODERATION_EVIDENCE_RETENTION_MS =
+  MODERATION_EVIDENCE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * Data categories that survive account deletion because of legal, financial or
+ * audit obligations. Moderation evidence is retained only while a legal hold
+ * is active; otherwise it is purged with the account.
+ */
+export const DELETION_RETENTION_EXCEPTIONS = [
+  { category: 'bookings', reason: 'financial record' },
+  { category: 'payments', reason: 'financial record' },
+  { category: 'audit_logs', reason: 'security and compliance audit trail' },
+  { category: 'blockchain_records', reason: 'immutable public ledger' },
+  {
+    category: 'moderation_evidence',
+    reason: 'active legal hold on moderation evidence',
+    conditional: true,
+  },
+] as const;
+
+/**
  * Booking statuses that represent an open financial obligation. A user with any
  * of these cannot have their account deleted: the escrow or dispute would be
  * stranded without a counterparty able to act on it.
@@ -369,6 +395,39 @@ export async function cancelAccountDeletion(
 
 export type DeletionOutcome = 'completed' | 'blocked';
 
+export interface ActiveLegalHold {
+  evidence_id: string;
+  report_id: string;
+  hold_reason: string;
+  expires_at?: string | null;
+}
+
+/**
+ * Returns moderation evidence records for the user that are under an active
+ * legal hold. Fails closed: a query error throws so deletion never proceeds
+ * while hold status is unknown.
+ */
+export async function getActiveLegalHolds(userId: string): Promise<ActiveLegalHold[]> {
+  const now = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('moderation_evidence')
+    .select('id, report_id, hold_reason, hold_expires_at')
+    .eq('subject_user_id', userId)
+    .eq('legal_hold', true)
+    .or(`hold_expires_at.is.null,hold_expires_at.gt.${now}`);
+
+  if (error) {
+    throw new Error(`Failed to check legal holds: ${error.message}`);
+  }
+
+  return (data ?? []).map((row) => ({
+    evidence_id: row.id,
+    report_id: row.report_id,
+    hold_reason: row.hold_reason,
+    expires_at: row.hold_expires_at ?? null,
+  }));
+}
+
 /**
  * Anonymises the account. Re-checks obligations first, because bookings may
  * have opened between the request and the window closing. A blocked deletion
@@ -389,6 +448,32 @@ export async function executeAccountDeletion(
         last_blocked_reason: `${obligations.length} open booking(s)`,
       })
       .eq('id', deletionId);
+    return 'blocked';
+  }
+
+  // Moderation evidence under an active legal hold must not be removed. The
+  // deletion stays pending until the hold is released or expires.
+  const legalHolds = await getActiveLegalHolds(userId);
+  if (legalHolds.length > 0) {
+    const reason = `${legalHolds.length} active legal hold(s) on moderation evidence`;
+    await supabase
+      .from('account_deletions')
+      .update({ last_blocked_reason: reason })
+      .eq('id', deletionId);
+
+    await auditLogger.log({
+      actorId: userId,
+      action: 'privacy.account_deletion_blocked_legal_hold',
+      resourceType: 'user',
+      resourceId: userId,
+      ip,
+      meta: {
+        deletion_id: deletionId,
+        evidence_ids: legalHolds.map((hold) => hold.evidence_id),
+        report_ids: legalHolds.map((hold) => hold.report_id),
+      },
+    });
+
     return 'blocked';
   }
 
@@ -444,6 +529,30 @@ export async function executeAccountDeletion(
     .eq('user_id', userId);
   if (exportError) throw new Error(`Failed to clear export payloads: ${exportError.message}`);
 
+  // Moderation evidence is purged with the account unless a legal hold is
+  // active (re-checked here to close the race with a hold placed mid-deletion).
+  const holdsAtPurge = await getActiveLegalHolds(userId);
+  const heldEvidenceIds = new Set(holdsAtPurge.map((hold) => hold.evidence_id));
+  const { data: evidenceRows, error: evidenceFetchError } = await supabase
+    .from('moderation_evidence')
+    .select('id')
+    .eq('subject_user_id', userId);
+  if (evidenceFetchError) {
+    throw new Error(`Failed to load moderation evidence: ${evidenceFetchError.message}`);
+  }
+  const purgeableEvidenceIds = (evidenceRows ?? [])
+    .map((row) => row.id)
+    .filter((id) => !heldEvidenceIds.has(id));
+  if (purgeableEvidenceIds.length > 0) {
+    const { error: evidenceDeleteError } = await supabase
+      .from('moderation_evidence')
+      .delete()
+      .in('id', purgeableEvidenceIds);
+    if (evidenceDeleteError) {
+      throw new Error(`Failed to purge moderation evidence: ${evidenceDeleteError.message}`);
+    }
+  }
+
   const { error: completeError } = await supabase
     .from('account_deletions')
     .update({
@@ -467,6 +576,8 @@ export async function executeAccountDeletion(
     meta: {
       deletion_id: deletionId,
       retained: ['bookings', 'payments', 'audit_logs', 'blockchain_records'],
+      purged: ['moderation_evidence'],
+      retention_exceptions: DELETION_RETENTION_EXCEPTIONS,
     },
   });
 
@@ -510,6 +621,93 @@ export async function processDueAccountDeletions(
       const message = err instanceof Error ? err.message : 'unknown error';
       console.error('[privacy] Deletion failed for', row.user_id, message);
       await supabase.from('account_deletions').update({ error_message: message }).eq('id', row.id);
+    }
+  }
+
+  return summary;
+}
+
+export interface EvidenceCleanupSummary {
+  processed: number;
+  purged: number;
+  retainedOnHold: number;
+  failed: number;
+}
+
+/**
+ * Retention cleanup for moderation evidence. Evidence older than the approved
+ * retention period is purged unless it is under an active legal hold. Every
+ * outcome is written to the audit log so cleanup is auditable.
+ */
+export async function cleanupExpiredModerationEvidence(
+  now: Date = new Date(),
+  batchSize = 100
+): Promise<EvidenceCleanupSummary> {
+  const cutoff = new Date(now.getTime() - MODERATION_EVIDENCE_RETENTION_MS).toISOString();
+  const nowIso = now.toISOString();
+
+  const { data, error } = await supabase
+    .from('moderation_evidence')
+    .select('id, report_id, subject_user_id, legal_hold, hold_expires_at')
+    .lt('created_at', cutoff)
+    .limit(batchSize);
+
+  if (error) throw new Error(`Failed to load expired evidence: ${error.message}`);
+
+  const summary: EvidenceCleanupSummary = {
+    processed: 0,
+    purged: 0,
+    retainedOnHold: 0,
+    failed: 0,
+  };
+
+  for (const row of data ?? []) {
+    summary.processed += 1;
+    const holdActive =
+      row.legal_hold === true &&
+      (row.hold_expires_at === null || new Date(row.hold_expires_at) > now);
+
+    if (holdActive) {
+      summary.retainedOnHold += 1;
+      await auditLogger.log({
+        actorId: 'system',
+        action: 'privacy.moderation_evidence_retained_legal_hold',
+        resourceType: 'moderation_evidence',
+        resourceId: row.id,
+        ip: 'worker',
+        meta: { report_id: row.report_id, hold_expires_at: row.hold_expires_at ?? null },
+      });
+      continue;
+    }
+
+    try {
+      const { error: deleteError } = await supabase
+        .from('moderation_evidence')
+        .delete()
+        .eq('id', row.id);
+      if (deleteError) throw new Error(deleteError.message);
+
+      summary.purged += 1;
+      await auditLogger.log({
+        actorId: 'system',
+        action: 'privacy.moderation_evidence_expired_purged',
+        resourceType: 'moderation_evidence',
+        resourceId: row.id,
+        ip: 'worker',
+        meta: { report_id: row.report_id, cutoff, purged_at: nowIso },
+      });
+    } catch (err) {
+      summary.failed += 1;
+      const message = err instanceof Error ? err.message : 'unknown error';
+      console.error('[privacy] Evidence cleanup failed for', row.id, message);
+      await auditLogger.log({
+        actorId: 'system',
+        action: 'privacy.moderation_evidence_cleanup_failed',
+        resourceType: 'moderation_evidence',
+        resourceId: row.id,
+        ip: 'worker',
+        meta: { report_id: row.report_id, error: message },
+      });
     }
   }
 
