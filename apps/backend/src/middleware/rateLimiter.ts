@@ -30,6 +30,7 @@ export type EndpointClass =
   | 'upload'
   | 'message'
   | 'expensive'
+  | 'report'
   | 'general';
 
 export interface RateLimitPolicy {
@@ -67,6 +68,10 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
   expensive: {
     user: { endpoint: 'expensive', identity: 'user', points: 20, durationSeconds: 60 },
     ip: { endpoint: 'expensive', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  report: {
+    user: { endpoint: 'report', identity: 'user', points: 10, durationSeconds: 300 },
+    ip: { endpoint: 'report', identity: 'ip', points: 3, durationSeconds: 300 },
   },
   general: {
     user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
@@ -325,6 +330,75 @@ export const messageRateLimiter = createRateLimiter(
   undefined,
   'Too many messages sent, please slow down.',
 );
+
+export const reportRateLimiter = createRateLimiter(
+  'report',
+  undefined,
+  'Too many report submissions, please try again later.',
+);
+
+/**
+ * Per-reporter, per-target report submission cooldown.
+ *
+ * Complements service-level deduplication by throttling repeat submissions
+ * against the same target from the same reporter. The target identifier is
+ * hashed so raw target ids are never used as limiter keys.
+ *
+ * @param targetType - Report target type (e.g. "property", "user").
+ * @param targetId   - Identifier of the reported target.
+ */
+export function createReportTargetRateLimiter({
+  targetType,
+  targetId,
+  windowMs = 300_000,
+  max = 1,
+}: {
+  targetType: string;
+  targetId: string;
+  windowMs?: number;
+  max?: number;
+}): (req: AuthRequest, res: Response, next: NextFunction) => void {
+  const durationSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+  const targetHash = hashIdentity(`${targetType}:${targetId}`);
+  const namespacedPrefix = redisKeys.rateLimitCustom(`report:target:${targetType}:${targetHash}`);
+
+  const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
+    ? new RateLimiterRedis({
+        storeClient: redisClient,
+        keyPrefix: namespacedPrefix,
+        points: max,
+        duration: durationSeconds,
+      })
+    : new RateLimiterMemory({ keyPrefix: namespacedPrefix, points: max, duration: durationSeconds });
+
+  return function reportTargetRateLimiterMiddleware(
+    req: AuthRequest,
+    res: Response,
+    next: NextFunction,
+  ): void {
+    if (process.env.NODE_ENV === 'test' && !namespacedPrefix.startsWith('test')) {
+      return next();
+    }
+    const { key } = resolveIdentity(req);
+
+    limiter
+      .consume(key)
+      .then((limiterRes) => {
+        setRateLimitHeaders(res, limiterRes);
+        next();
+      })
+      .catch((limiterRes) => {
+        handleRejection(
+          req,
+          res,
+          limiterRes,
+          `report:target:${targetType}`,
+          key,
+          'You have already reported this item recently. Please wait before submitting again.',
+        );
+      });
+  };
+}
 
 /**
  * Factory that creates a per-user rate-limiter middleware.

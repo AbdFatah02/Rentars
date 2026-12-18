@@ -53,6 +53,85 @@ const UNIQUE_VIOLATION = '23505';
 /** Maximum length of an appeal reason, in characters. */
 const MAX_APPEAL_REASON_LENGTH = 2_000;
 
+/** Maximum length of a resolution note, in characters. */
+const MAX_RESOLUTION_NOTE_LENGTH = 2_000;
+
+/** Maximum length of report details, in characters. */
+const MAX_REPORT_DETAILS_LENGTH = 4_000;
+
+/**
+ * Deduplication window (in milliseconds) per reporter + target. A repeat
+ * submission inside this window is rejected as a conflict instead of creating
+ * a new row.
+ */
+export const REPORT_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** Default and maximum page sizes for the moderator queue. */
+const QUEUE_DEFAULT_PAGE_SIZE = 20;
+const QUEUE_MAX_PAGE_SIZE = 100;
+
+/**
+ * Explicit status workflow. Each status lists the statuses it may transition to.
+ * Terminal states (resolved, dismissed) cannot be re-opened.
+ */
+export const REPORT_STATUS_TRANSITIONS: Record<ReportStatus, readonly ReportStatus[]> = {
+  pending: ['escalated', 'resolved', 'dismissed'],
+  escalated: ['resolved', 'dismissed'],
+  resolved: [],
+  dismissed: [],
+};
+
+/** True when a report may move from `from` to `to` under the workflow. */
+export function canTransitionReportStatus(from: ReportStatus, to: ReportStatus): boolean {
+  return (REPORT_STATUS_TRANSITIONS[from] ?? []).includes(to);
+}
+
+/**
+ * Reporter-facing feedback policy. Reporters are told only that their report
+ * was received and, once closed, that it was actioned or closed — never any
+ * identifying details about the reported party or the moderator.
+ */
+export const REPORTER_FEEDBACK_POLICY = {
+  onSubmission: 'received',
+  onResolved: 'actioned',
+  onDismissed: 'closed',
+} as const;
+
+/** A report row as shown to a moderator, including identifying details. */
+export interface ModeratorReport extends Report {
+  reporter_id: string;
+}
+
+/** A report row as shown to a reporter — identifying details stripped. */
+export type ReporterReport = Omit<Report, 'reporter_id' | 'resolved_by' | 'assigned_to' | 'resolution_note'>;
+
+/** Filters and pagination for the moderator queue. */
+export interface ReportQueueFilters {
+  status?: ReportStatus;
+  targetType?: ReportTargetType;
+  severity?: ReportSeverity;
+  assignedTo?: string;
+  reason?: ReportReason;
+  page?: number;
+  pageSize?: number;
+}
+
+/** A page of the moderator queue. */
+export interface ReportQueuePage {
+  items: ModeratorReport[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+/** Strip identifying details from a report before returning it to a reporter. */
+export function toReporterReport(report: Report): ReporterReport {
+  const { reporter_id: _reporterId, resolved_by: _resolvedBy, assigned_to: _assignedTo, resolution_note: _note, ...rest } = report;
+  return rest;
+}
+
 // ---------------------------------------------------------------------------
 // Report / analytics exports
 // ---------------------------------------------------------------------------
@@ -285,22 +364,30 @@ export function getExportDownload(
 /**
  * Confirm a report target exists and is still live. For listings, also return the
  * owner so callers can enforce self-report rules and route host notices.
+ *
+ * Private or removed records are reported with the same generic 404 as missing
+ * ones so a reporter cannot probe for the existence of private records.
  */
 async function loadReportTarget(
   targetType: ReportTargetType,
   targetId: string,
 ): Promise<ServiceResponse<{ ownerId: string | null }>> {
+  if (!targetId || typeof targetId !== 'string') {
+    return { success: false, error: 'Reported item not found', statusCode: 404 };
+  }
+
   if (targetType === 'property') {
     const { data, error } = await supabase
       .from('properties')
-      .select('owner_id, deleted_at')
+      .select('owner_id, deleted_at, moderation_state')
       .eq('id', targetId)
       .maybeSingle();
 
-    if (error || !data || (data as { deleted_at: string | null }).deleted_at) {
-      return { success: false, error: 'Reported listing not found', statusCode: 404 };
+    const row = data as { owner_id: string; deleted_at: string | null; moderation_state?: string | null } | null;
+    if (error || !row || row.deleted_at || row.moderation_state === 'hidden') {
+      return { success: false, error: 'Reported item not found', statusCode: 404 };
     }
-    return { success: true, data: { ownerId: (data as { owner_id: string }).owner_id } };
+    return { success: true, data: { ownerId: row.owner_id } };
   }
 
   const { data, error } = await supabase
@@ -310,9 +397,31 @@ async function loadReportTarget(
     .maybeSingle();
 
   if (error || !data) {
-    return { success: false, error: 'Reported review not found', statusCode: 404 };
+    return { success: false, error: 'Reported item not found', statusCode: 404 };
   }
   return { success: true, data: { ownerId: null } };
+}
+
+/**
+ * True when the reporter already has a report for this target inside the
+ * deduplication window. Used to enforce the cooldown before inserting.
+ */
+async function hasRecentReport(
+  reporterId: string,
+  targetType: ReportTargetType,
+  targetId: string,
+): Promise<boolean> {
+  const since = new Date(Date.now() - REPORT_DEDUP_WINDOW_MS).toISOString();
+  const { data } = await supabase
+    .from('reports')
+    .select('id')
+    .eq('reporter_id', reporterId)
+    .eq('target_type', targetType)
+    .eq('target_id', targetId)
+    .gte('created_at', since)
+    .limit(1);
+
+  return Array.isArray(data) && data.length > 0;
 }
 
 /**
@@ -360,11 +469,21 @@ export async function submitReport(
   reason: ReportReason,
   details?: string,
 ): Promise<ServiceResponse<Report>> {
+  if (!reporterId) {
+    return { success: false, error: 'Reporter is required', statusCode: 401 };
+  }
   if (!['property', 'review'].includes(targetType)) {
-    return { success: false, error: 'target_type must be "property" or "review"' };
+    return { success: false, error: 'target_type must be "property" or "review"', statusCode: 400 };
   }
   if (!REPORT_REASONS.includes(reason)) {
-    return { success: false, error: `reason must be one of: ${REPORT_REASONS.join(', ')}` };
+    return { success: false, error: `reason must be one of: ${REPORT_REASONS.join(', ')}`, statusCode: 400 };
+  }
+  if (details && details.length > MAX_REPORT_DETAILS_LENGTH) {
+    return {
+      success: false,
+      error: `details must be at most ${MAX_REPORT_DETAILS_LENGTH} characters`,
+      statusCode: 400,
+    };
   }
 
   // Validate the target exists and that the reporter is not reporting their own listing.
@@ -376,6 +495,16 @@ export async function submitReport(
     return { success: false, error: 'You cannot report your own listing', statusCode: 422 };
   }
 
+  // Deduplication / cooldown: one report per reporter + target per window.
+  if (await hasRecentReport(reporterId, targetType, targetId)) {
+    return {
+      success: false,
+      error: 'You have already reported this item recently',
+      conflict: true,
+      statusCode: 409,
+    };
+  }
+
   const { data, error } = await supabase
     .from('reports')
     .insert({
@@ -384,6 +513,7 @@ export async function submitReport(
       reporter_id: reporterId,
       reason,
       details: details || null,
+      status: 'pending',
     })
     .select()
     .single();
@@ -392,7 +522,7 @@ export async function submitReport(
     if (error.code === UNIQUE_VIOLATION) {
       return {
         success: false,
-        error: 'You have already reported this item',
+        error: 'You have already reported this item recently',
         conflict: true,
         statusCode: 409,
       };
@@ -400,14 +530,26 @@ export async function submitReport(
     return { success: false, error: error.message };
   }
 
-  await notifyModerators(data as Report);
+  const report = data as Report;
+  await notifyModerators(report);
 
-  return { success: true, data: data as Report };
+  // Reporter feedback: acknowledge receipt only, never identifying details.
+  try {
+    await createNotification(reporterId, 'report_received', {
+      reportId: report.id,
+      status: REPORTER_FEEDBACK_POLICY.onSubmission,
+    });
+  } catch (err) {
+    console.error('[submitReport] Failed to notify reporter:', err);
+  }
+
+  return { success: true, data: report };
 }
 
 /**
  * List reports, optionally filtered by status and/or target type.
- * Moderator-only.
+ * Moderator-only. Returns identifying details (reporter_id) and is therefore
+ * only safe to call from authorized moderator routes.
  */
 export async function listReports(filters?: {
   status?: ReportStatus;
@@ -429,7 +571,55 @@ export async function listReports(filters?: {
 }
 
 /**
+ * Paginated, filterable moderator queue. Moderator-only; includes identifying
+ * details because it is intended for authorized moderators.
+ */
+export async function getReportQueue(
+  filters?: ReportQueueFilters,
+): Promise<ServiceResponse<ReportQueuePage>> {
+  const page = Math.max(1, Math.floor(filters?.page ?? 1));
+  const requestedSize = Math.floor(filters?.pageSize ?? QUEUE_DEFAULT_PAGE_SIZE);
+  const pageSize = Math.min(QUEUE_MAX_PAGE_SIZE, Math.max(1, requestedSize));
+
+  let query = supabase.from('reports').select('*', { count: 'exact' });
+
+  if (filters?.status) query = query.eq('status', filters.status);
+  if (filters?.targetType) query = query.eq('target_type', filters.targetType);
+  if (filters?.severity) query = query.eq('severity', filters.severity);
+  if (filters?.assignedTo) query = query.eq('assigned_to', filters.assignedTo);
+  if (filters?.reason) query = query.eq('reason', filters.reason);
+
+  const from = (page - 1) * pageSize;
+  const to = from + pageSize - 1;
+
+  const { data, error, count } = await query
+    .order('created_at', { ascending: false })
+    .range(from, to);
+
+  if (error) return { success: false, error: error.message };
+
+  const total = count ?? 0;
+  const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
+
+  return {
+    success: true,
+    data: {
+      items: (data ?? []) as ModeratorReport[],
+      page,
+      pageSize,
+      total,
+      totalPages,
+      hasMore: page < totalPages,
+    },
+  };
+}
+
+/**
  * Resolve or dismiss a report. Moderator-only.
+ *
+ * Enforces the explicit status workflow, requires a resolution note for
+ * auditing, records the decision in the audit log, and sends the reporter a
+ * policy-compliant outcome notification without identifying details.
  */
 export async function resolveReport(
   reportId: string,
@@ -438,26 +628,68 @@ export async function resolveReport(
   resolutionNote?: string,
 ): Promise<ServiceResponse<Report>> {
   if (status !== 'resolved' && status !== 'dismissed') {
-    return { success: false, error: 'status must be "resolved" or "dismissed"' };
+    return { success: false, error: 'status must be "resolved" or "dismissed"', statusCode: 400 };
   }
 
+  const note = (resolutionNote ?? '').trim();
+  if (note.length === 0) {
+    return { success: false, error: 'A resolution note is required', statusCode: 400 };
+  }
+  if (note.length > MAX_RESOLUTION_NOTE_LENGTH) {
+    return {
+      success: false,
+      error: `resolutionNote must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters`,
+      statusCode: 400,
+    };
+  }
+
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  if (!canTransitionReportStatus(report.status, status)) {
+    return {
+      success: false,
+      error: `Cannot move a report from "${report.status}" to "${status}"`,
+      statusCode: 409,
+    };
+  }
+
+  // Compare-and-set on the observed status so concurrent decisions cannot both land.
   const { data, error } = await supabase
     .from('reports')
     .update({
       status,
       resolved_by: resolverId,
-      resolution_note: resolutionNote || null,
+      resolution_note: note,
       resolved_at: new Date().toISOString(),
     })
     .eq('id', reportId)
+    .eq('status', report.status)
     .select()
-    .single();
+    .maybeSingle();
 
   if (error) return { success: false, error: error.message };
-  if (!data) return { success: false, error: 'Report not found' };
+  if (!data) {
+    return { success: false, error: 'Report status changed; please retry', statusCode: 409 };
+  }
 
   const { record } = await import('./auditLog.service.js');
-  await record(resolverId, `report.${status}`, 'report', reportId, { resolutionNote });
+  await record(resolverId, `report.${status}`, 'report', reportId, {
+    fromStatus: report.status,
+    toStatus: status,
+    resolutionNote: note,
+  });
+
+  // Reporter feedback follows policy: outcome only, no identifying details.
+  try {
+    await createNotification(report.reporter_id, 'report_outcome', {
+      reportId,
+      outcome: status === 'resolved' ? REPORTER_FEEDBACK_POLICY.onResolved : REPORTER_FEEDBACK_POLICY.onDismissed,
+    });
+  } catch (err) {
+    console.error('[resolveReport] Failed to notify reporter:', err);
+  }
 
   return { success: true, data: data as Report };
 }
@@ -667,9 +899,22 @@ export async function escalateReport(
   moderatorId: string,
   note?: string,
 ): Promise<ServiceResponse<Report>> {
+  const trimmedNote = (note ?? '').trim();
+  if (trimmedNote.length > MAX_RESOLUTION_NOTE_LENGTH) {
+    return {
+      success: false,
+      error: `note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters`,
+      statusCode: 400,
+    };
+  }
+
+  if (!canTransitionReportStatus('pending', 'escalated')) {
+    return { success: false, error: 'Escalation is not allowed from this state', statusCode: 409 };
+  }
+
   const { data, error } = await supabase
     .from('reports')
-    .update({ status: 'escalated', resolution_note: note || null })
+    .update({ status: 'escalated', resolution_note: trimmedNote || null })
     .eq('id', reportId)
     .eq('status', 'pending')
     .select()
@@ -681,7 +926,11 @@ export async function escalateReport(
   }
 
   const { record } = await import('./auditLog.service.js');
-  await record(moderatorId, 'report.escalated', 'report', reportId, { resolutionNote: note ?? null });
+  await record(moderatorId, 'report.escalated', 'report', reportId, {
+    fromStatus: 'pending',
+    toStatus: 'escalated',
+    resolutionNote: trimmedNote || null,
+  });
 
   return { success: true, data: data as Report };
 }
