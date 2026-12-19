@@ -43,13 +43,24 @@ import {
   hostResponseModerationSchema,
 } from '../validators/review.validator.js';
 import { validatePagination } from '../validators/pagination.validator.js';
+import {
+  reviewCreateRateLimit,
+  reviewFlagRateLimit,
+  reviewResponseRateLimit,
+} from '../middleware/rateLimit.middleware.js';
 
 const router = Router();
 
 // ─── Public / tenant routes ───────────────────────────────────────────────────
 
 // POST /api/v1/reviews — submit a review (tenant only; service checks booking ownership)
-router.post('/', authenticate, validateBody(createReviewSchema), createReview);
+router.post(
+  '/',
+  authenticate,
+  reviewCreateRateLimit,
+  validateBody(createReviewSchema),
+  createReview,
+);
 
 // GET /api/v1/reviews/property/:id — list approved reviews for a property
 router.get('/property/:id', validatePagination, getPropertyReviews);
@@ -117,10 +128,22 @@ router.patch(
 // ─── Reporting ────────────────────────────────────────────────────────────────
 
 // POST /api/v1/reviews/:id/flag — legacy flag (any authenticated user)
-router.post('/:id/flag', authenticate, validateBody(flagReviewSchema), reportReview);
+router.post(
+  '/:id/flag',
+  authenticate,
+  reviewFlagRateLimit,
+  validateBody(flagReviewSchema),
+  reportReview,
+);
 
 // POST /api/v1/reviews/:id/report — structured report with policy reason code
-router.post('/:id/report', authenticate, validateBody(reportReviewSchema), reportReviewStructured);
+router.post(
+  '/:id/report',
+  authenticate,
+  reviewFlagRateLimit,
+  validateBody(reportReviewSchema),
+  reportReviewStructured,
+);
 
 // ─── Appeals ─────────────────────────────────────────────────────────────────
 

@@ -913,9 +913,11 @@ Every row has an owner and a due date. The Incident Commander verifies closure
 at the retrospective (§7) before issue #1086 is closed.
 
 ### 7.3 Drill history
+=======
 
 | Date | Env | Commander | Result | Aggregate reads | Lookup+recon | Report |
 |---|---|---|---|---|---|---|
+| 2026-11-22 | staging | @handle | FAIL | n/a (preflight) | n/a (preflight) | no report produced (see #1051) |
 | 2026-11-15 | staging | @handle | FAIL | __ min | __ min | `recovery_drill_*.json` (see #910) |
 | YYYY-MM-DD | staging | @handle | PASS/FAIL | __ min | __ min | `recovery_drill_*.json` |
 

@@ -133,6 +133,147 @@ export function toReporterReport(report: Report): ReporterReport {
 }
 
 // ---------------------------------------------------------------------------
+// Moderation evidence retention
+// ---------------------------------------------------------------------------
+
+/**
+ * Approved retention policy for moderation evidence. Evidence is retained for
+ * 180 days after the report is closed (or after creation while still open),
+ * unless a legal hold is active.
+ */
+export const EVIDENCE_RETENTION_DAYS = 180;
+const EVIDENCE_RETENTION_MS = EVIDENCE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+/** Evidence kinds that may be referenced. Full content is never copied. */
+export const EVIDENCE_TYPES = ['image', 'screenshot', 'link', 'message_ref', 'audit_ref'] as const;
+export type EvidenceType = (typeof EVIDENCE_TYPES)[number];
+
+/**
+ * A scoped evidence reference. Only a pointer to the source record plus minimal
+ * metadata is stored; the underlying content stays in its owning table so it is
+ * subject to that table's own access and deletion rules.
+ */
+export interface EvidenceReference {
+  id: string;
+  type: EvidenceType;
+  /** Scoped pointer, e.g. `message:<id>` or `review:<id>`. Never raw content. */
+  ref: string;
+  description?: string;
+  added_by: string;
+  added_at: string;
+  /** ISO timestamp after which the reference is no longer accessible. */
+  expires_at: string;
+  /** Set when a legal hold suspends expiry for this reference. */
+  legal_hold?: boolean;
+  legal_hold_reason?: string | null;
+}
+
+/** Result of a retention cleanup pass. */
+export interface EvidenceCleanupResult {
+  scanned: number;
+  expired: number;
+  retainedByLegalHold: number;
+  purged: number;
+  purgedRefs: string[];
+}
+
+function evidenceExpiryFrom(now: Date = new Date()): string {
+  return new Date(now.getTime() + EVIDENCE_RETENTION_MS).toISOString();
+}
+
+function isEvidenceExpired(ref: EvidenceReference, now: number = Date.now()): boolean {
+  if (ref.legal_hold) return false;
+  const expiry = Date.parse(ref.expires_at);
+  return Number.isFinite(expiry) && expiry <= now;
+}
+
+/** Normalize legacy evidence entries (which may hold raw URLs) into references. */
+function normalizeEvidence(raw: unknown): EvidenceReference[] {
+  if (!Array.isArray(raw)) return [];
+  const out: EvidenceReference[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    const type = EVIDENCE_TYPES.includes(entry.type as EvidenceType)
+      ? (entry.type as EvidenceType)
+      : 'link';
+    const ref =
+      typeof entry.ref === 'string'
+        ? entry.ref
+        : typeof entry.url === 'string'
+          ? `url:${entry.url}`
+          : null;
+    if (!ref) continue;
+    out.push({
+      id: typeof entry.id === 'string' ? entry.id : randomBytes(8).toString('hex'),
+      type,
+      ref,
+      description: typeof entry.description === 'string' ? entry.description : undefined,
+      added_by: typeof entry.added_by === 'string' ? entry.added_by : 'system',
+      added_at: typeof entry.added_at === 'string' ? entry.added_at : new Date().toISOString(),
+      expires_at:
+        typeof entry.expires_at === 'string' ? entry.expires_at : evidenceExpiryFrom(),
+      legal_hold: entry.legal_hold === true,
+      legal_hold_reason:
+        typeof entry.legal_hold_reason === 'string' ? entry.legal_hold_reason : null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Moderators may only view evidence for reports assigned to them. Admins may
+ * view any report's evidence.
+ */
+async function canViewEvidence(
+  report: Report,
+  viewerId: string,
+): Promise<ServiceResponse<true>> {
+  if (!viewerId) {
+    return { success: false, error: 'Viewer is required', statusCode: 401 };
+  }
+  if (report.assigned_to === viewerId) return { success: true, data: true };
+
+  const { data } = await supabase
+    .from('users')
+    .select('role')
+    .eq('id', viewerId)
+    .maybeSingle();
+  if ((data as { role?: string } | null)?.role === 'admin') {
+    return { success: true, data: true };
+  }
+  return {
+    success: false,
+    error: 'You are not assigned to this report',
+    statusCode: 403,
+  };
+}
+
+/** True when an active legal hold exists for the given report or account. */
+async function hasActiveLegalHold(
+  reportId: string,
+  accountId?: string | null,
+): Promise<boolean> {
+  let query = supabase
+    .from('legal_holds')
+    .select('id')
+    .eq('report_id', reportId)
+    .eq('active', true)
+    .limit(1);
+  const { data, error } = await query;
+  if (!error && Array.isArray(data) && data.length > 0) return true;
+
+  if (!accountId) return false;
+  const { data: accountHolds, error: accountError } = await supabase
+    .from('legal_holds')
+    .select('id')
+    .eq('account_id', accountId)
+    .eq('active', true)
+    .limit(1);
+  return !accountError && Array.isArray(accountHolds) && accountHolds.length > 0;
+}
+
+// ---------------------------------------------------------------------------
 // Report / analytics exports
 // ---------------------------------------------------------------------------
 
@@ -761,13 +902,26 @@ export async function setSeverity(
 }
 
 /**
- * Add evidence to a report (images, screenshots, links).
+ * Add a scoped evidence reference to a report. Only a pointer to the source
+ * record is stored — never a copy of the message or personal data — and the
+ * reference carries an explicit retention expiry.
  */
 export async function addEvidence(
   reportId: string,
-  evidence: { type: string; url: string; description?: string },
+  evidence: { type: EvidenceType; ref: string; description?: string },
+  actorId?: string,
 ): Promise<ServiceResponse<Report>> {
-  // Fetch current report to get existing evidence
+  if (!EVIDENCE_TYPES.includes(evidence?.type)) {
+    return {
+      success: false,
+      error: `type must be one of: ${EVIDENCE_TYPES.join(', ')}`,
+      statusCode: 400,
+    };
+  }
+  if (!evidence.ref || typeof evidence.ref !== 'string') {
+    return { success: false, error: 'ref is required', statusCode: 400 };
+  }
+
   const { data: report } = await supabase
     .from('reports')
     .select('evidence')
@@ -775,11 +929,22 @@ export async function addEvidence(
     .single();
 
   if (!report) {
-    return { success: false, error: 'Report not found' };
+    return { success: false, error: 'Report not found', statusCode: 404 };
   }
 
-  const currentEvidence = report.evidence || [];
-  const updatedEvidence = [...currentEvidence, evidence];
+  const currentEvidence = normalizeEvidence(report.evidence);
+  const reference: EvidenceReference = {
+    id: randomBytes(8).toString('hex'),
+    type: evidence.type,
+    ref: evidence.ref,
+    description: evidence.description,
+    added_by: actorId ?? 'system',
+    added_at: new Date().toISOString(),
+    expires_at: evidenceExpiryFrom(),
+    legal_hold: false,
+    legal_hold_reason: null,
+  };
+  const updatedEvidence = [...currentEvidence, reference];
 
   const { data, error } = await supabase
     .from('reports')
@@ -789,7 +954,241 @@ export async function addEvidence(
     .single();
 
   if (error) return { success: false, error: error.message };
+
+  const { record } = await import('./auditLog.service.js');
+  await record(actorId ?? 'system', 'evidence.added', 'report', reportId, {
+    evidenceId: reference.id,
+    type: reference.type,
+    expiresAt: reference.expires_at,
+  });
+
   return { success: true, data: data as Report };
+}
+
+/**
+ * Retrieve a report's evidence for a moderator. Enforces assignment-based
+ * authorization, hides expired references, and audits every access.
+ */
+export async function getReportEvidence(
+  reportId: string,
+  viewerId: string,
+): Promise<ServiceResponse<EvidenceReference[]>> {
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  const allowed = await canViewEvidence(report, viewerId);
+  if (!allowed.success) {
+    return { success: false, error: allowed.error, statusCode: allowed.statusCode };
+  }
+
+  const now = Date.now();
+  const all = normalizeEvidence(report.evidence);
+  const visible = all.filter((ref) => !isEvidenceExpired(ref, now));
+
+  const { record } = await import('./auditLog.service.js');
+  await record(viewerId, 'evidence.viewed', 'report', reportId, {
+    visibleCount: visible.length,
+    expiredCount: all.length - visible.length,
+  });
+
+  return { success: true, data: visible };
+}
+
+/**
+ * Place or lift a legal hold on a report's evidence. While held, evidence is
+ * exempt from retention cleanup and from account-deletion purges.
+ */
+export async function setEvidenceLegalHold(
+  reportId: string,
+  actorId: string,
+  hold: boolean,
+  reason?: string,
+): Promise<ServiceResponse<Report>> {
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  const updated = normalizeEvidence(report.evidence).map((ref) => ({
+    ...ref,
+    legal_hold: hold,
+    legal_hold_reason: hold ? reason ?? null : null,
+  }));
+
+  const { data, error } = await supabase
+    .from('reports')
+    .update({ evidence: updated })
+    .eq('id', reportId)
+    .select()
+    .single();
+
+  if (error) return { success: false, error: error.message };
+
+  const { record } = await import('./auditLog.service.js');
+  await record(actorId, hold ? 'evidence.legal_hold_applied' : 'evidence.legal_hold_lifted', 'report', reportId, {
+    reason: reason ?? null,
+  });
+
+  return { success: true, data: data as Report };
+}
+
+/**
+ * Purge expired evidence references across reports. References under a legal
+ * hold (per-reference or via an active report/account hold) are retained. Every
+ * cleanup outcome is audited.
+ */
+export async function cleanupExpiredEvidence(
+  actorId = 'system',
+): Promise<ServiceResponse<EvidenceCleanupResult>> {
+  const { data, error } = await supabase
+    .from('reports')
+    .select('id, evidence, reporter_id, assigned_to')
+    .not('evidence', 'is', null);
+
+  if (error) return { success: false, error: error.message };
+
+  const now = Date.now();
+  const result: EvidenceCleanupResult = {
+    scanned: 0,
+    expired: 0,
+    retainedByLegalHold: 0,
+    purged: 0,
+    purgedRefs: [],
+  };
+
+  const { record } = await import('./auditLog.service.js');
+
+  for (const row of (data ?? []) as Array<{
+    id: string;
+    evidence: unknown;
+    reporter_id?: string | null;
+  }>) {
+    const refs = normalizeEvidence(row.evidence);
+    if (refs.length === 0) continue;
+    result.scanned += refs.length;
+
+    const reportHold = await hasActiveLegalHold(row.id, row.reporter_id ?? null);
+    const kept: EvidenceReference[] = [];
+    let changed = false;
+
+    for (const ref of refs) {
+      if (!isEvidenceExpired(ref, now)) {
+        kept.push(ref);
+        continue;
+      }
+      result.expired += 1;
+      if (ref.legal_hold || reportHold) {
+        result.retainedByLegalHold += 1;
+        kept.push(ref);
+        continue;
+      }
+      result.purged += 1;
+      result.purgedRefs.push(ref.id);
+      changed = true;
+    }
+
+    if (!changed) continue;
+
+    const { error: updateError } = await supabase
+      .from('reports')
+      .update({ evidence: kept })
+      .eq('id', row.id);
+    if (updateError) {
+      await record(actorId, 'evidence.cleanup_failed', 'report', row.id, {
+        error: updateError.message,
+      });
+      continue;
+    }
+
+    await record(actorId, 'evidence.cleanup', 'report', row.id, {
+      purged: refs.length - kept.length,
+      retained: kept.length,
+    });
+  }
+
+  await record(actorId, 'evidence.cleanup_summary', 'report', 'batch', {
+    scanned: result.scanned,
+    expired: result.expired,
+    retainedByLegalHold: result.retainedByLegalHold,
+    purged: result.purged,
+  });
+
+  return { success: true, data: result };
+}
+
+/**
+ * Purge a user's evidence references during account deletion. References under
+ * an active legal hold are retained and reported so the deletion workflow can
+ * record the documented exception.
+ */
+export async function purgeEvidenceForAccountDeletion(
+  accountId: string,
+  actorId = 'system',
+): Promise<ServiceResponse<{ purged: number; retainedByLegalHold: number }>> {
+  const { data, error } = await supabase
+    .from('reports')
+    .select('id, evidence, reporter_id')
+    .not('evidence', 'is', null);
+
+  if (error) return { success: false, error: error.message };
+
+  let purged = 0;
+  let retainedByLegalHold = 0;
+  const { record } = await import('./auditLog.service.js');
+
+  for (const row of (data ?? []) as Array<{
+    id: string;
+    evidence: unknown;
+    reporter_id?: string | null;
+  }>) {
+    const refs = normalizeEvidence(row.evidence);
+    const matching = refs.filter((ref) => ref.added_by === accountId);
+    if (matching.length === 0) continue;
+
+    const reportHold = await hasActiveLegalHold(row.id, accountId);
+    const kept: EvidenceReference[] = [];
+    let changed = false;
+
+    for (const ref of refs) {
+      if (ref.added_by !== accountId) {
+        kept.push(ref);
+        continue;
+      }
+      if (ref.legal_hold || reportHold) {
+        retainedByLegalHold += 1;
+        kept.push(ref);
+        continue;
+      }
+      purged += 1;
+      changed = true;
+    }
+
+    if (!changed) continue;
+
+    const { error: updateError } = await supabase
+      .from('reports')
+      .update({ evidence: kept })
+      .eq('id', row.id);
+    if (updateError) {
+      await record(actorId, 'evidence.account_deletion_failed', 'report', row.id, {
+        accountId,
+        error: updateError.message,
+      });
+      continue;
+    }
+
+    await record(actorId, 'evidence.account_deletion', 'report', row.id, {
+      accountId,
+      purged: matching.length - kept.filter((r) => r.added_by === accountId).length,
+    });
+  }
+
+  await record(actorId, 'evidence.account_deletion_summary', 'account', accountId, {
+    purged,
+    retainedByLegalHold,
+  });
+
+  return { success: true, data: { purged, retainedByLegalHold } };
 }
 
 /** Fetch a report row, or a 404 result when it does not exist. */

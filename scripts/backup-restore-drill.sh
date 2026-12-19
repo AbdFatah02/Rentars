@@ -164,11 +164,20 @@ write_report() {
   if (( rc != 0 || FAILURES > 0 )); then
     status=failed
   fi
+  if [[ -z "$RTO_SECONDS" ]]; then
+    RTO_SECONDS=""
+  fi
   now="$(date +%s)"
   if (( BACKUP_TAKEN_AT > 0 )); then
     backup_age=$((now - BACKUP_TAKEN_AT))
+    if (( backup_age < 0 )); then
+      backup_age=0
+    fi
   fi
   DRILL_DURATION_SECONDS=$((now - DRILL_STARTED_AT))
+  if (( DRILL_DURATION_SECONDS < 0 )); then
+    DRILL_DURATION_SECONDS=0
+  fi
 
   mkdir -p "$REPORT_DIR"
   {
@@ -244,6 +253,8 @@ finish() {
 
 REPORT_FILE="$REPORT_DIR/restore-drill-$DRILL_ID.json"
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 use_provided_backup() {
   local src="$DRILL_SOURCE_BACKUP"
@@ -343,6 +354,9 @@ inspect_archive() {
     abort_check archive_readable "pg_restore cannot read the archive table of contents"
   fi
   entries="$(grep -c ' TABLE ' "$WORK_DIR/toc.txt" || true)"
+  if (( entries == 0 )); then
+    abort_check archive_readable "archive contains no table definitions"
+  fi
   check archive_readable pass "archive lists $entries table definitions"
 }
 
@@ -376,6 +390,7 @@ validate_restore() {
   for t in "${CRITICAL_TABLES[@]}"; do
     if ! count="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM public.$t")"; then
       check "rows:$t" fail "table missing or unreadable after restore"
+      remediation "Critical table public.$t is missing or unreadable after restore; verify the backup includes it."
       continue
     fi
     if [[ -n "${SRC_COUNT[$t]:-}" ]]; then
@@ -383,6 +398,7 @@ validate_restore() {
         check "rows:$t" pass "$count rows match source"
       else
         check "rows:$t" fail "restored $count rows, source had ${SRC_COUNT[$t]}"
+        remediation "Row count mismatch for public.$t (restored $count, source ${SRC_COUNT[$t]}); ensure the source snapshot is quiescent during export."
       fi
     else
       check "rows:$t" skipped "$count rows restored; no source to compare"
@@ -514,6 +530,9 @@ SQL
 =======
 
   RTO_SECONDS=$(( $(date +%s) - RESTORE_STARTED_AT ))
+  if (( RTO_SECONDS < 0 )); then
+    RTO_SECONDS=0
+  fi
 }
 
 verify_migration() {
@@ -547,6 +566,9 @@ verify_objectives() {
 
   if (( BACKUP_TAKEN_AT > 0 )); then
     backup_age=$((now - BACKUP_TAKEN_AT))
+    if (( backup_age < 0 )); then
+      backup_age=0
+    fi
     if (( backup_age <= RPO_SECONDS )); then
       RPO_STATUS=pass
       check rpo pass "backup age ${backup_age}s within RPO ${RPO_SECONDS}s"
@@ -561,6 +583,9 @@ verify_objectives() {
   fi
 
   if [[ -n "$RTO_SECONDS" ]]; then
+    if (( RTO_SECONDS < 0 )); then
+      RTO_SECONDS=0
+    fi
     if (( RTO_SECONDS <= RTO_SECONDS_TARGET )); then
       RTO_STATUS=pass
       check rto pass "restore took ${RTO_SECONDS}s within RTO ${RTO_SECONDS_TARGET}s"
@@ -581,7 +606,7 @@ main() {
     require_env PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD
     require_tools pg_dump
   fi
-  require_tools psql pg_restore openssl sha256sum awk sed stat mktemp
+  require_tools psql pg_restore openssl sha256sum awk sed stat mktemp grep
 
   log "=== Backup restore drill $DRILL_ID ==="
   if [[ -n "${DRILL_SOURCE_BACKUP:-}" ]]; then
@@ -610,7 +635,6 @@ main() {
     fatal "$FAILURES check(s) failed: $failed_names"
   fi
   log "Drill passed: RTO ${RTO_SECONDS}s (target ${RTO_SECONDS_TARGET}s), backup age $(( $(date +%s) - BACKUP_TAKEN_AT ))s (RPO ${RPO_SECONDS}s)"
-=======
 }
 
 main "$@"

@@ -121,14 +121,24 @@ export async function setSeverityHandler(req: AuthRequest, res: Response): Promi
 }
 
 export async function addEvidenceHandler(req: AuthRequest, res: Response): Promise<void> {
-  const { type, url, description } = req.body;
-  if (!type || !url) {
-    res.status(400).json({ error: 'type and url are required' });
+  const actorId = req.userId;
+  if (!actorId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const { type, url, description, reference } = req.body ?? {};
+  if (!type || (!url && !reference)) {
+    res.status(400).json({ error: 'type and either url or reference are required' });
     return;
   }
 
   const { addEvidence } = await import('../services/report.service.js');
-  const result = await addEvidence(req.params.id, { type, url, description });
+  const result = await addEvidence(
+    req.params.id,
+    { type, url, description, reference },
+    actorId,
+  );
 
   if (!result.success) {
     res.status(result.statusCode ?? 400).json({ error: result.error });

@@ -394,7 +394,9 @@ phase_db_restore() {
 
   # Validate extensions (informational — a missing extension is a warning, not
   # a drill failure, since pg_restore may legitimately skip unused ones).
-  local exts=("uuid-ossp" "pgcrypto" "pgtrgm")
+  # Note: the trigram extension is named "pg_trgm" (not "pgtrgm"); checking the
+  # wrong name produced a spurious MISSING warning in every drill run.
+  local exts=("uuid-ossp" "pgcrypto" "pg_trgm")
   for e in "${exts[@]}"; do
     local c
     c=$(psql -h "$VERIFY_DB_HOST" -U "$VERIFY_DB_USER" -d "$verify_db" \
@@ -402,11 +404,23 @@ phase_db_restore() {
     if [ "${c:-0}" -gt 0 ]; then log "  extension $e: present"; else warn "  extension $e: MISSING"; fi
   done
 
-  # Validate RLS policies
-  local policy_count
+  # Validate RLS policies. A restored schema with zero RLS policies on public
+  # means tenant isolation was lost in the restore — that is a drill failure,
+  # not just an informational log line.
+  local policy_count rls_ok=1
   policy_count=$(psql -h "$VERIFY_DB_HOST" -U "$VERIFY_DB_USER" -d "$verify_db" \
-    -t -A -c "SELECT COUNT(*) FROM pg_policies WHERE schemaname='public';" 2>>"$LOG_FILE" || echo 0)
-  log "  RLS policies on public: $policy_count"
+    -t -A -c "SELECT COUNT(*) FROM pg_policies WHERE schemaname='public';" 2>>"$LOG_FILE" || echo "ERR")
+  if [[ "$policy_count" =~ ^[0-9]+$ ]]; then
+    log "  RLS policies on public: $policy_count"
+    if [ "$policy_count" -lt 1 ]; then
+      err "  RLS validation failed: no policies restored on public schema"
+      rls_ok=0
+    fi
+  else
+    err "  RLS validation failed: could not query pg_policies ('$policy_count')"
+    rls_ok=0
+  fi
+=======
 
   # Validate migration compatibility: the restored schema's applied
   # migrations must match the migration files shipped in the repo. A missing
@@ -465,7 +479,7 @@ phase_db_restore() {
   rm -f "$backup_file"
 
   if [ "${RESULTS[db_restore]:-pass}" != "fail" ] && [ "$rto" -le "$RTO_DB" ] \
-     && [ "$mig_ok" -eq 1 ] && [ "$integrity_fail" -eq 0 ]; then
+     && [ "$mig_ok" -eq 1 ] && [ "$integrity_fail" -eq 0 ] && [ "$rls_ok" -eq 1 ]; then
     RESULTS["db_restore"]="pass"
     NOTES["db_restore"]="rto=${rto}s backup_size=${size} policies=${policy_count} migrations=${mig_applied} rpo_age=${age_s}s"
   else

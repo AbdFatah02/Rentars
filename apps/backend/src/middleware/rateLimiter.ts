@@ -77,6 +77,43 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
     user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
     ip: { endpoint: 'general', identity: 'ip', points: 100, durationSeconds: 60 },
   },
+  review: {
+    user: { endpoint: 'review', identity: 'user', points: 10, durationSeconds: 60 },
+    ip: { endpoint: 'review', identity: 'ip', points: 3, durationSeconds: 60 },
+  },
+  flag: {
+    user: { endpoint: 'flag', identity: 'user', points: 20, durationSeconds: 60 },
+    ip: { endpoint: 'flag', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  response: {
+    user: { endpoint: 'response', identity: 'user', points: 20, durationSeconds: 60 },
+    ip: { endpoint: 'response', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  follow: {
+    user: { endpoint: 'follow', identity: 'user', points: 30, durationSeconds: 60 },
+    ip: { endpoint: 'follow', identity: 'ip', points: 10, durationSeconds: 60 },
+  },
+};
+
+/**
+ * Per-target budgets for domain actions. These bound abuse aimed at a single
+ * target (e.g. review-bombing one property, or mass-following one host) even
+ * when the caller rotates IPs or uses multiple accounts.
+ */
+export interface TargetRateLimitPolicy {
+  /** Domain action this policy applies to. */
+  endpoint: EndpointClass;
+  /** Maximum number of actions allowed against a single target within the window. */
+  points: number;
+  /** Window length in seconds. */
+  durationSeconds: number;
+}
+
+export const DEFAULT_TARGET_POLICIES: Record<'review' | 'flag' | 'response' | 'follow', TargetRateLimitPolicy> = {
+  review: { endpoint: 'review', points: 3, durationSeconds: 3600 },
+  flag: { endpoint: 'flag', points: 10, durationSeconds: 3600 },
+  response: { endpoint: 'response', points: 10, durationSeconds: 3600 },
+  follow: { endpoint: 'follow', points: 5, durationSeconds: 3600 },
 };
 
 const useRedis = !!process.env.REDIS_URL;
@@ -237,6 +274,8 @@ async function handleRejection(
   if (progressiveDelay > 0) {
     await new Promise(resolve => setTimeout(resolve, progressiveDelay));
   }
+
+  const retryAfterSeconds = Math.ceil((limiterRes?.msBeforeNext ?? 0) / 1000);
 
   res.status(429).json({
     error: {
