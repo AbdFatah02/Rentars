@@ -38,6 +38,9 @@ import {
   rejectReviewSchema,
   resolveRepairTaskSchema,
   retryOnChainSubmissionSchema,
+  hostResponseSchema,
+  hostResponseEditSchema,
+  hostResponseModerationSchema,
 } from '../validators/review.validator.js';
 import { validatePagination } from '../validators/pagination.validator.js';
 
@@ -61,14 +64,40 @@ router.get('/user/:id/average', getUserAverageRating);
 //
 // Rules (enforced jointly by route + service):
 //   - Only authenticated users with role 'host' may attempt a response.
-//   - The service further checks that the caller is the current property owner.
+//   - The service further checks that the caller is the current property owner
+//     (or an explicitly authorized admin/moderator acting on their behalf).
 //   - One visible response per review; edits are allowed within the 48-hour
 //     edit window; removed responses cannot be edited.
+//   - Response content is validated (length + sanitization) at the API boundary.
+//   - Failed edits never overwrite a previously valid response.
 
-// POST /api/v1/reviews/:id/response — host submits or edits their response
-router.post('/:id/response', authenticate, requireRole('host', 'admin'), respondToReview);
+// POST /api/v1/reviews/:id/response — host submits a response to a review
+router.post(
+  '/:id/response',
+  authenticate,
+  requireRole('host', 'admin'),
+  validateBody(hostResponseSchema),
+  respondToReview,
+);
 
-// GET /api/v1/reviews/:id/response/history — full edit history (admin only)
+// PATCH /api/v1/reviews/:id/response — host edits their existing response
+router.patch(
+  '/:id/response',
+  authenticate,
+  requireRole('host', 'admin'),
+  validateBody(hostResponseEditSchema),
+  respondToReview,
+);
+
+// DELETE /api/v1/reviews/:id/response — host removes their own response
+router.delete(
+  '/:id/response',
+  authenticate,
+  requireRole('host', 'admin'),
+  respondToReview,
+);
+
+// GET /api/v1/reviews/:id/response/history — full edit history (admin/moderator)
 router.get(
   '/:id/response/history',
   authenticate,
@@ -81,6 +110,7 @@ router.patch(
   '/:id/response/moderate',
   authenticate,
   requireRole('admin', 'moderator'),
+  validateBody(hostResponseModerationSchema),
   moderateHostResponseHandler,
 );
 
@@ -178,6 +208,31 @@ router.get('/sync/repair-queue', authenticate, requireRole('admin'), getRepairQu
 
 // POST /api/v1/reviews/sync/reconcile
 router.post('/sync/reconcile', authenticate, requireRole('admin'), reconcileReviewsHandler);
+
+// ─── Rating summary reconciliation (admin / moderator) ────────────────────────
+//
+// Rules (enforced jointly by route + service):
+//   - Aggregates (count + average) are derived from the canonical eligible
+//     review set; recalculation is idempotent and repairs drift.
+//   - Every contribution-changing transition (hide/restore/edit/delete)
+//     invalidates cached summaries.
+
+// POST /api/v1/reviews/ratings/reconcile — rebuild rating aggregates for all properties
+router.post(
+  '/ratings/reconcile',
+  authenticate,
+  requireRole('admin', 'moderator'),
+  reconcileReviewsHandler,
+);
+
+// POST /api/v1/reviews/ratings/repair/:id/resolve — resolve a rating repair task
+router.post(
+  '/ratings/repair/:id/resolve',
+  authenticate,
+  requireRole('admin', 'moderator'),
+  validateBody(resolveRepairTaskSchema),
+  resolveRepairTaskHandler,
+);
 
 // POST /api/v1/reviews/sync/repair/:id/resolve
 router.post(
