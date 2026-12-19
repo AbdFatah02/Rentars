@@ -78,3 +78,96 @@ CREATE INDEX IF NOT EXISTS idx_reviews_target_visibility
 CREATE INDEX IF NOT EXISTS idx_reviews_appeal_status
   ON reviews (appeal_status)
   WHERE appeal_status NOT IN ('none');
+
+-- ---------------------------------------------------------------------------
+-- Canonical eligible-review predicate for rating aggregates.
+--
+-- A review contributes to a property's rating summary only when it is
+-- publicly visible AND has not been rejected/removed by moderation.  Every
+-- aggregate path (denormalized counters, cached summaries, rebuild jobs)
+-- must read through this view so the displayed count/average always matches
+-- the eligible set exactly.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE VIEW eligible_reviews AS
+SELECT
+  r.id,
+  r.property_id,
+  r.target_id,
+  r.rating,
+  r.comment,
+  r.created_at,
+  r.updated_at
+FROM reviews r
+WHERE r.visibility = 'visible'
+  AND r.moderation_status = 'approved'
+  AND r.moderation_state NOT IN ('reported', 'under_review', 'action_taken')
+  AND r.rating IS NOT NULL;
+
+-- Supporting indexes for the eligible-review predicate.  These allow the
+-- aggregate query to be satisfied from an index-only scan on the
+-- (property_id, rating) pair.
+CREATE INDEX IF NOT EXISTS idx_reviews_eligible_property_rating
+  ON reviews (property_id, rating)
+  WHERE visibility = 'visible'
+    AND moderation_status = 'approved'
+    AND moderation_state NOT IN ('reported', 'under_review', 'action_taken');
+
+CREATE INDEX IF NOT EXISTS idx_reviews_eligible_target_rating
+  ON reviews (target_id, rating)
+  WHERE visibility = 'visible'
+    AND moderation_status = 'approved'
+    AND moderation_state NOT IN ('reported', 'under_review', 'action_taken');
+
+-- ---------------------------------------------------------------------------
+-- Aggregate rebuild version tracking.
+--
+-- Each property carries a monotonically increasing rating_rebuild_version.
+-- Any change to a review that can alter the eligible set (moderation state,
+-- visibility, moderation status, rating, or property ownership) bumps the
+-- version so cached summaries and queued rebuilds can detect drift and
+-- recompute idempotently.
+-- ---------------------------------------------------------------------------
+ALTER TABLE properties
+  ADD COLUMN IF NOT EXISTS rating_rebuild_version BIGINT NOT NULL DEFAULT 0;
+
+CREATE OR REPLACE FUNCTION bump_property_rating_rebuild_version()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    UPDATE properties
+       SET rating_rebuild_version = rating_rebuild_version + 1
+     WHERE id = OLD.property_id;
+    RETURN OLD;
+  END IF;
+
+  -- INSERT or UPDATE: bump the current property, and if the review moved to a
+  -- different property, bump the previous one as well so both aggregates are
+  -- recalculated.
+  IF TG_OP = 'UPDATE' AND OLD.property_id IS DISTINCT FROM NEW.property_id THEN
+    UPDATE properties
+       SET rating_rebuild_version = rating_rebuild_version + 1
+     WHERE id = OLD.property_id;
+  END IF;
+
+  IF TG_OP = 'INSERT'
+     OR OLD.moderation_state IS DISTINCT FROM NEW.moderation_state
+     OR OLD.visibility IS DISTINCT FROM NEW.visibility
+     OR OLD.moderation_status IS DISTINCT FROM NEW.moderation_status
+     OR OLD.rating IS DISTINCT FROM NEW.rating
+     OR OLD.property_id IS DISTINCT FROM NEW.property_id THEN
+    UPDATE properties
+       SET rating_rebuild_version = rating_rebuild_version + 1
+     WHERE id = NEW.property_id;
+  END IF;
+
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_reviews_bump_rating_rebuild_version ON reviews;
+CREATE TRIGGER trg_reviews_bump_rating_rebuild_version
+  AFTER INSERT OR UPDATE OF moderation_state, visibility, moderation_status, rating, property_id
+  OR DELETE
+  ON reviews
+  FOR EACH ROW
+  EXECUTE FUNCTION bump_property_rating_rebuild_version();

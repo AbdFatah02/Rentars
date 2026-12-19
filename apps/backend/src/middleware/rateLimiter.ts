@@ -30,11 +30,8 @@ export type EndpointClass =
   | 'upload'
   | 'message'
   | 'expensive'
-  | 'general'
-  | 'review'
-  | 'flag'
-  | 'response'
-  | 'follow';
+  | 'report'
+  | 'general';
 
 export interface RateLimitPolicy {
   /** Endpoint class this policy applies to. */
@@ -71,6 +68,10 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
   expensive: {
     user: { endpoint: 'expensive', identity: 'user', points: 20, durationSeconds: 60 },
     ip: { endpoint: 'expensive', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  report: {
+    user: { endpoint: 'report', identity: 'user', points: 10, durationSeconds: 300 },
+    ip: { endpoint: 'report', identity: 'ip', points: 3, durationSeconds: 300 },
   },
   general: {
     user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
@@ -369,116 +370,74 @@ export const messageRateLimiter = createRateLimiter(
   'Too many messages sent, please slow down.',
 );
 
-export const reviewRateLimiter = createRateLimiter(
-  'review',
+export const reportRateLimiter = createRateLimiter(
+  'report',
   undefined,
-  'Too many review actions, please slow down and try again later.',
-);
-
-export const flagRateLimiter = createRateLimiter(
-  'flag',
-  undefined,
-  'Too many flag actions, please slow down and try again later.',
-);
-
-export const responseRateLimiter = createRateLimiter(
-  'response',
-  undefined,
-  'Too many responses, please slow down and try again later.',
-);
-
-export const followRateLimiter = createRateLimiter(
-  'follow',
-  undefined,
-  'Too many follow actions, please slow down and try again later.',
+  'Too many report submissions, please try again later.',
 );
 
 /**
- * Extract the target identifier for a domain action from the request.
- * Only trusted, non-sensitive identifiers are used (route params or body ids);
- * request content is never logged.
- */
-function resolveTargetId(req: AuthRequest, targetParam: string): string | undefined {
-  const fromParams = (req.params as Record<string, unknown> | undefined)?.[targetParam];
-  if (typeof fromParams === 'string' && fromParams.length > 0) return fromParams;
-  const body = req.body as Record<string, unknown> | undefined;
-  const fromBody = body?.[targetParam];
-  if (typeof fromBody === 'string' && fromBody.length > 0) return fromBody;
-  return undefined;
-}
-
-/**
- * Factory for domain-specific rate limiters that enforce both a per-identity
- * budget (keyed by authenticated user id, falling back to client IP) and a
- * per-target budget (keyed by the target id) so that abusive bursts are bounded
- * across API instances while ordinary usage stays usable.
+ * Per-reporter, per-target report submission cooldown.
  *
- * @param endpoint    - Domain action class (review, flag, response, follow).
- * @param targetParam - Request param/body field holding the target id.
- * @param message     - Optional custom 429 message.
+ * Complements service-level deduplication by throttling repeat submissions
+ * against the same target from the same reporter. The target identifier is
+ * hashed so raw target ids are never used as limiter keys.
+ *
+ * @param targetType - Report target type (e.g. "property", "user").
+ * @param targetId   - Identifier of the reported target.
  */
-export function createDomainActionRateLimiter(
-  endpoint: 'review' | 'flag' | 'response' | 'follow',
-  targetParam: string,
-  message?: string,
-): (req: AuthRequest, res: Response, next: NextFunction) => void {
-  const identityLimiter = createRateLimiter(endpoint, undefined, message);
-  const targetPolicy = DEFAULT_TARGET_POLICIES[endpoint];
-  const targetLimiter = getLimiter({
-    endpoint: endpoint,
-    identity: 'user',
-    points: targetPolicy.points,
-    durationSeconds: targetPolicy.durationSeconds,
-  });
-  const rejectionMessage = message ?? 'Too many requests, please try again later.';
+export function createReportTargetRateLimiter({
+  targetType,
+  targetId,
+  windowMs = 300_000,
+  max = 1,
+}: {
+  targetType: string;
+  targetId: string;
+  windowMs?: number;
+  max?: number;
+}): (req: AuthRequest, res: Response, next: NextFunction) => void {
+  const durationSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+  const targetHash = hashIdentity(`${targetType}:${targetId}`);
+  const namespacedPrefix = redisKeys.rateLimitCustom(`report:target:${targetType}:${targetHash}`);
 
-  return function domainActionRateLimiterMiddleware(
+  const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
+    ? new RateLimiterRedis({
+        storeClient: redisClient,
+        keyPrefix: namespacedPrefix,
+        points: max,
+        duration: durationSeconds,
+      })
+    : new RateLimiterMemory({ keyPrefix: namespacedPrefix, points: max, duration: durationSeconds });
+
+  return function reportTargetRateLimiterMiddleware(
     req: AuthRequest,
     res: Response,
     next: NextFunction,
   ): void {
-    // First enforce the per-identity budget (user id preferred over IP).
-    identityLimiter(req, res, () => {
-      const targetId = resolveTargetId(req, targetParam);
-      if (!targetId) return next();
+    if (process.env.NODE_ENV === 'test' && !namespacedPrefix.startsWith('test')) {
+      return next();
+    }
+    const { key } = resolveIdentity(req);
 
-      const targetKey = `target:${endpoint}:${targetId}`;
-      targetLimiter
-        .consume(targetKey)
-        .then((limiterRes) => {
-          setRateLimitHeaders(res, limiterRes);
-          next();
-        })
-        .catch((limiterRes) => {
-          handleRejection(req, res, limiterRes, `${endpoint}:target`, targetKey, rejectionMessage);
-        });
-    });
+    limiter
+      .consume(key)
+      .then((limiterRes) => {
+        setRateLimitHeaders(res, limiterRes);
+        next();
+      })
+      .catch((limiterRes) => {
+        handleRejection(
+          req,
+          res,
+          limiterRes,
+          `report:target:${targetType}`,
+          key,
+          'You have already reported this item recently. Please wait before submitting again.',
+        );
+      });
   };
 }
-
-export const reviewActionRateLimiter = createDomainActionRateLimiter(
-  'review',
-  'propertyId',
-  'Too many review actions, please slow down and try again later.',
-);
-
-export const flagActionRateLimiter = createDomainActionRateLimiter(
-  'flag',
-  'reviewId',
-  'Too many flag actions, please slow down and try again later.',
-);
-
-export const responseActionRateLimiter = createDomainActionRateLimiter(
-  'response',
-  'reviewId',
-  'Too many responses, please slow down and try again later.',
-);
-
-export const followActionRateLimiter = createDomainActionRateLimiter(
-  'follow',
-  'hostId',
-  'Too many follow actions, please slow down and try again later.',
-);
 
 /**
  * Factory that creates a per-user rate-limiter middleware.

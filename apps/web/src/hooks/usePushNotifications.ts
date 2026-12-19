@@ -23,6 +23,37 @@ export interface UsePushNotificationsReturn {
   unsubscribe: () => Promise<void>;
 }
 
+const UNSUPPORTED_MESSAGE =
+  'Push notifications are not supported in this browser. Other notification channels remain available.';
+const DENIED_MESSAGE =
+  'Push notifications are blocked. Enable them in your browser settings to receive push notifications.';
+
+function serializeSubscription(subscription: PushSubscription): PushSubscription {
+  const json = subscription.toJSON();
+  return {
+    endpoint: subscription.endpoint,
+    keys: {
+      p256dh: json.keys?.p256dh ?? '',
+      auth: json.keys?.auth ?? '',
+    },
+  };
+}
+
+async function registerSubscription(subscription: PushSubscription): Promise<void> {
+  const response = await fetch('/api/v1/push/subscribe', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ subscription }),
+    credentials: 'include',
+  });
+
+  if (!response.ok) {
+    throw new Error(`Failed to register subscription: ${response.statusText}`);
+  }
+}
+
 export function usePushNotifications(): UsePushNotificationsReturn {
   const [isSupported, setIsSupported] = useState(false);
   const [isSubscribed, setIsSubscribed] = useState(false);
@@ -31,33 +62,67 @@ export function usePushNotifications(): UsePushNotificationsReturn {
   const [permission, setPermission] = useState<PushPermissionState>('unsupported');
 
   useEffect(() => {
+    let cancelled = false;
+
     const checkSupport = async () => {
-      if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-        setIsSupported(false);
-        setPermission('unsupported');
+      if (
+        typeof window === 'undefined' ||
+        !('serviceWorker' in navigator) ||
+        !('PushManager' in window)
+      ) {
+        if (!cancelled) {
+          setIsSupported(false);
+          setPermission('unsupported');
+        }
         return;
       }
 
-      if ('Notification' in window) {
-        setPermission(Notification.permission as PushPermissionState);
+      // Never request permission on mount; only read the current state.
+      const currentPermission: PushPermissionState =
+        'Notification' in window
+          ? (Notification.permission as PushPermissionState)
+          : 'default';
+
+      if (!cancelled) {
+        setPermission(currentPermission);
       }
 
       try {
         const registration = await navigator.serviceWorker.ready;
         const subscription = await registration.pushManager.getSubscription();
+
+        if (cancelled) return;
+
         setIsSupported(true);
         setIsSubscribed(!!subscription);
+
+        if (subscription && currentPermission === 'granted') {
+          // Renew/refresh the existing subscription with the backend so the
+          // stored endpoint and keys stay in sync (idempotent registration).
+          try {
+            await registerSubscription(serializeSubscription(subscription));
+          } catch (err) {
+            console.error('[PushNotifications] Subscription refresh error:', err);
+          }
+        }
       } catch {
-        setIsSupported(false);
+        if (!cancelled) {
+          setIsSupported(false);
+          setPermission('unsupported');
+        }
       }
     };
 
     checkSupport();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const subscribe = useCallback(async () => {
     if (!isSupported) {
-      setError('Push notifications are not supported in this browser');
+      setError(UNSUPPORTED_MESSAGE);
       return;
     }
 
@@ -69,7 +134,9 @@ export function usePushNotifications(): UsePushNotificationsReturn {
         const result = await Notification.requestPermission();
         setPermission(result as PushPermissionState);
         if (result !== 'granted') {
-          throw new Error('Notification permission was not granted');
+          throw new Error(
+            result === 'denied' ? DENIED_MESSAGE : 'Notification permission was not granted',
+          );
         }
       }
 
@@ -80,23 +147,18 @@ export function usePushNotifications(): UsePushNotificationsReturn {
         throw new Error('VAPID public key is not configured');
       }
 
-      const subscription = await registration.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-      });
+      // Reuse an existing subscription when present so repeated calls are
+      // idempotent and do not create duplicate registrations.
+      let subscription = await registration.pushManager.getSubscription();
 
-      const response = await fetch('/api/v1/push/subscribe', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ subscription }),
-        credentials: 'include',
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to register subscription: ${response.statusText}`);
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+        });
       }
+
+      await registerSubscription(serializeSubscription(subscription));
 
       setIsSubscribed(true);
     } catch (err) {
@@ -110,7 +172,7 @@ export function usePushNotifications(): UsePushNotificationsReturn {
 
   const unsubscribe = useCallback(async () => {
     if (!isSupported) {
-      setError('Push notifications are not supported in this browser');
+      setError(UNSUPPORTED_MESSAGE);
       return;
     }
 
@@ -121,24 +183,36 @@ export function usePushNotifications(): UsePushNotificationsReturn {
       const registration = await navigator.serviceWorker.ready;
       const subscription = await registration.pushManager.getSubscription();
 
-      if (!subscription) {
-        throw new Error('No active subscription found');
+      if (subscription) {
+        const response = await fetch('/api/v1/push/unsubscribe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            body: JSON.stringify({ endpoint: subscription.endpoint }),
+            credentials: 'include',
+          });
+
+        if (!response.ok) {
+          throw new Error(`Failed to unregister subscription: ${response.statusText}`);
+        }
+
+        await subscription.unsubscribe();
+      } else {
+        // The browser subscription is already gone (e.g. revoked via browser
+        // controls); still ask the backend to drop any stored record.
+        const response = await fetch('/api/v1/push/unsubscribe', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            body: JSON.stringify({}),
+            credentials: 'include',
+          });
+
+        if (!response.ok && response.status !== 404) {
+          throw new Error(`Failed to unregister subscription: ${response.statusText}`);
+        }
       }
 
-      const response = await fetch('/api/v1/push/unsubscribe', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ endpoint: subscription.endpoint }),
-        credentials: 'include',
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to unregister subscription: ${response.statusText}`);
-      }
-
-      await subscription.unsubscribe();
       setIsSubscribed(false);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to unsubscribe from push notifications';

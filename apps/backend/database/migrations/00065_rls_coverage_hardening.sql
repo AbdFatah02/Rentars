@@ -139,6 +139,25 @@ CREATE POLICY property_versions_select_owner ON property_versions
     WHERE p.id = property_versions.property_id AND p.owner_id = auth.uid()
   ));
 
+-- ─── host_follows — private relationships, follower-owned writes ─────────────
+-- Privacy policy: follow relationships are private. A row is readable only by
+-- the follower who created it or by the host being followed; inserts and
+-- deletes are restricted to the follower. Hosts cannot enumerate their
+-- followers directly with a client key.
+ALTER TABLE host_follows ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS host_follows_select_party ON host_follows;
+CREATE POLICY host_follows_select_party ON host_follows
+  FOR SELECT USING (auth.uid() = follower_id OR auth.uid() = host_id);
+
+DROP POLICY IF EXISTS host_follows_insert_follower ON host_follows;
+CREATE POLICY host_follows_insert_follower ON host_follows
+  FOR INSERT WITH CHECK (auth.uid() = follower_id);
+
+DROP POLICY IF EXISTS host_follows_delete_follower ON host_follows;
+CREATE POLICY host_follows_delete_follower ON host_follows
+  FOR DELETE USING (auth.uid() = follower_id);
+
 -- ─── Server-managed sensitive tables — no client policy (service-role only) ──
 -- RLS is enabled so anon/authenticated keys are denied by default. Backend
 -- routes access these with the service role, which bypasses RLS, and enforce

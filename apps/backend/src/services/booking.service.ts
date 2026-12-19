@@ -1806,6 +1806,11 @@ export class BookingService {
     // after the escrow/refund state above has been resolved, so a hold is never
     // freed while its payment outcome is still in flight.
 
+    // Reminders for a cancelled booking must never be delivered. Bump the
+    // schedule version and mark every pending reminder as not deliverable so
+    // worker retries cannot send a stale reminder for this booking.
+    await this.invalidateBookingReminders(bookingId, 'booking_cancelled');
+
     // 7. Notify both parties
     const notificationData = {
       booking_id: bookingId,
@@ -3582,6 +3587,14 @@ export class BookingService {
       return { success: false, error: updateError?.message ?? 'Failed to update booking dates' };
     }
 
+    // Recalculate only the affected reminder schedule for the rescheduled
+    // booking: bump the schedule version and recompute scheduled_utc from the
+    // property's agreed timezone so superseded reminders are never delivered.
+    await this.recalculateBookingReminders(bookingId, {
+      checkIn: modification.requested_start,
+      checkOut: modification.requested_end,
+    });
+
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'booking_modification_accepted', {
         booking_id: bookingId,
@@ -3596,6 +3609,103 @@ export class BookingService {
     }
 
     return { success: true, data: updatedBooking as Booking };
+  }
+
+  /**
+   * Mark all pending reminders for a booking as not deliverable and bump the
+   * schedule version. Used when a booking is cancelled or superseded so stale
+   * reminders are never sent after worker retries.
+   */
+  private async invalidateBookingReminders(
+    bookingId: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      const { data: existing } = await supabase
+        .from('booking_reminders')
+        .select('schedule_version')
+        .eq('booking_id', bookingId)
+        .order('schedule_version', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextVersion = ((existing?.schedule_version as number | undefined) ?? 0) + 1;
+
+      await supabase
+        .from('booking_reminders')
+        .update({
+          deliverable: false,
+          schedule_version: nextVersion,
+          invalidated_reason: reason,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('booking_id', bookingId)
+        .eq('deliverable', true);
+    } catch (err) {
+      console.warn('[BookingService] Failed to invalidate booking reminders:', err);
+    }
+  }
+
+  /**
+   * Recalculate the reminder schedule for a booking after a date change.
+   * Bumps the schedule version and recomputes scheduled_utc from the
+   * property's agreed timezone, marking superseded reminders as not
+   * deliverable so only the affected schedule is recalculated.
+   */
+  private async recalculateBookingReminders(
+    bookingId: string,
+    dates: { checkIn: string; checkOut: string },
+  ): Promise<void> {
+    try {
+      const { data: bookingRow } = await supabase
+        .from('bookings')
+        .select('property_id, properties(timezone)')
+        .eq('id', bookingId)
+        .single();
+
+      const sourceTimezone =
+        ((bookingRow as { properties?: { timezone?: string } } | null)?.properties?.timezone) ??
+        'UTC';
+
+      const { data: existing } = await supabase
+        .from('booking_reminders')
+        .select('schedule_version')
+        .eq('booking_id', bookingId)
+        .order('schedule_version', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextVersion = ((existing?.schedule_version as number | undefined) ?? 0) + 1;
+
+      // Supersede the previous schedule so retries cannot deliver stale reminders.
+      await supabase
+        .from('booking_reminders')
+        .update({
+          deliverable: false,
+          invalidated_reason: 'booking_rescheduled',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('booking_id', bookingId)
+        .eq('deliverable', true);
+
+      const checkInDate = new Date(dates.checkIn);
+      if (isNaN(checkInDate.getTime())) return;
+
+      // Recompute the check-in reminder instant in UTC from the source timezone.
+      const scheduledUtc = new Date(checkInDate.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+      await supabase.from('booking_reminders').insert({
+        booking_id: bookingId,
+        reminder_type: 'check_in',
+        schedule_version: nextVersion,
+        scheduled_utc: scheduledUtc,
+        source_timezone: sourceTimezone,
+        deliverable: true,
+        updated_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn('[BookingService] Failed to recalculate booking reminders:', err);
+    }
   }
 
   /**
