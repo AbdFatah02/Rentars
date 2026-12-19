@@ -118,19 +118,157 @@ self.addEventListener('message', (event) => {
 });
 
 // Message handling: purge user-specific caches on logout / account switch.
+// On logout we also detach the push subscription so a signed-out device does
+// not keep receiving notifications for the previous account.
 self.addEventListener('message', (event) => {
   const data = event.data || {};
   const type = data.type;
 
   if (type === 'PURGE_USER_CACHES' || type === 'LOGOUT' || type === 'ACCOUNT_SWITCH') {
     event.waitUntil(
-      purgeUserCaches().then(() => {
+      (async () => {
+        await purgeUserCaches();
+        if (type === 'LOGOUT') {
+          await detachPushSubscription();
+        }
         if (event.source && event.source.postMessage) {
           event.source.postMessage({ type: 'USER_CACHES_PURGED' });
         }
-      })
+      })()
     );
   }
+});
+
+// Detach the current push subscription (best-effort). Used on logout so the
+// device stops receiving notifications for the previous account.
+async function detachPushSubscription() {
+  if (!self.registration || !self.registration.pushManager) return;
+  try {
+    const subscription = await self.registration.pushManager.getSubscription();
+    if (subscription) {
+      await subscription.unsubscribe();
+    }
+  } catch {
+    // Best-effort: ignore failures (e.g. unsupported browser).
+  }
+}
+
+// Push event: display a notification from the payload.
+self.addEventListener('push', (event) => {
+  let payload = {};
+  if (event.data) {
+    try {
+      payload = event.data.json();
+    } catch {
+      payload = { body: event.data.text() };
+    }
+  }
+
+  const title = payload.title || 'Rentars';
+  const options = {
+    body: payload.body || '',
+    icon: payload.icon || '/icons/icon-192.png',
+    badge: payload.badge || '/icons/badge.png',
+    tag: payload.tag,
+    data: {
+      url: payload.url || payload.data?.url || '/',
+      ...(payload.data || {}),
+    },
+  };
+
+  event.waitUntil(self.registration.showNotification(title, options));
+});
+
+// Notification click: focus an existing client or open the target URL.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+
+  event.waitUntil(
+    (async () => {
+      const clientList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+
+      for (const client of clientList) {
+        if ('focus' in client) {
+          try {
+            await client.focus();
+            if ('navigate' in client) {
+              await client.navigate(targetUrl);
+            }
+            return;
+          } catch {
+            // Fall through to opening a new window.
+          }
+        }
+      }
+
+      if (self.clients.openWindow) {
+        await self.clients.openWindow(targetUrl);
+      }
+    })()
+  );
+});
+
+// Push subscription change: the browser rotated/expired the subscription.
+// Re-subscribe with the same applicationServerKey and notify the page so it
+// can sync the new subscription with the backend.
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        const oldSubscription = event.oldSubscription;
+        const applicationServerKey =
+          (event.newSubscription && event.newSubscription.options
+            ? event.newSubscription.options.applicationServerKey
+            : null) ||
+          (oldSubscription && oldSubscription.options
+            ? oldSubscription.options.applicationServerKey
+            : null);
+
+        let newSubscription = event.newSubscription;
+        if (!newSubscription && applicationServerKey) {
+          newSubscription = await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey,
+          });
+        }
+
+        if (!newSubscription) return;
+
+        const subscriptionJson = newSubscription.toJSON();
+
+        // Notify any open clients so they can update the backend.
+        const clientList = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of clientList) {
+          client.postMessage({
+            type: 'PUSH_SUBSCRIPTION_CHANGED',
+            subscription: subscriptionJson,
+          });
+        }
+
+        // Best-effort direct sync with the backend. The page will also sync,
+        // so failures here are non-fatal.
+        try {
+          await fetch('/api/push/subscriptions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ subscription: subscriptionJson }),
+          });
+        } catch {
+          // Ignore network failures; page-level sync will retry.
+        }
+      } catch {
+        // Re-subscription failed (e.g. permission revoked). Nothing to do.
+      }
+    })()
+  );
 });
 
 async function purgeUserCaches() {

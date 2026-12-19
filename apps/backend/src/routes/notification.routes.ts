@@ -54,9 +54,13 @@ router.get('/preferences', authenticate, getNotificationPreferences);
 router.patch('/preferences', authenticate, updateNotificationPreferences);
 
 // GET  /api/v1/notifications/manage-preferences?token=...  (token-based, no login)
+// Non-destructive confirmation view only. Email clients that prefetch links
+// will hit this route, so it must never mutate preferences.
 router.get('/manage-preferences', getPreferencesByToken);
 
 // PATCH /api/v1/notifications/manage-preferences?token=...  (token-based, no login)
+// Explicit confirmation step required for preference changes; the token is
+// scoped to preference updates only and cannot touch account/booking/payment data.
 router.patch('/manage-preferences', updatePreferencesByToken);
 
 // POST /api/v1/notifications/push/subscribe

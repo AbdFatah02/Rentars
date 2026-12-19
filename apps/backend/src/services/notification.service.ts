@@ -280,6 +280,16 @@ export interface ScheduledNotification {
   type: NotificationType;
   data: Record<string, unknown>;
   sendAfter: Date;
+  /**
+   * Idempotent delivery key for this scheduled notification. When provided,
+   * worker retries reuse the same key so a reminder is never delivered twice.
+   */
+  deliveryKey?: string;
+  /**
+   * IANA timezone the schedule was computed in (source-zone context). Stored
+   * alongside the UTC `sendAfter` instant so delivery logs can be audited.
+   */
+  timezone?: string;
 }
 
 const EMAIL_TEMPLATES: Partial<Record<NotificationType, string>> = {
@@ -1143,7 +1153,17 @@ export async function sendBatchedNotifications(
 
   let sent = 0;
   for (const n of due) {
-    const result = await createNotificationWithEmail(n.userId, n.type, n.data);
+    // Build an idempotent event id from the delivery key so worker retries
+    // (or duplicate runs) never create a second notification for the same
+    // booking reminder schedule version.
+    const eventId = n.deliveryKey
+      ? `scheduled:${n.deliveryKey}`
+      : `scheduled:${n.type}:${n.userId}:${n.sendAfter.toISOString()}`;
+
+    const result = await createNotificationWithEmail(n.userId, n.type, n.data, {
+      eventId,
+      ...(n.timezone ? { deepLink: undefined } : {}),
+    });
     if (result.success) sent++;
   }
 
@@ -1204,6 +1224,26 @@ export async function createNotificationWithAllChannels(
       `push:${notificationId}`,
       notificationId,
     );
+  }
+
+  // Push delivery is best-effort and must never block in-app or email
+  // delivery. When push is unsupported, denied, or the user has revoked
+  // permission, the preference check short-circuits and other channels
+  // continue to function normally.
+  try {
+    const pushShouldSend = await shouldSendPush(userId, type);
+    if (pushShouldSend) {
+      const { pushService } = await import('./push.service.js');
+      if (pushService && typeof pushService.sendToUser === 'function') {
+        await pushService
+          .sendToUser(userId, { type, data })
+          .catch((err: unknown) =>
+            console.error(`[NotificationService] Push send failed for type ${type}:`, err),
+          );
+      }
+    }
+  } catch (err) {
+    console.error(`[NotificationService] Push dispatch error for type ${type}:`, err);
   }
 
   return { success: true };

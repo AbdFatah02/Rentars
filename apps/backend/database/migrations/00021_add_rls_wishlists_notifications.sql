@@ -23,6 +23,48 @@ CREATE POLICY "Users can delete their own wishlist entries"
   ON wishlists FOR DELETE
   USING (auth.uid() = user_id);
 
+-- Users can only update their own wishlist entries (e.g. retention metadata)
+CREATE POLICY "Users can update their own wishlist entries"
+  ON wishlists FOR UPDATE
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+-- Retention behavior for saved relationships:
+--   * Removed (soft-deleted) listings: the wishlist row is retained so the user
+--     can see that the item was removed, but listing details are never exposed
+--     through wishlist reads.
+--   * Temporarily unavailable (paused / private) listings: the wishlist row is
+--     retained, but listing details are hidden until the listing is restored.
+--   * Restored listings: the wishlist row becomes visible again automatically.
+-- Wishlist reads must therefore never expose property data the user is not
+-- permitted to see. The policy below restricts SELECT to rows whose property is
+-- publicly visible (active and not soft-deleted) OR owned by the requesting user.
+DROP POLICY IF EXISTS "Users can read their own wishlists" ON wishlists;
+
+CREATE POLICY "Users can read their own wishlists"
+  ON wishlists FOR SELECT
+  USING (
+    auth.uid() = user_id
+    AND EXISTS (
+      SELECT 1
+      FROM properties p
+      WHERE p.id = wishlists.property_id
+        AND (
+          p.owner_id = auth.uid()
+          OR (
+            p.deleted_at IS NULL
+            AND p.status = 'active'
+            AND COALESCE(p.is_private, false) = false
+          )
+        )
+    )
+  );
+
+-- Prevent duplicate saved relationships so add/remove actions are idempotent
+-- and wishlist counts remain correct after retries.
+CREATE UNIQUE INDEX IF NOT EXISTS wishlists_user_property_unique
+  ON wishlists (user_id, property_id);
+
 -- ─── notifications ────────────────────────────────────────────────────────────
 
 ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;

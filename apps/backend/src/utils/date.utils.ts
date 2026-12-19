@@ -377,3 +377,240 @@ export function buildMetricMetadata(input: BuildMetricMetadataInput): MetricMeta
     definition,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Booking reminder timezone utilities (#963 / Issue 067)
+//
+// Reminders are scheduled for a *local* wall-clock time (e.g. "09:00 the day
+// before check-in") in a documented timezone, but persisted and delivered as
+// UTC instants. These helpers resolve the documented timezone source, convert
+// local reminder times to UTC instants with source-zone context, and keep
+// calendar arithmetic robust across DST transitions.
+// ---------------------------------------------------------------------------
+
+/**
+ * Documented timezone source precedence for booking reminders:
+ *
+ *   1. `property`   — the property's own IANA timezone (authoritative for
+ *                     check-in/check-out anchored reminders).
+ *   2. `participant` — the participant's (guest/host) profile timezone.
+ *   3. `preference` — an explicit per-user notification preference timezone.
+ *   4. `utc`        — fallback when nothing valid is available.
+ */
+export type ReminderTimezoneSource = 'property' | 'participant' | 'preference' | 'utc';
+
+export interface ReminderTimezoneResolution {
+  /** Resolved IANA timezone (never empty; falls back to "UTC"). */
+  timezone: string;
+  /** Which source supplied the timezone. */
+  source: ReminderTimezoneSource;
+}
+
+export interface ReminderTimezoneCandidates {
+  /** Property IANA timezone (highest priority). */
+  propertyTimezone?: string | null;
+  /** Participant (guest/host) IANA timezone. */
+  participantTimezone?: string | null;
+  /** Explicit notification-preference IANA timezone. */
+  preferenceTimezone?: string | null;
+}
+
+/**
+ * Resolve the documented timezone source for a reminder. Invalid/blank values
+ * are skipped so a bad client value can never shift a reminder; if nothing is
+ * valid the result is UTC with source "utc".
+ */
+export function resolveReminderTimezone(candidates: ReminderTimezoneCandidates): ReminderTimezoneResolution {
+  const ordered: Array<[ReminderTimezoneSource, string | null | undefined]> = [
+    ['property', candidates.propertyTimezone],
+    ['participant', candidates.participantTimezone],
+    ['preference', candidates.preferenceTimezone],
+  ];
+  for (const [source, raw] of ordered) {
+    if (!raw) continue;
+    const candidate = raw.trim();
+    if (!candidate) continue;
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+      return { timezone: candidate, source };
+    } catch {
+      // Invalid zone: fall through to the next documented source.
+    }
+  }
+  return { timezone: DEFAULT_ANALYTICS_TIMEZONE, source: 'utc' };
+}
+
+/** A local wall-clock time of day, 24-hour clock. */
+export interface LocalTimeOfDay {
+  hour: number;
+  minute: number;
+  second?: number;
+}
+
+/** A UTC instant plus the source-zone context it was derived from. */
+export interface ReminderInstant {
+  /** Scheduled instant, always stored/delivered in UTC. */
+  utc: Date;
+  /** IANA timezone the local wall-clock time was interpreted in. */
+  sourceTimezone: string;
+  /** Calendar date (in `sourceTimezone`) the reminder is anchored to. */
+  localDate: CalendarDate;
+  /** Local wall-clock time that was requested. */
+  localTime: LocalTimeOfDay;
+  /**
+   * True when the requested local wall-clock time did not exist (spring-forward
+   * DST gap) and was shifted forward to the first valid instant of that day.
+   */
+  adjustedForDstGap: boolean;
+}
+
+/**
+ * Convert a local calendar date + wall-clock time in `timezone` to a UTC
+ * instant, carrying the source-zone context.
+ *
+ * DST handling:
+ *   - Spring-forward gap (e.g. 02:30 in a zone that jumps 02:00 -> 03:00): the
+ *     requested wall-clock time does not exist. We resolve to the first valid
+ *     instant at or after the requested time (the transition instant) and flag
+ *     `adjustedForDstGap`.
+ *   - Fall-back overlap (e.g. 01:30 occurring twice): we deterministically pick
+ *     the earlier (pre-transition) occurrence so retries and recalculation
+ *     always agree on one instant.
+ *
+ * Throws RangeError for an invalid calendar date or out-of-range time of day.
+ */
+export function localDateTimeToUtc(
+  date: CalendarDate,
+  time: LocalTimeOfDay,
+  timezone: string,
+): ReminderInstant {
+  const canonical = toCalendarDate(date);
+  if (!canonical) throw new RangeError(`Not a valid calendar date: ${date}`);
+
+  const hour = Math.floor(time.hour);
+  const minute = Math.floor(time.minute);
+  const second = Math.floor(time.second ?? 0);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    throw new RangeError(`Invalid local time of day: ${hour}:${minute}:${second}`);
+  }
+
+  const zone = resolveTimezone(timezone);
+  const [y, m, d] = canonical.split('-').map(Number);
+  const naiveUtc = Date.UTC(y, m - 1, d, hour, minute, second, 0);
+
+  // Two-pass offset correction, same approach as startOfDayInTimezone.
+  let offset = timezoneOffsetMs(new Date(naiveUtc), zone);
+  offset = timezoneOffsetMs(new Date(naiveUtc - offset), zone);
+  let candidate = naiveUtc - offset;
+
+  // Verify the candidate actually renders back to the requested wall-clock
+  // time in `zone`. If not, the requested time fell in a DST gap.
+  const rendered = wallClockInTimezone(new Date(candidate), zone);
+  const requested = { year: y, month: m, day: d, hour, minute, second };
+  let adjustedForDstGap = false;
+  if (!sameWallClock(rendered, requested)) {
+    adjustedForDstGap = true;
+    // Walk forward minute-by-minute (bounded) to the first valid instant.
+    const MAX_PROBE_MINUTES = 180;
+    for (let i = 1; i <= MAX_PROBE_MINUTES; i++) {
+      const probe = candidate + i * 60_000;
+      const probeRendered = wallClockInTimezone(new Date(probe), zone);
+      if (sameWallClock(probeRendered, requested) || isAfterWallClock(probeRendered, requested)) {
+        candidate = probe;
+        break;
+      }
+    }
+  }
+
+  return {
+    utc: new Date(candidate),
+    sourceTimezone: zone,
+    localDate: canonical,
+    localTime: { hour, minute, second },
+    adjustedForDstGap,
+  };
+}
+
+interface WallClock {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function wallClockInTimezone(instant: Date, timezone: string): WallClock {
+  const dtf = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const parts = dtf.formatToParts(instant);
+  const get = (type: string): number => Number(parts.find((p) => p.type === type)?.value ?? '0');
+  return {
+    year: get('year'),
+    month: get('month'),
+    day: get('day'),
+    hour: get('hour') % 24,
+    minute: get('minute'),
+    second: get('second'),
+  };
+}
+
+function sameWallClock(a: WallClock, b: WallClock): boolean {
+  return (
+    a.year === b.year &&
+    a.month === b.month &&
+    a.day === b.day &&
+    a.hour === b.hour &&
+    a.minute === b.minute &&
+    a.second === b.second
+  );
+}
+
+function isAfterWallClock(a: WallClock, b: WallClock): boolean {
+  const toKey = (w: WallClock): number =>
+    Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, w.second);
+  return toKey(a) > toKey(b);
+}
+
+/**
+ * Compute the reminder instant for a booking-anchored reminder: `offsetDays`
+ * calendar days relative to a booking calendar date (e.g. -1 for "the day
+ * before check-in"), at a local wall-clock time in the resolved timezone.
+ *
+ * Calendar arithmetic is done on the calendar date first (immune to DST), then
+ * the local wall-clock time is converted to a UTC instant.
+ */
+export function reminderInstantForBookingDate(
+  anchorDate: CalendarDate,
+  offsetDays: number,
+  time: LocalTimeOfDay,
+  timezone: string,
+): ReminderInstant {
+  const canonical = toCalendarDate(anchorDate);
+  if (!canonical) throw new RangeError(`Not a valid calendar date: ${anchorDate}`);
+  const targetDate = addCalendarDays(canonical, offsetDays);
+  return localDateTimeToUtc(targetDate, time, timezone);
+}
+
+/**
+ * Stable, idempotent delivery key for a reminder: booking + reminder type +
+ * schedule version. Retries and duplicate worker runs produce the same key,
+ * so the delivery record can be upserted/deduplicated.
+ */
+export function buildReminderDeliveryKey(
+  bookingId: string | number,
+  reminderType: string,
+  scheduleVersion: string | number,
+): string {
+  const normalize = (v: string | number): string =>
+    String(v).trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  return `reminder:${normalize(bookingId)}:${normalize(reminderType)}:${normalize(scheduleVersion)}`;
+}
