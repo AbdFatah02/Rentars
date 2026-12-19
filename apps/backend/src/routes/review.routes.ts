@@ -26,6 +26,7 @@ import {
   resolveRepairTaskHandler,
   getReviewOnChainStatusHandler,
   retryOnChainSubmissionHandler,
+  getReviewEligibilityHandler,
 } from '../controllers/review.controller.js';
 import { validateBody } from '../validators/booking.validator.js';
 import {
@@ -61,6 +62,16 @@ router.post(
   validateBody(createReviewSchema),
   createReview,
 );
+
+// GET /api/v1/reviews/eligibility/:bookingId — review eligibility for a booking
+//
+// Returns the caller's eligibility state for the given booking, e.g.:
+//   { eligible: true, target: 'host' | 'property', windowEndsAt: ISO }
+//   { eligible: false, reason: 'BOOKING_NOT_FOUND' | 'NOT_PARTICIPANT' |
+//     'BOOKING_NOT_COMPLETED' | 'BOOKING_CANCELLED' | 'WINDOW_EXPIRED' |
+//     'ALREADY_REVIEWED', message: string }
+// The UI uses this to explain when a review is available or why it is not.
+router.get('/eligibility/:bookingId', authenticate, getReviewEligibilityHandler);
 
 // GET /api/v1/reviews/property/:id — list approved reviews for a property
 router.get('/property/:id', validatePagination, getPropertyReviews);

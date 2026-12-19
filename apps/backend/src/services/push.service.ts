@@ -7,6 +7,15 @@ import { createHmac, createSign, randomBytes } from 'node:crypto';
 import { supabase } from '../config/supabase.js';
 import type { ServiceResponse } from './index.js';
 import type { NotificationType } from './notification.service.js';
+import {
+  classifyProviderError,
+  createDeliveryAttempt,
+  markDeliveryAttemptFailed,
+  markDeliveryAttemptSucceeded,
+  scheduleDeliveryRetry,
+  deadLetterDeliveryAttempt,
+  type DeliveryClassification,
+} from './delivery-attempt.service.js';
 
 export interface PushSubscriptionKeys {
   p256dh: string;
@@ -233,10 +242,31 @@ async function checkPushPreferences(
   return true;
 }
 
+/**
+ * Classify a Web Push provider response. 410/404 mean the subscription is
+ * permanently gone; 429 and 5xx (plus network errors/timeouts) are transient.
+ */
+export function classifyPushResponse(status: number): DeliveryClassification {
+  if (status === 410 || status === 404) return 'permanent';
+  if (status === 429 || status >= 500) return 'transient';
+  if (status >= 400) return 'permanent';
+  return 'success';
+}
+
+function maskEndpoint(endpoint: string): string {
+  try {
+    const url = new URL(endpoint);
+    return `${url.protocol}//${url.host}/…`;
+  } catch {
+    return '[invalid-endpoint]';
+  }
+}
+
 export async function sendPushToUser(
   userId: string,
   payload: PushPayload,
-  notificationType?: NotificationType
+  notificationType?: NotificationType,
+  dedupeKey?: string
 ): Promise<ServiceResponse<number>> {
   const hasPreference = await checkPushPreferences(userId, notificationType);
   if (!hasPreference) {
@@ -263,8 +293,28 @@ export async function sendPushToUser(
   let sent = 0;
 
   for (const sub of subscriptions) {
+    const attemptKey = dedupeKey ? `${dedupeKey}:push:${sub.id}` : undefined;
+    const attempt = await createDeliveryAttempt({
+      channel: 'push',
+      userId,
+      recipient: maskEndpoint(sub.endpoint),
+      dedupeKey: attemptKey,
+      payload: { title: payload.title, url: payload.url },
+    });
+
+    if (!attempt.success) {
+      console.error(`[PushService] Could not record delivery attempt: ${attempt.error}`);
+      continue;
+    }
+
+    // A duplicate attempt (already delivered or in-flight) must not resend.
+    if (attempt.data?.skipped) continue;
+
     const authorization = buildVapidToken(sub.endpoint);
-    if (!authorization) continue;
+    if (!authorization) {
+      await deadLetterDeliveryAttempt(attempt.data.id, 'vapid_token_failed');
+      continue;
+    }
 
     try {
       const res = await fetch(sub.endpoint, {

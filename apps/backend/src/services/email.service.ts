@@ -15,6 +15,10 @@ import {
   markSent,
   markFailed,
   isEmailSuppressed,
+  classifyDeliveryError,
+  computeNextRetryAt,
+  markDeadLetter,
+  buildDedupKey,
 } from './emailDelivery.service.js';
 
 // ─── Data shapes ──────────────────────────────────────────────────────────────
@@ -139,6 +143,7 @@ async function send(
   isSecurityEmail = false,
   isEssential = false,
   notificationId?: string,
+  dedupKey?: string,
 ): Promise<void> {
   // ── Suppression check ───────────────────────────────────────────────────────
   const suppressed = await isEmailSuppressed(to, templateKey, isSecurityEmail);
@@ -150,6 +155,7 @@ async function send(
       notificationId,
       isSecurityEmail,
       isEssential,
+      dedupKey: dedupKey ?? buildDedupKey({ channel: 'email', notificationId, templateKey, recipient: to }),
     }).then(async (r) => {
       if (r.success && r.data) {
         await markFailed(r.data.id, 'SUPPRESSED', 'Recipient is on the suppression list');
@@ -172,6 +178,7 @@ async function send(
     notificationId,
     isSecurityEmail,
     isEssential,
+    dedupKey: dedupKey ?? buildDedupKey({ channel: 'email', notificationId, templateKey, recipient: to }),
   }).catch(() => null);
 
   const logId = logResult?.success ? logResult.data?.id : null;
@@ -187,11 +194,23 @@ async function send(
       await markSent(logId, providerMessageId).catch(() => { /* non-critical */ });
     }
   } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : String(err);
+    const classification = classifyDeliveryError(err);
+    const errorCode = classification.code;
+    const errorMessage = classification.message;
     if (logId) {
-      // Schedule one retry in 15 minutes
-      const nextRetry = new Date(Date.now() + 15 * 60_000).toISOString();
-      await markFailed(logId, 'SMTP_ERROR', errorMessage, nextRetry).catch(() => { /* non-critical */ });
+      if (classification.retryable) {
+        const nextRetry = computeNextRetryAt(1);
+        await markFailed(logId, errorCode, errorMessage, nextRetry).catch(() => { /* non-critical */ });
+        console.warn(
+          `[EmailService] Transient delivery failure logId=${logId} template=${templateKey} code=${errorCode} retryAt=${nextRetry}`,
+        );
+      } else {
+        await markFailed(logId, errorCode, errorMessage).catch(() => { /* non-critical */ });
+        await markDeadLetter(logId, errorCode, errorMessage).catch(() => { /* non-critical */ });
+        console.error(
+          `[EmailService] Permanent delivery failure logId=${logId} template=${templateKey} code=${errorCode} deadLetter=true`,
+        );
+      }
     }
     throw err; // re-throw so callers can handle
   }
@@ -495,7 +514,17 @@ export const emailService = {
           This link expires in 24 hours. If you did not create a Rentars account, you can safely ignore this email.
         </p>`,
     });
-    await send(data.to, 'Verify your Rentars email', html, text, 'verification', true, true);
+    await send(
+      data.to,
+      'Verify your Rentars email',
+      html,
+      text,
+      'verification',
+      true,
+      true,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'verification', recipient: data.to, token: data.token }),
+    );
   },
 
   async sendBookingCreated(data: BookingEmailData): Promise<void> {
@@ -518,7 +547,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, 'Booking Received — Rentars', html, text, 'booking_created');
+    await send(
+      data.to,
+      'Booking Received — Rentars',
+      html,
+      text,
+      'booking_created',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_created', recipient: data.to, checkIn: data.checkIn, checkOut: data.checkOut }),
+    );
   },
 
   async sendBookingConfirmed(data: BookingEmailData): Promise<void> {
@@ -539,7 +578,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, 'Booking Confirmed by Host — Rentars', html, text, 'booking_confirmed');
+    await send(
+      data.to,
+      'Booking Confirmed by Host — Rentars',
+      html,
+      text,
+      'booking_confirmed',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_confirmed', recipient: data.to, checkIn: data.checkIn, checkOut: data.checkOut }),
+    );
   },
 
   async sendBookingCancelled(data: BookingEmailData): Promise<void> {
@@ -563,7 +612,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, 'Booking Cancelled — Rentars', html, text, 'booking_cancelled');
+    await send(
+      data.to,
+      'Booking Cancelled — Rentars',
+      html,
+      text,
+      'booking_cancelled',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_cancelled', recipient: data.to, checkIn: data.checkIn, checkOut: data.checkOut }),
+    );
   },
 
   /**
@@ -618,7 +677,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, `Booking Confirmed: ${data.propertyTitle} — Rentars`, html, text, 'booking_detailed');
+    await send(
+      data.to,
+      `Booking Confirmed: ${data.propertyTitle} — Rentars`,
+      html,
+      text,
+      'booking_detailed',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_detailed', recipient: data.to, bookingId: data.bookingId }),
+    );
   },
 
   /**
@@ -654,7 +723,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.hostEmail, `New Booking: ${data.propertyTitle} — Rentars`, html, text, 'host_booking_notification');
+    await send(
+      data.hostEmail,
+      `New Booking: ${data.propertyTitle} — Rentars`,
+      html,
+      text,
+      'host_booking_notification',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'host_booking_notification', recipient: data.hostEmail, bookingId: data.bookingId }),
+    );
   },
 
   async sendPasswordResetEmail(data: PasswordResetEmailData): Promise<void> {
@@ -677,6 +756,16 @@ export const emailService = {
           This link expires in 60 minutes. If you did not request a reset, you can safely ignore this email.
         </p>`,
     });
-    await send(data.to, 'Reset your Rentars password', html, text, 'password_reset', true, true);
+    await send(
+      data.to,
+      'Reset your Rentars password',
+      html,
+      text,
+      'password_reset',
+      true,
+      true,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'password_reset', recipient: data.to, token: data.token }),
+    );
   },
 };

@@ -35,6 +35,23 @@ import {
   retryOnChainSubmission,
 } from '../services/reviewOnChain.service.js';
 
+const ELIGIBILITY_ERROR_CODES = new Set([
+  'BOOKING_NOT_FOUND',
+  'NOT_A_PARTICIPANT',
+  'BOOKING_NOT_COMPLETED',
+  'REVIEW_WINDOW_CLOSED',
+  'REVIEW_WINDOW_NOT_OPEN',
+  'REVIEW_ALREADY_EXISTS',
+  'INVALID_REVIEW_TARGET',
+  'WRONG_PROPERTY',
+  'SELF_REVIEW_NOT_ALLOWED',
+]);
+
+function isEligibilityError(error?: string): boolean {
+  if (!error) return false;
+  return ELIGIBILITY_ERROR_CODES.has(error);
+}
+
 export async function createReview(req: AuthRequest, res: Response): Promise<void> {
   const { bookingId, targetId, rating, comment, propertyId } = req.body;
   const reviewerId = req.userId;
@@ -44,12 +61,97 @@ export async function createReview(req: AuthRequest, res: Response): Promise<voi
     return;
   }
 
-  const result = await submitReview(bookingId, reviewerId, targetId, rating, comment, propertyId);
+  if (!bookingId || typeof bookingId !== 'string') {
+    res.status(400).json({ error: 'bookingId is required', code: 'BOOKING_NOT_FOUND' });
+    return;
+  }
+
+  if (!targetId || typeof targetId !== 'string') {
+    res.status(400).json({ error: 'targetId is required', code: 'INVALID_REVIEW_TARGET' });
+    return;
+  }
+
+  if (typeof rating !== 'number' || Number.isNaN(rating) || rating < 1 || rating > 5) {
+    res.status(400).json({ error: 'rating must be a number between 1 and 5' });
+    return;
+  }
+
+  // Eligibility is derived server-side from the booking; any client-supplied
+  // propertyId is only used as a consistency check, never as authority.
+  const eligibility = await getReviewEligibility(bookingId, reviewerId, targetId);
+  if (!eligibility.success) {
+    res.status(400).json({ error: eligibility.error });
+    return;
+  }
+
+  if (!eligibility.data.eligible) {
+    const code = eligibility.data.reasonCode ?? 'NOT_ELIGIBLE';
+    const status = code === 'REVIEW_ALREADY_EXISTS' ? 409 : 403;
+    res.status(status).json({
+      error: eligibility.data.reason ?? 'You are not eligible to review this booking',
+      code,
+      eligibility: eligibility.data,
+    });
+    return;
+  }
+
+  if (propertyId && eligibility.data.propertyId && propertyId !== eligibility.data.propertyId) {
+    res.status(403).json({
+      error: 'Review property does not match the booking property',
+      code: 'WRONG_PROPERTY',
+      eligibility: eligibility.data,
+    });
+    return;
+  }
+
+  const result = await submitReview(
+    bookingId,
+    reviewerId,
+    targetId,
+    rating,
+    comment,
+    eligibility.data.propertyId ?? propertyId,
+  );
   if (!result.success) {
+    if (isEligibilityError(result.error)) {
+      const code = result.error as string;
+      const status = code === 'REVIEW_ALREADY_EXISTS' ? 409 : 403;
+      res.status(status).json({ error: result.error, code });
+      return;
+    }
     res.status(400).json({ error: result.error });
     return;
   }
   res.status(201).json(result.data);
+}
+
+/**
+ * GET /api/v1/reviews/eligibility/:bookingId
+ * Returns whether the authenticated user may review the given booking, and why not.
+ * Ownership-scoped: only booking participants can query eligibility.
+ */
+export async function getBookingReviewEligibility(req: AuthRequest, res: Response): Promise<void> {
+  const reviewerId = req.userId;
+  if (!reviewerId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const bookingId = req.params.bookingId;
+  if (!bookingId) {
+    res.status(400).json({ error: 'bookingId is required' });
+    return;
+  }
+
+  const targetId = typeof req.query.targetId === 'string' ? req.query.targetId : undefined;
+
+  const result = await getReviewEligibilityForBooking(bookingId, reviewerId, targetId);
+  if (!result.success) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  res.json(result.data);
 }
 
 export async function getPropertyReviews(req: Request, res: Response): Promise<void> {
