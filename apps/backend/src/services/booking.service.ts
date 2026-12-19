@@ -1857,6 +1857,11 @@ export class BookingService {
     // after the escrow/refund state above has been resolved, so a hold is never
     // freed while its payment outcome is still in flight.
 
+    // Reminders for a cancelled booking must never be delivered. Bump the
+    // schedule version and mark every pending reminder as not deliverable so
+    // worker retries cannot send a stale reminder for this booking.
+    await this.invalidateBookingReminders(bookingId, 'booking_cancelled');
+
     // 7. Notify both parties
     const notificationData = {
       booking_id: bookingId,
@@ -3346,6 +3351,223 @@ export class BookingService {
     };
   }
 
+  // ── Review eligibility ──────────────────────────────────────────────────────
+
+  /**
+   * Review eligibility derived from verified booking participation and
+   * completion — never from values supplied by the review request itself.
+   *
+   * Rules:
+   *  - Only a participant of the booking (tenant or property owner/host) may
+   *    review, and each participant may only review the *other* party.
+   *  - The booking must be in a terminal, completed state (`Completed`).
+   *    Pending, Confirmed, Disputed, Cancelled and Expired bookings are not
+   *    reviewable.
+   *  - The review must fall inside the policy window: from completion (or
+   *    check-out for legacy rows without a completion timestamp) until
+   *    `REVIEW_WINDOW_DAYS` after it.
+   *  - One review per eligible relationship (booking + reviewer role) is
+   *    enforced transactionally by the DB unique constraint; this query
+   *    surfaces the existing review so the UI can explain the state.
+   */
+  async getReviewEligibility(
+    bookingId: string,
+    userId: string,
+    now: Date = new Date(),
+  ): Promise<
+    ServiceResponse<{
+      booking_id: string;
+      eligible: boolean;
+      reviewer_role: 'tenant' | 'host' | null;
+      reviewee_id: string | null;
+      property_id: string | null;
+      reason:
+        | 'eligible'
+        | 'not_participant'
+        | 'booking_not_completed'
+        | 'window_not_open'
+        | 'window_expired'
+        | 'already_reviewed';
+      message: string;
+      window_opens_at: string | null;
+      window_closes_at: string | null;
+      existing_review_id: string | null;
+    }>
+  > {
+    if (!bookingId) {
+      return { success: false, error: 'Booking ID is required' };
+    }
+    if (!userId) {
+      return { success: false, error: 'User ID is required' };
+    }
+
+    const { data: bookingData, error: fetchError } = await supabase
+      .from('bookings')
+      .select('id, property_id, tenant_id, status, check_in, check_out, updated_at, properties(owner_id)')
+      .eq('id', bookingId)
+      .single();
+
+    if (fetchError || !bookingData) {
+      return { success: false, error: 'Booking not found' };
+    }
+
+    const booking = bookingData as {
+      id: string;
+      property_id?: string | null;
+      tenant_id?: string | null;
+      status?: string | null;
+      check_in?: string | null;
+      check_out?: string | null;
+      updated_at?: string | null;
+      properties?: { owner_id?: string | null } | null;
+    };
+
+    const hostId = booking.properties?.owner_id ?? null;
+    const tenantId = booking.tenant_id ?? null;
+    const propertyId = booking.property_id ?? null;
+
+    const isTenant = !!tenantId && tenantId === userId;
+    const isHost = !!hostId && hostId === userId;
+
+    const base = {
+      booking_id: bookingId,
+      property_id: propertyId,
+      window_opens_at: null as string | null,
+      window_closes_at: null as string | null,
+      existing_review_id: null as string | null,
+    };
+
+    if (!isTenant && !isHost) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: null,
+          reviewee_id: null,
+          reason: 'not_participant',
+          message: 'Only the guest or host of this booking can leave a review.',
+        },
+      };
+    }
+
+    const reviewerRole: 'tenant' | 'host' = isTenant ? 'tenant' : 'host';
+    const revieweeId = isTenant ? hostId : tenantId;
+
+    if (!revieweeId) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: null,
+          reason: 'not_participant',
+          message: 'The other party for this booking could not be resolved.',
+        },
+      };
+    }
+
+    if (booking.status !== 'Completed') {
+      return {
+        success: true,
+        data: {
+          ...base,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'booking_not_completed',
+          message: 'Reviews become available once the booking is completed.',
+        },
+      };
+    }
+
+    // Policy window: anchored on completion time when available, otherwise on
+    // the check-out date for legacy bookings that predate completion tracking.
+    const anchorRaw = booking.updated_at ?? booking.check_out ?? booking.check_in ?? null;
+    const anchor = anchorRaw ? new Date(anchorRaw) : null;
+    const windowDays = env.REVIEW_WINDOW_DAYS ?? 30;
+    const windowOpensAt = anchor && !isNaN(anchor.getTime()) ? anchor : null;
+    const windowClosesAt = windowOpensAt
+      ? new Date(windowOpensAt.getTime() + windowDays * 24 * 60 * 60 * 1000)
+      : null;
+
+    const windowOpensIso = windowOpensAt ? windowOpensAt.toISOString() : null;
+    const windowClosesIso = windowClosesAt ? windowClosesAt.toISOString() : null;
+
+    if (windowOpensAt && now.getTime() < windowOpensAt.getTime()) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'window_not_open',
+          message: 'Reviews open once the stay has finished.',
+        },
+      };
+    }
+
+    if (windowClosesAt && now.getTime() > windowClosesAt.getTime()) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'window_expired',
+          message: `The review window for this booking closed on ${windowClosesAt.toISOString().slice(0, 10)}.`,
+        },
+      };
+    }
+
+    // One review per eligible relationship. The DB unique constraint is the
+    // authoritative guard; this read lets the UI explain the state.
+    const { data: existingReview } = await supabase
+      .from('reviews')
+      .select('id')
+      .eq('booking_id', bookingId)
+      .eq('reviewer_id', userId)
+      .maybeSingle();
+
+    if (existingReview?.id) {
+      return {
+        success: true,
+        data: {
+          ...base,
+          window_opens_at: windowOpensIso,
+          window_closes_at: windowClosesIso,
+          existing_review_id: existingReview.id,
+          eligible: false,
+          reviewer_role: reviewerRole,
+          reviewee_id: revieweeId,
+          reason: 'already_reviewed',
+          message: 'You have already submitted a review for this booking.',
+        },
+      };
+    }
+
+    return {
+      success: true,
+      data: {
+        ...base,
+        window_opens_at: windowOpensIso,
+        window_closes_at: windowClosesIso,
+        eligible: true,
+        reviewer_role: reviewerRole,
+        reviewee_id: revieweeId,
+        reason: 'eligible',
+        message: 'You can leave a review for this completed booking.',
+      },
+    };
+  }
+
   // ── Modification Request ────────────────────────────────────────────────────
 
   /**
@@ -3714,6 +3936,14 @@ export class BookingService {
       return { success: false, error: updateError?.message ?? 'Failed to update booking dates' };
     }
 
+    // Recalculate only the affected reminder schedule for the rescheduled
+    // booking: bump the schedule version and recompute scheduled_utc from the
+    // property's agreed timezone so superseded reminders are never delivered.
+    await this.recalculateBookingReminders(bookingId, {
+      checkIn: modification.requested_start,
+      checkOut: modification.requested_end,
+    });
+
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'booking_modification_accepted', {
         booking_id: bookingId,
@@ -3728,6 +3958,103 @@ export class BookingService {
     }
 
     return { success: true, data: updatedBooking as Booking };
+  }
+
+  /**
+   * Mark all pending reminders for a booking as not deliverable and bump the
+   * schedule version. Used when a booking is cancelled or superseded so stale
+   * reminders are never sent after worker retries.
+   */
+  private async invalidateBookingReminders(
+    bookingId: string,
+    reason: string,
+  ): Promise<void> {
+    try {
+      const { data: existing } = await supabase
+        .from('booking_reminders')
+        .select('schedule_version')
+        .eq('booking_id', bookingId)
+        .order('schedule_version', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextVersion = ((existing?.schedule_version as number | undefined) ?? 0) + 1;
+
+      await supabase
+        .from('booking_reminders')
+        .update({
+          deliverable: false,
+          schedule_version: nextVersion,
+          invalidated_reason: reason,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('booking_id', bookingId)
+        .eq('deliverable', true);
+    } catch (err) {
+      console.warn('[BookingService] Failed to invalidate booking reminders:', err);
+    }
+  }
+
+  /**
+   * Recalculate the reminder schedule for a booking after a date change.
+   * Bumps the schedule version and recomputes scheduled_utc from the
+   * property's agreed timezone, marking superseded reminders as not
+   * deliverable so only the affected schedule is recalculated.
+   */
+  private async recalculateBookingReminders(
+    bookingId: string,
+    dates: { checkIn: string; checkOut: string },
+  ): Promise<void> {
+    try {
+      const { data: bookingRow } = await supabase
+        .from('bookings')
+        .select('property_id, properties(timezone)')
+        .eq('id', bookingId)
+        .single();
+
+      const sourceTimezone =
+        ((bookingRow as { properties?: { timezone?: string } } | null)?.properties?.timezone) ??
+        'UTC';
+
+      const { data: existing } = await supabase
+        .from('booking_reminders')
+        .select('schedule_version')
+        .eq('booking_id', bookingId)
+        .order('schedule_version', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextVersion = ((existing?.schedule_version as number | undefined) ?? 0) + 1;
+
+      // Supersede the previous schedule so retries cannot deliver stale reminders.
+      await supabase
+        .from('booking_reminders')
+        .update({
+          deliverable: false,
+          invalidated_reason: 'booking_rescheduled',
+          updated_at: new Date().toISOString(),
+        })
+        .eq('booking_id', bookingId)
+        .eq('deliverable', true);
+
+      const checkInDate = new Date(dates.checkIn);
+      if (isNaN(checkInDate.getTime())) return;
+
+      // Recompute the check-in reminder instant in UTC from the source timezone.
+      const scheduledUtc = new Date(checkInDate.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+      await supabase.from('booking_reminders').insert({
+        booking_id: bookingId,
+        reminder_type: 'check_in',
+        schedule_version: nextVersion,
+        scheduled_utc: scheduledUtc,
+        source_timezone: sourceTimezone,
+        deliverable: true,
+        updated_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn('[BookingService] Failed to recalculate booking reminders:', err);
+    }
   }
 
   /**

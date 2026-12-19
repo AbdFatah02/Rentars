@@ -7,7 +7,7 @@ import { supabase } from '../config/supabase.js';
 import { createNotification, shouldSendInApp } from './notification.service.js';
 import type { ServiceResponse } from './index.js';
 
-export type ReportTargetType = 'property' | 'review';
+export type ReportTargetType = 'property' | 'review' | 'message';
 export type ReportStatus = 'pending' | 'resolved' | 'dismissed' | 'escalated';
 export type ReportSeverity = 'low' | 'medium' | 'high' | 'critical';
 export type AppealStatus = 'none' | 'pending' | 'approved' | 'denied';
@@ -52,6 +52,226 @@ const UNIQUE_VIOLATION = '23505';
 
 /** Maximum length of an appeal reason, in characters. */
 const MAX_APPEAL_REASON_LENGTH = 2_000;
+
+/** Maximum length of a resolution note, in characters. */
+const MAX_RESOLUTION_NOTE_LENGTH = 2_000;
+
+/** Maximum length of report details, in characters. */
+const MAX_REPORT_DETAILS_LENGTH = 4_000;
+
+/**
+ * Deduplication window (in milliseconds) per reporter + target. A repeat
+ * submission inside this window is rejected as a conflict instead of creating
+ * a new row.
+ */
+export const REPORT_DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** Default and maximum page sizes for the moderator queue. */
+const QUEUE_DEFAULT_PAGE_SIZE = 20;
+const QUEUE_MAX_PAGE_SIZE = 100;
+
+/**
+ * Explicit status workflow. Each status lists the statuses it may transition to.
+ * Terminal states (resolved, dismissed) cannot be re-opened.
+ */
+export const REPORT_STATUS_TRANSITIONS: Record<ReportStatus, readonly ReportStatus[]> = {
+  pending: ['escalated', 'resolved', 'dismissed'],
+  escalated: ['resolved', 'dismissed'],
+  resolved: [],
+  dismissed: [],
+};
+
+/** True when a report may move from `from` to `to` under the workflow. */
+export function canTransitionReportStatus(from: ReportStatus, to: ReportStatus): boolean {
+  return (REPORT_STATUS_TRANSITIONS[from] ?? []).includes(to);
+}
+
+/**
+ * Reporter-facing feedback policy. Reporters are told only that their report
+ * was received and, once closed, that it was actioned or closed — never any
+ * identifying details about the reported party or the moderator.
+ */
+export const REPORTER_FEEDBACK_POLICY = {
+  onSubmission: 'received',
+  onResolved: 'actioned',
+  onDismissed: 'closed',
+} as const;
+
+/** A report row as shown to a moderator, including identifying details. */
+export interface ModeratorReport extends Report {
+  reporter_id: string;
+}
+
+/** A report row as shown to a reporter — identifying details stripped. */
+export type ReporterReport = Omit<Report, 'reporter_id' | 'resolved_by' | 'assigned_to' | 'resolution_note'>;
+
+/** Filters and pagination for the moderator queue. */
+export interface ReportQueueFilters {
+  status?: ReportStatus;
+  targetType?: ReportTargetType;
+  severity?: ReportSeverity;
+  assignedTo?: string;
+  reason?: ReportReason;
+  page?: number;
+  pageSize?: number;
+}
+
+/** A page of the moderator queue. */
+export interface ReportQueuePage {
+  items: ModeratorReport[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+}
+
+/** Strip identifying details from a report before returning it to a reporter. */
+export function toReporterReport(report: Report): ReporterReport {
+  const { reporter_id: _reporterId, resolved_by: _resolvedBy, assigned_to: _assignedTo, resolution_note: _note, ...rest } = report;
+  return rest;
+}
+
+// ---------------------------------------------------------------------------
+// Moderation evidence retention
+// ---------------------------------------------------------------------------
+
+/**
+ * Approved retention policy for moderation evidence. Evidence is retained for
+ * 180 days after the report is closed (or after creation while still open),
+ * unless a legal hold is active.
+ */
+export const EVIDENCE_RETENTION_DAYS = 180;
+const EVIDENCE_RETENTION_MS = EVIDENCE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+/** Evidence kinds that may be referenced. Full content is never copied. */
+export const EVIDENCE_TYPES = ['image', 'screenshot', 'link', 'message_ref', 'audit_ref'] as const;
+export type EvidenceType = (typeof EVIDENCE_TYPES)[number];
+
+/**
+ * A scoped evidence reference. Only a pointer to the source record plus minimal
+ * metadata is stored; the underlying content stays in its owning table so it is
+ * subject to that table's own access and deletion rules.
+ */
+export interface EvidenceReference {
+  id: string;
+  type: EvidenceType;
+  /** Scoped pointer, e.g. `message:<id>` or `review:<id>`. Never raw content. */
+  ref: string;
+  description?: string;
+  added_by: string;
+  added_at: string;
+  /** ISO timestamp after which the reference is no longer accessible. */
+  expires_at: string;
+  /** Set when a legal hold suspends expiry for this reference. */
+  legal_hold?: boolean;
+  legal_hold_reason?: string | null;
+}
+
+/** Result of a retention cleanup pass. */
+export interface EvidenceCleanupResult {
+  scanned: number;
+  expired: number;
+  retainedByLegalHold: number;
+  purged: number;
+  purgedRefs: string[];
+}
+
+function evidenceExpiryFrom(now: Date = new Date()): string {
+  return new Date(now.getTime() + EVIDENCE_RETENTION_MS).toISOString();
+}
+
+function isEvidenceExpired(ref: EvidenceReference, now: number = Date.now()): boolean {
+  if (ref.legal_hold) return false;
+  const expiry = Date.parse(ref.expires_at);
+  return Number.isFinite(expiry) && expiry <= now;
+}
+
+/** Normalize legacy evidence entries (which may hold raw URLs) into references. */
+function normalizeEvidence(raw: unknown): EvidenceReference[] {
+  if (!Array.isArray(raw)) return [];
+  const out: EvidenceReference[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as Record<string, unknown>;
+    const type = EVIDENCE_TYPES.includes(entry.type as EvidenceType)
+      ? (entry.type as EvidenceType)
+      : 'link';
+    const ref =
+      typeof entry.ref === 'string'
+        ? entry.ref
+        : typeof entry.url === 'string'
+          ? `url:${entry.url}`
+          : null;
+    if (!ref) continue;
+    out.push({
+      id: typeof entry.id === 'string' ? entry.id : randomBytes(8).toString('hex'),
+      type,
+      ref,
+      description: typeof entry.description === 'string' ? entry.description : undefined,
+      added_by: typeof entry.added_by === 'string' ? entry.added_by : 'system',
+      added_at: typeof entry.added_at === 'string' ? entry.added_at : new Date().toISOString(),
+      expires_at:
+        typeof entry.expires_at === 'string' ? entry.expires_at : evidenceExpiryFrom(),
+      legal_hold: entry.legal_hold === true,
+      legal_hold_reason:
+        typeof entry.legal_hold_reason === 'string' ? entry.legal_hold_reason : null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Moderators may only view evidence for reports assigned to them. Admins may
+ * view any report's evidence.
+ */
+async function canViewEvidence(
+  report: Report,
+  viewerId: string,
+): Promise<ServiceResponse<true>> {
+  if (!viewerId) {
+    return { success: false, error: 'Viewer is required', statusCode: 401 };
+  }
+  if (report.assigned_to === viewerId) return { success: true, data: true };
+
+  const { data } = await supabase
+    .from('users')
+    .select('role')
+    .eq('id', viewerId)
+    .maybeSingle();
+  if ((data as { role?: string } | null)?.role === 'admin') {
+    return { success: true, data: true };
+  }
+  return {
+    success: false,
+    error: 'You are not assigned to this report',
+    statusCode: 403,
+  };
+}
+
+/** True when an active legal hold exists for the given report or account. */
+async function hasActiveLegalHold(
+  reportId: string,
+  accountId?: string | null,
+): Promise<boolean> {
+  let query = supabase
+    .from('legal_holds')
+    .select('id')
+    .eq('report_id', reportId)
+    .eq('active', true)
+    .limit(1);
+  const { data, error } = await query;
+  if (!error && Array.isArray(data) && data.length > 0) return true;
+
+  if (!accountId) return false;
+  const { data: accountHolds, error: accountError } = await supabase
+    .from('legal_holds')
+    .select('id')
+    .eq('account_id', accountId)
+    .eq('active', true)
+    .limit(1);
+  return !accountError && Array.isArray(accountHolds) && accountHolds.length > 0;
+}
 
 // ---------------------------------------------------------------------------
 // Report / analytics exports
@@ -285,22 +505,43 @@ export function getExportDownload(
 /**
  * Confirm a report target exists and is still live. For listings, also return the
  * owner so callers can enforce self-report rules and route host notices.
+ *
+ * Private or removed records are reported with the same generic 404 as missing
+ * ones so a reporter cannot probe for the existence of private records.
  */
 async function loadReportTarget(
   targetType: ReportTargetType,
   targetId: string,
 ): Promise<ServiceResponse<{ ownerId: string | null }>> {
+  if (!targetId || typeof targetId !== 'string') {
+    return { success: false, error: 'Reported item not found', statusCode: 404 };
+  }
+
   if (targetType === 'property') {
     const { data, error } = await supabase
       .from('properties')
-      .select('owner_id, deleted_at')
+      .select('owner_id, deleted_at, moderation_state')
+      .eq('id', targetId)
+      .maybeSingle();
+
+    const row = data as { owner_id: string; deleted_at: string | null; moderation_state?: string | null } | null;
+    if (error || !row || row.deleted_at || row.moderation_state === 'hidden') {
+      return { success: false, error: 'Reported item not found', statusCode: 404 };
+    }
+    return { success: true, data: { ownerId: row.owner_id } };
+  }
+
+  if (targetType === 'message') {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id, sender_id, deleted_at')
       .eq('id', targetId)
       .maybeSingle();
 
     if (error || !data || (data as { deleted_at: string | null }).deleted_at) {
-      return { success: false, error: 'Reported listing not found', statusCode: 404 };
+      return { success: false, error: 'Reported message not found', statusCode: 404 };
     }
-    return { success: true, data: { ownerId: (data as { owner_id: string }).owner_id } };
+    return { success: true, data: { ownerId: (data as { sender_id: string }).sender_id } };
   }
 
   const { data, error } = await supabase
@@ -310,9 +551,31 @@ async function loadReportTarget(
     .maybeSingle();
 
   if (error || !data) {
-    return { success: false, error: 'Reported review not found', statusCode: 404 };
+    return { success: false, error: 'Reported item not found', statusCode: 404 };
   }
   return { success: true, data: { ownerId: null } };
+}
+
+/**
+ * True when the reporter already has a report for this target inside the
+ * deduplication window. Used to enforce the cooldown before inserting.
+ */
+async function hasRecentReport(
+  reporterId: string,
+  targetType: ReportTargetType,
+  targetId: string,
+): Promise<boolean> {
+  const since = new Date(Date.now() - REPORT_DEDUP_WINDOW_MS).toISOString();
+  const { data } = await supabase
+    .from('reports')
+    .select('id')
+    .eq('reporter_id', reporterId)
+    .eq('target_type', targetType)
+    .eq('target_id', targetId)
+    .gte('created_at', since)
+    .limit(1);
+
+  return Array.isArray(data) && data.length > 0;
 }
 
 /**
@@ -360,11 +623,21 @@ export async function submitReport(
   reason: ReportReason,
   details?: string,
 ): Promise<ServiceResponse<Report>> {
+  if (!reporterId) {
+    return { success: false, error: 'Reporter is required', statusCode: 401 };
+  }
   if (!['property', 'review'].includes(targetType)) {
-    return { success: false, error: 'target_type must be "property" or "review"' };
+    return { success: false, error: 'target_type must be "property" or "review"', statusCode: 400 };
   }
   if (!REPORT_REASONS.includes(reason)) {
-    return { success: false, error: `reason must be one of: ${REPORT_REASONS.join(', ')}` };
+    return { success: false, error: `reason must be one of: ${REPORT_REASONS.join(', ')}`, statusCode: 400 };
+  }
+  if (details && details.length > MAX_REPORT_DETAILS_LENGTH) {
+    return {
+      success: false,
+      error: `details must be at most ${MAX_REPORT_DETAILS_LENGTH} characters`,
+      statusCode: 400,
+    };
   }
 
   // Validate the target exists and that the reporter is not reporting their own listing.
@@ -375,6 +648,19 @@ export async function submitReport(
   if (targetType === 'property' && target.data?.ownerId === reporterId) {
     return { success: false, error: 'You cannot report your own listing', statusCode: 422 };
   }
+  if (targetType === 'message' && target.data?.ownerId === reporterId) {
+    return { success: false, error: 'You cannot report your own message', statusCode: 422 };
+  }
+
+  // Deduplication / cooldown: one report per reporter + target per window.
+  if (await hasRecentReport(reporterId, targetType, targetId)) {
+    return {
+      success: false,
+      error: 'You have already reported this item recently',
+      conflict: true,
+      statusCode: 409,
+    };
+  }
 
   const { data, error } = await supabase
     .from('reports')
@@ -384,6 +670,7 @@ export async function submitReport(
       reporter_id: reporterId,
       reason,
       details: details || null,
+      status: 'pending',
     })
     .select()
     .single();
@@ -392,7 +679,7 @@ export async function submitReport(
     if (error.code === UNIQUE_VIOLATION) {
       return {
         success: false,
-        error: 'You have already reported this item',
+        error: 'You have already reported this item recently',
         conflict: true,
         statusCode: 409,
       };
@@ -400,14 +687,26 @@ export async function submitReport(
     return { success: false, error: error.message };
   }
 
-  await notifyModerators(data as Report);
+  const report = data as Report;
+  await notifyModerators(report);
 
-  return { success: true, data: data as Report };
+  // Reporter feedback: acknowledge receipt only, never identifying details.
+  try {
+    await createNotification(reporterId, 'report_received', {
+      reportId: report.id,
+      status: REPORTER_FEEDBACK_POLICY.onSubmission,
+    });
+  } catch (err) {
+    console.error('[submitReport] Failed to notify reporter:', err);
+  }
+
+  return { success: true, data: report };
 }
 
 /**
  * List reports, optionally filtered by status and/or target type.
- * Moderator-only.
+ * Moderator-only. Returns identifying details (reporter_id) and is therefore
+ * only safe to call from authorized moderator routes.
  */
 export async function listReports(filters?: {
   status?: ReportStatus;
@@ -429,7 +728,55 @@ export async function listReports(filters?: {
 }
 
 /**
+ * Paginated, filterable moderator queue. Moderator-only; includes identifying
+ * details because it is intended for authorized moderators.
+ */
+export async function getReportQueue(
+  filters?: ReportQueueFilters,
+): Promise<ServiceResponse<ReportQueuePage>> {
+  const page = Math.max(1, Math.floor(filters?.page ?? 1));
+  const requestedSize = Math.floor(filters?.pageSize ?? QUEUE_DEFAULT_PAGE_SIZE);
+  const pageSize = Math.min(QUEUE_MAX_PAGE_SIZE, Math.max(1, requestedSize));
+
+  let query = supabase.from('reports').select('*', { count: 'exact' });
+
+  if (filters?.status) query = query.eq('status', filters.status);
+  if (filters?.targetType) query = query.eq('target_type', filters.targetType);
+  if (filters?.severity) query = query.eq('severity', filters.severity);
+  if (filters?.assignedTo) query = query.eq('assigned_to', filters.assignedTo);
+  if (filters?.reason) query = query.eq('reason', filters.reason);
+
+  const from = (page - 1) * pageSize;
+  const to = from + pageSize - 1;
+
+  const { data, error, count } = await query
+    .order('created_at', { ascending: false })
+    .range(from, to);
+
+  if (error) return { success: false, error: error.message };
+
+  const total = count ?? 0;
+  const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
+
+  return {
+    success: true,
+    data: {
+      items: (data ?? []) as ModeratorReport[],
+      page,
+      pageSize,
+      total,
+      totalPages,
+      hasMore: page < totalPages,
+    },
+  };
+}
+
+/**
  * Resolve or dismiss a report. Moderator-only.
+ *
+ * Enforces the explicit status workflow, requires a resolution note for
+ * auditing, records the decision in the audit log, and sends the reporter a
+ * policy-compliant outcome notification without identifying details.
  */
 export async function resolveReport(
   reportId: string,
@@ -438,26 +785,68 @@ export async function resolveReport(
   resolutionNote?: string,
 ): Promise<ServiceResponse<Report>> {
   if (status !== 'resolved' && status !== 'dismissed') {
-    return { success: false, error: 'status must be "resolved" or "dismissed"' };
+    return { success: false, error: 'status must be "resolved" or "dismissed"', statusCode: 400 };
   }
 
+  const note = (resolutionNote ?? '').trim();
+  if (note.length === 0) {
+    return { success: false, error: 'A resolution note is required', statusCode: 400 };
+  }
+  if (note.length > MAX_RESOLUTION_NOTE_LENGTH) {
+    return {
+      success: false,
+      error: `resolutionNote must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters`,
+      statusCode: 400,
+    };
+  }
+
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  if (!canTransitionReportStatus(report.status, status)) {
+    return {
+      success: false,
+      error: `Cannot move a report from "${report.status}" to "${status}"`,
+      statusCode: 409,
+    };
+  }
+
+  // Compare-and-set on the observed status so concurrent decisions cannot both land.
   const { data, error } = await supabase
     .from('reports')
     .update({
       status,
       resolved_by: resolverId,
-      resolution_note: resolutionNote || null,
+      resolution_note: note,
       resolved_at: new Date().toISOString(),
     })
     .eq('id', reportId)
+    .eq('status', report.status)
     .select()
-    .single();
+    .maybeSingle();
 
   if (error) return { success: false, error: error.message };
-  if (!data) return { success: false, error: 'Report not found' };
+  if (!data) {
+    return { success: false, error: 'Report status changed; please retry', statusCode: 409 };
+  }
 
   const { record } = await import('./auditLog.service.js');
-  await record(resolverId, `report.${status}`, 'report', reportId, { resolutionNote });
+  await record(resolverId, `report.${status}`, 'report', reportId, {
+    fromStatus: report.status,
+    toStatus: status,
+    resolutionNote: note,
+  });
+
+  // Reporter feedback follows policy: outcome only, no identifying details.
+  try {
+    await createNotification(report.reporter_id, 'report_outcome', {
+      reportId,
+      outcome: status === 'resolved' ? REPORTER_FEEDBACK_POLICY.onResolved : REPORTER_FEEDBACK_POLICY.onDismissed,
+    });
+  } catch (err) {
+    console.error('[resolveReport] Failed to notify reporter:', err);
+  }
 
   return { success: true, data: data as Report };
 }
@@ -529,13 +918,26 @@ export async function setSeverity(
 }
 
 /**
- * Add evidence to a report (images, screenshots, links).
+ * Add a scoped evidence reference to a report. Only a pointer to the source
+ * record is stored — never a copy of the message or personal data — and the
+ * reference carries an explicit retention expiry.
  */
 export async function addEvidence(
   reportId: string,
-  evidence: { type: string; url: string; description?: string },
+  evidence: { type: EvidenceType; ref: string; description?: string },
+  actorId?: string,
 ): Promise<ServiceResponse<Report>> {
-  // Fetch current report to get existing evidence
+  if (!EVIDENCE_TYPES.includes(evidence?.type)) {
+    return {
+      success: false,
+      error: `type must be one of: ${EVIDENCE_TYPES.join(', ')}`,
+      statusCode: 400,
+    };
+  }
+  if (!evidence.ref || typeof evidence.ref !== 'string') {
+    return { success: false, error: 'ref is required', statusCode: 400 };
+  }
+
   const { data: report } = await supabase
     .from('reports')
     .select('evidence')
@@ -543,11 +945,22 @@ export async function addEvidence(
     .single();
 
   if (!report) {
-    return { success: false, error: 'Report not found' };
+    return { success: false, error: 'Report not found', statusCode: 404 };
   }
 
-  const currentEvidence = report.evidence || [];
-  const updatedEvidence = [...currentEvidence, evidence];
+  const currentEvidence = normalizeEvidence(report.evidence);
+  const reference: EvidenceReference = {
+    id: randomBytes(8).toString('hex'),
+    type: evidence.type,
+    ref: evidence.ref,
+    description: evidence.description,
+    added_by: actorId ?? 'system',
+    added_at: new Date().toISOString(),
+    expires_at: evidenceExpiryFrom(),
+    legal_hold: false,
+    legal_hold_reason: null,
+  };
+  const updatedEvidence = [...currentEvidence, reference];
 
   const { data, error } = await supabase
     .from('reports')
@@ -557,7 +970,241 @@ export async function addEvidence(
     .single();
 
   if (error) return { success: false, error: error.message };
+
+  const { record } = await import('./auditLog.service.js');
+  await record(actorId ?? 'system', 'evidence.added', 'report', reportId, {
+    evidenceId: reference.id,
+    type: reference.type,
+    expiresAt: reference.expires_at,
+  });
+
   return { success: true, data: data as Report };
+}
+
+/**
+ * Retrieve a report's evidence for a moderator. Enforces assignment-based
+ * authorization, hides expired references, and audits every access.
+ */
+export async function getReportEvidence(
+  reportId: string,
+  viewerId: string,
+): Promise<ServiceResponse<EvidenceReference[]>> {
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  const allowed = await canViewEvidence(report, viewerId);
+  if (!allowed.success) {
+    return { success: false, error: allowed.error, statusCode: allowed.statusCode };
+  }
+
+  const now = Date.now();
+  const all = normalizeEvidence(report.evidence);
+  const visible = all.filter((ref) => !isEvidenceExpired(ref, now));
+
+  const { record } = await import('./auditLog.service.js');
+  await record(viewerId, 'evidence.viewed', 'report', reportId, {
+    visibleCount: visible.length,
+    expiredCount: all.length - visible.length,
+  });
+
+  return { success: true, data: visible };
+}
+
+/**
+ * Place or lift a legal hold on a report's evidence. While held, evidence is
+ * exempt from retention cleanup and from account-deletion purges.
+ */
+export async function setEvidenceLegalHold(
+  reportId: string,
+  actorId: string,
+  hold: boolean,
+  reason?: string,
+): Promise<ServiceResponse<Report>> {
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  const updated = normalizeEvidence(report.evidence).map((ref) => ({
+    ...ref,
+    legal_hold: hold,
+    legal_hold_reason: hold ? reason ?? null : null,
+  }));
+
+  const { data, error } = await supabase
+    .from('reports')
+    .update({ evidence: updated })
+    .eq('id', reportId)
+    .select()
+    .single();
+
+  if (error) return { success: false, error: error.message };
+
+  const { record } = await import('./auditLog.service.js');
+  await record(actorId, hold ? 'evidence.legal_hold_applied' : 'evidence.legal_hold_lifted', 'report', reportId, {
+    reason: reason ?? null,
+  });
+
+  return { success: true, data: data as Report };
+}
+
+/**
+ * Purge expired evidence references across reports. References under a legal
+ * hold (per-reference or via an active report/account hold) are retained. Every
+ * cleanup outcome is audited.
+ */
+export async function cleanupExpiredEvidence(
+  actorId = 'system',
+): Promise<ServiceResponse<EvidenceCleanupResult>> {
+  const { data, error } = await supabase
+    .from('reports')
+    .select('id, evidence, reporter_id, assigned_to')
+    .not('evidence', 'is', null);
+
+  if (error) return { success: false, error: error.message };
+
+  const now = Date.now();
+  const result: EvidenceCleanupResult = {
+    scanned: 0,
+    expired: 0,
+    retainedByLegalHold: 0,
+    purged: 0,
+    purgedRefs: [],
+  };
+
+  const { record } = await import('./auditLog.service.js');
+
+  for (const row of (data ?? []) as Array<{
+    id: string;
+    evidence: unknown;
+    reporter_id?: string | null;
+  }>) {
+    const refs = normalizeEvidence(row.evidence);
+    if (refs.length === 0) continue;
+    result.scanned += refs.length;
+
+    const reportHold = await hasActiveLegalHold(row.id, row.reporter_id ?? null);
+    const kept: EvidenceReference[] = [];
+    let changed = false;
+
+    for (const ref of refs) {
+      if (!isEvidenceExpired(ref, now)) {
+        kept.push(ref);
+        continue;
+      }
+      result.expired += 1;
+      if (ref.legal_hold || reportHold) {
+        result.retainedByLegalHold += 1;
+        kept.push(ref);
+        continue;
+      }
+      result.purged += 1;
+      result.purgedRefs.push(ref.id);
+      changed = true;
+    }
+
+    if (!changed) continue;
+
+    const { error: updateError } = await supabase
+      .from('reports')
+      .update({ evidence: kept })
+      .eq('id', row.id);
+    if (updateError) {
+      await record(actorId, 'evidence.cleanup_failed', 'report', row.id, {
+        error: updateError.message,
+      });
+      continue;
+    }
+
+    await record(actorId, 'evidence.cleanup', 'report', row.id, {
+      purged: refs.length - kept.length,
+      retained: kept.length,
+    });
+  }
+
+  await record(actorId, 'evidence.cleanup_summary', 'report', 'batch', {
+    scanned: result.scanned,
+    expired: result.expired,
+    retainedByLegalHold: result.retainedByLegalHold,
+    purged: result.purged,
+  });
+
+  return { success: true, data: result };
+}
+
+/**
+ * Purge a user's evidence references during account deletion. References under
+ * an active legal hold are retained and reported so the deletion workflow can
+ * record the documented exception.
+ */
+export async function purgeEvidenceForAccountDeletion(
+  accountId: string,
+  actorId = 'system',
+): Promise<ServiceResponse<{ purged: number; retainedByLegalHold: number }>> {
+  const { data, error } = await supabase
+    .from('reports')
+    .select('id, evidence, reporter_id')
+    .not('evidence', 'is', null);
+
+  if (error) return { success: false, error: error.message };
+
+  let purged = 0;
+  let retainedByLegalHold = 0;
+  const { record } = await import('./auditLog.service.js');
+
+  for (const row of (data ?? []) as Array<{
+    id: string;
+    evidence: unknown;
+    reporter_id?: string | null;
+  }>) {
+    const refs = normalizeEvidence(row.evidence);
+    const matching = refs.filter((ref) => ref.added_by === accountId);
+    if (matching.length === 0) continue;
+
+    const reportHold = await hasActiveLegalHold(row.id, accountId);
+    const kept: EvidenceReference[] = [];
+    let changed = false;
+
+    for (const ref of refs) {
+      if (ref.added_by !== accountId) {
+        kept.push(ref);
+        continue;
+      }
+      if (ref.legal_hold || reportHold) {
+        retainedByLegalHold += 1;
+        kept.push(ref);
+        continue;
+      }
+      purged += 1;
+      changed = true;
+    }
+
+    if (!changed) continue;
+
+    const { error: updateError } = await supabase
+      .from('reports')
+      .update({ evidence: kept })
+      .eq('id', row.id);
+    if (updateError) {
+      await record(actorId, 'evidence.account_deletion_failed', 'report', row.id, {
+        accountId,
+        error: updateError.message,
+      });
+      continue;
+    }
+
+    await record(actorId, 'evidence.account_deletion', 'report', row.id, {
+      accountId,
+      purged: matching.length - kept.filter((r) => r.added_by === accountId).length,
+    });
+  }
+
+  await record(actorId, 'evidence.account_deletion_summary', 'account', accountId, {
+    purged,
+    retainedByLegalHold,
+  });
+
+  return { success: true, data: { purged, retainedByLegalHold } };
 }
 
 /** Fetch a report row, or a 404 result when it does not exist. */
@@ -667,9 +1314,22 @@ export async function escalateReport(
   moderatorId: string,
   note?: string,
 ): Promise<ServiceResponse<Report>> {
+  const trimmedNote = (note ?? '').trim();
+  if (trimmedNote.length > MAX_RESOLUTION_NOTE_LENGTH) {
+    return {
+      success: false,
+      error: `note must be at most ${MAX_RESOLUTION_NOTE_LENGTH} characters`,
+      statusCode: 400,
+    };
+  }
+
+  if (!canTransitionReportStatus('pending', 'escalated')) {
+    return { success: false, error: 'Escalation is not allowed from this state', statusCode: 409 };
+  }
+
   const { data, error } = await supabase
     .from('reports')
-    .update({ status: 'escalated', resolution_note: note || null })
+    .update({ status: 'escalated', resolution_note: trimmedNote || null })
     .eq('id', reportId)
     .eq('status', 'pending')
     .select()
@@ -681,7 +1341,11 @@ export async function escalateReport(
   }
 
   const { record } = await import('./auditLog.service.js');
-  await record(moderatorId, 'report.escalated', 'report', reportId, { resolutionNote: note ?? null });
+  await record(moderatorId, 'report.escalated', 'report', reportId, {
+    fromStatus: 'pending',
+    toStatus: 'escalated',
+    resolutionNote: trimmedNote || null,
+  });
 
   return { success: true, data: data as Report };
 }
@@ -846,6 +1510,40 @@ export async function reviewAppeal(
   }
 
   return { success: true, data: result };
+}
+
+/**
+ * Fetch the reported evidence for a message report. Access is restricted to
+ * authorized reviewers and delegated to the message evidence access path, which
+ * enforces participant/reviewer policy. Every access is audited.
+ */
+export async function getMessageReportEvidence(
+  reportId: string,
+  reviewerId: string,
+): Promise<ServiceResponse<{ reportId: string; messageId: string; evidence: unknown }>> {
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  if (report.target_type !== 'message') {
+    return { success: false, error: 'This report is not a message report', statusCode: 400 };
+  }
+
+  const { getMessageEvidenceForReviewer } = await import('./message.service.js');
+  const evidence = await getMessageEvidenceForReviewer(report.target_id, reviewerId);
+  if (!evidence.success) {
+    return { success: false, error: evidence.error, statusCode: evidence.statusCode };
+  }
+
+  const { record } = await import('./auditLog.service.js');
+  await record(reviewerId, 'report.evidence.viewed', 'report', reportId, {
+    messageId: report.target_id,
+  });
+
+  return {
+    success: true,
+    data: { reportId, messageId: report.target_id, evidence: evidence.data },
+  };
 }
 
 /**

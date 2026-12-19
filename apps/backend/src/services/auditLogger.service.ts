@@ -78,6 +78,9 @@ export type AuditAction =
   | 'dispute.settlement_completed'
   | 'dispute.reopened'
   | 'dispute.evidence_accessed'
+  // Messages (abuse reporting / moderation)
+  | 'message.report'
+  | 'message.evidence_accessed'
   // Exports (reports / analytics)
   | 'export.generated'
   | 'export.downloaded'

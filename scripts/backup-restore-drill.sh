@@ -164,11 +164,20 @@ write_report() {
   if (( rc != 0 || FAILURES > 0 )); then
     status=failed
   fi
+  if [[ -z "$RTO_SECONDS" ]]; then
+    RTO_SECONDS=""
+  fi
   now="$(date +%s)"
   if (( BACKUP_TAKEN_AT > 0 )); then
     backup_age=$((now - BACKUP_TAKEN_AT))
+    if (( backup_age < 0 )); then
+      backup_age=0
+    fi
   fi
   DRILL_DURATION_SECONDS=$((now - DRILL_STARTED_AT))
+  if (( DRILL_DURATION_SECONDS < 0 )); then
+    DRILL_DURATION_SECONDS=0
+  fi
 
   mkdir -p "$REPORT_DIR"
   {
@@ -244,6 +253,8 @@ finish() {
 
 REPORT_FILE="$REPORT_DIR/restore-drill-$DRILL_ID.json"
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 use_provided_backup() {
   local src="$DRILL_SOURCE_BACKUP"
@@ -269,12 +280,18 @@ export_backup() {
 
   # spatial_ref_sys is PostGIS reference data that CREATE EXTENSION populates on
   # install. Restoring its rows over the extension's copy fails on managed
-  # databases, so only its structure is captured.
+  # databases, so only its structure is captured. The table may not exist when
+  # PostGIS is not installed, so only exclude it when it is present.
+  local exclude_args=()
+  if [[ "$(pg_src -c "SELECT to_regclass('public.spatial_ref_sys') IS NOT NULL")" == "t" ]]; then
+    exclude_args=(--exclude-table-data=spatial_ref_sys)
+  fi
   PGPASSWORD="$PROD_DB_PASSWORD" pg_dump --host="$PROD_DB_HOST" --port="$PROD_DB_PORT" \
     --username="$PROD_DB_USER" --format=custom --no-owner --no-acl \
-    --exclude-table-data=spatial_ref_sys \
+    "${exclude_args[@]}" \
     --file="$dump" "$PROD_DB_NAME" 2>>"$LOG_FILE" \
     || fatal "pg_dump failed (see drill log)"
+=======
 
   # Source counts are taken from the same database the dump came from, so the
   # restored counts can be compared exactly. The source must be quiescent (the
@@ -337,6 +354,9 @@ inspect_archive() {
     abort_check archive_readable "pg_restore cannot read the archive table of contents"
   fi
   entries="$(grep -c ' TABLE ' "$WORK_DIR/toc.txt" || true)"
+  if (( entries == 0 )); then
+    abort_check archive_readable "archive contains no table definitions"
+  fi
   check archive_readable pass "archive lists $entries table definitions"
 }
 
@@ -352,11 +372,14 @@ create_verify_db() {
 
 restore_backup() {
   RESTORE_STARTED_AT="$(date +%s)"
+  # --no-comments avoids failures when the dump carries comments on objects
+  # owned by roles that do not exist in the verify instance.
   if ! PGPASSWORD="$VERIFY_DB_PASSWORD" pg_restore --host="$VERIFY_DB_HOST" \
     --port="$VERIFY_DB_PORT" --username="$VERIFY_DB_USER" --dbname="$VERIFY_DB" \
-    --no-owner --no-acl --exit-on-error "$WORK_DIR/backup.dump" >>"$LOG_FILE" 2>&1; then
+    --no-owner --no-acl --no-comments --exit-on-error "$WORK_DIR/backup.dump" >>"$LOG_FILE" 2>&1; then
     abort_check restore "pg_restore --exit-on-error failed (see drill log)"
   fi
+=======
   rm -f "$WORK_DIR/backup.dump"
   check restore pass "restored into $VERIFY_DB"
 }
@@ -367,6 +390,7 @@ validate_restore() {
   for t in "${CRITICAL_TABLES[@]}"; do
     if ! count="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM public.$t")"; then
       check "rows:$t" fail "table missing or unreadable after restore"
+      remediation "Critical table public.$t is missing or unreadable after restore; verify the backup includes it."
       continue
     fi
     if [[ -n "${SRC_COUNT[$t]:-}" ]]; then
@@ -374,6 +398,7 @@ validate_restore() {
         check "rows:$t" pass "$count rows match source"
       else
         check "rows:$t" fail "restored $count rows, source had ${SRC_COUNT[$t]}"
+        remediation "Row count mismatch for public.$t (restored $count, source ${SRC_COUNT[$t]}); ensure the source snapshot is quiescent during export."
       fi
     else
       check "rows:$t" skipped "$count rows restored; no source to compare"
@@ -381,56 +406,72 @@ validate_restore() {
   done
 
   for ext in "${REQUIRED_EXTENSIONS[@]}"; do
-    n="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM pg_extension WHERE extname = '$ext'")"
+    if ! n="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM pg_extension WHERE extname = '$ext'")"; then
+      check "extension:$ext" fail "could not query pg_extension after restore"
+      continue
+    fi
     if [[ "$n" == 1 ]]; then
       check "extension:$ext" pass "installed"
     else
       check "extension:$ext" fail "not installed after restore"
+      remediation "Extension '$ext' missing after restore; ensure it is created in the source database before exporting."
     fi
   done
+=======
 
   for t in "${RLS_TABLES[@]}"; do
-    rls="$(pg_verify "$VERIFY_DB" -c "SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('public.$t')")"
+    if ! rls="$(pg_verify "$VERIFY_DB" -c "SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('public.$t')")"; then
+      check "rls:$t" fail "could not query row level security state"
+      continue
+    fi
     if [[ "$rls" == "t" ]]; then
       check "rls:$t" pass "row level security enabled"
     else
       check "rls:$t" fail "row level security missing or table absent"
+      remediation "Row level security is not enabled on public.$t after restore; verify RLS policies are included in the backup."
     fi
   done
 
-  policies="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'public'")"
-  if (( policies > 0 )); then
+  if ! policies="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM pg_policies WHERE schemaname = 'public'")"; then
+    check rls_policies fail "could not query pg_policies after restore"
+  elif (( policies > 0 )); then
     check rls_policies pass "$policies policies in public schema"
   else
     check rls_policies fail "no RLS policies in public schema"
+    remediation "No RLS policies found in the public schema after restore; check that policies are exported with the backup."
   fi
 
-  orphans="$(pg_verify "$VERIFY_DB" -c "
+  if ! orphans="$(pg_verify "$VERIFY_DB" -c "
     SELECT (SELECT count(*) FROM payments p WHERE NOT EXISTS (SELECT 1 FROM bookings b WHERE b.id = p.booking_id))
-         + (SELECT count(*) FROM bookings b WHERE NOT EXISTS (SELECT 1 FROM properties pr WHERE pr.id = b.property_id))")"
-  if [[ "$orphans" == 0 ]]; then
+         + (SELECT count(*) FROM bookings b WHERE NOT EXISTS (SELECT 1 FROM properties pr WHERE pr.id = b.property_id))")"; then
+    check references fail "could not run referential integrity query after restore"
+  elif [[ "$orphans" == 0 ]]; then
     check references pass "no orphaned payments or bookings"
   else
     check references fail "$orphans orphaned payment or booking rows"
+    remediation "Found $orphans orphaned payment or booking rows after restore; investigate referential integrity in the source snapshot."
   fi
+=======
 
   # Explicit booking/payment integrity queries beyond the aggregate reference
   # check, so a failure names the broken relationship.
   local orphan_payments orphan_bookings escrow_mismatch
-  orphan_payments="$(pg_verify "$VERIFY_DB" -c "
+  if ! orphan_payments="$(pg_verify "$VERIFY_DB" -c "
     SELECT count(*) FROM payments p
-    WHERE NOT EXISTS (SELECT 1 FROM bookings b WHERE b.id = p.booking_id)")"
-  if [[ "$orphan_payments" == 0 ]]; then
+    WHERE NOT EXISTS (SELECT 1 FROM bookings b WHERE b.id = p.booking_id)")"; then
+    check integrity:orphan_payments fail "could not run orphan payment query after restore"
+  elif [[ "$orphan_payments" == 0 ]]; then
     check integrity:orphan_payments pass "every payment references an existing booking"
   else
     check integrity:orphan_payments fail "$orphan_payments payments reference a missing booking"
     remediation "Investigate $orphan_payments orphaned payment rows; check FK constraints on payments.booking_id."
   fi
 
-  orphan_bookings="$(pg_verify "$VERIFY_DB" -c "
+  if ! orphan_bookings="$(pg_verify "$VERIFY_DB" -c "
     SELECT count(*) FROM bookings b
-    WHERE NOT EXISTS (SELECT 1 FROM properties pr WHERE pr.id = b.property_id)")"
-  if [[ "$orphan_bookings" == 0 ]]; then
+    WHERE NOT EXISTS (SELECT 1 FROM properties pr WHERE pr.id = b.property_id)")"; then
+    check integrity:orphan_bookings fail "could not run orphan booking query after restore"
+  elif [[ "$orphan_bookings" == 0 ]]; then
     check integrity:orphan_bookings pass "every booking references an existing property"
   else
     check integrity:orphan_bookings fail "$orphan_bookings bookings reference a missing property"
@@ -439,30 +480,34 @@ validate_restore() {
 
   # Escrow state consistency: a booking marked as paid must have at least one
   # completed payment, and a completed payment must belong to a paid booking.
-  escrow_mismatch="$(pg_verify "$VERIFY_DB" -c "
+  if ! escrow_mismatch="$(pg_verify "$VERIFY_DB" -c "
     SELECT (SELECT count(*) FROM bookings b
               WHERE b.status = 'paid'
                 AND NOT EXISTS (SELECT 1 FROM payments p
                                 WHERE p.booking_id = b.id AND p.status = 'completed'))
          + (SELECT count(*) FROM payments p
               JOIN bookings b ON b.id = p.booking_id
-             WHERE p.status = 'completed' AND b.status <> 'paid')")"
-  if [[ "$escrow_mismatch" == 0 ]]; then
+             WHERE p.status = 'completed' AND b.status <> 'paid')")"; then
+    check integrity:escrow_state fail "could not run escrow state query after restore"
+  elif [[ "$escrow_mismatch" == 0 ]]; then
     check integrity:escrow_state pass "booking and payment states are consistent"
   else
     check integrity:escrow_state fail "$escrow_mismatch booking/payment state mismatches"
     remediation "Reconcile $escrow_mismatch booking/payment state mismatches before relying on this backup."
   fi
+=======
 
   if pg_verify "$VERIFY_DB" -c "SELECT id, email FROM users LIMIT 1" >/dev/null; then
     check read_probe pass "user read succeeded"
   else
     check read_probe fail "user read failed"
+    remediation "Read probe on users failed after restore; verify the users table and grants in the restored database."
   fi
+=======
 
   # Write probe: insert an audit row, prove it is visible inside the
   # transaction, roll back, then confirm no probe row survived.
-  inserted="$(pg_verify "$VERIFY_DB" 2>>"$LOG_FILE" <<'SQL' | tail -n 1
+  if ! inserted="$(pg_verify "$VERIFY_DB" 2>>"$LOG_FILE" <<'SQL' | tail -n 1
 BEGIN;
 WITH ins AS (
   INSERT INTO audit_logs (actor_id, action, target_type, metadata)
@@ -472,15 +517,22 @@ WITH ins AS (
 SELECT count(*) FROM ins;
 ROLLBACK;
 SQL
-)"
-  remaining="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM audit_logs WHERE action = 'restore_drill.write_probe'")"
-  if [[ "$inserted" == 1 && "$remaining" == 0 ]]; then
+)"; then
+    check write_probe fail "write probe query failed (see drill log)"
+  elif ! remaining="$(pg_verify "$VERIFY_DB" -c "SELECT count(*) FROM audit_logs WHERE action = 'restore_drill.write_probe'")"; then
+    check write_probe fail "could not verify write probe rollback"
+  elif [[ "$inserted" == 1 && "$remaining" == 0 ]]; then
     check write_probe pass "audit insert accepted and rolled back"
   else
     check write_probe fail "insert returned '$inserted', probe rows left after rollback: '$remaining'"
+    remediation "Write probe failed (inserted='$inserted', remaining='$remaining'); check audit_logs permissions and triggers in the restored database."
   fi
+=======
 
   RTO_SECONDS=$(( $(date +%s) - RESTORE_STARTED_AT ))
+  if (( RTO_SECONDS < 0 )); then
+    RTO_SECONDS=0
+  fi
 }
 
 verify_migration() {
@@ -514,6 +566,9 @@ verify_objectives() {
 
   if (( BACKUP_TAKEN_AT > 0 )); then
     backup_age=$((now - BACKUP_TAKEN_AT))
+    if (( backup_age < 0 )); then
+      backup_age=0
+    fi
     if (( backup_age <= RPO_SECONDS )); then
       RPO_STATUS=pass
       check rpo pass "backup age ${backup_age}s within RPO ${RPO_SECONDS}s"
@@ -528,6 +583,9 @@ verify_objectives() {
   fi
 
   if [[ -n "$RTO_SECONDS" ]]; then
+    if (( RTO_SECONDS < 0 )); then
+      RTO_SECONDS=0
+    fi
     if (( RTO_SECONDS <= RTO_SECONDS_TARGET )); then
       RTO_STATUS=pass
       check rto pass "restore took ${RTO_SECONDS}s within RTO ${RTO_SECONDS_TARGET}s"
@@ -548,7 +606,7 @@ main() {
     require_env PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD
     require_tools pg_dump
   fi
-  require_tools psql pg_restore openssl sha256sum awk sed stat mktemp
+  require_tools psql pg_restore openssl sha256sum awk sed stat mktemp grep
 
   log "=== Backup restore drill $DRILL_ID ==="
   if [[ -n "${DRILL_SOURCE_BACKUP:-}" ]]; then
@@ -567,7 +625,14 @@ main() {
   verify_objectives
 
   if (( FAILURES > 0 )); then
-    fatal "$FAILURES check(s) failed"
+    local failed_names="" entry name state detail
+    for entry in "${CHECKS[@]}"; do
+      IFS='|' read -r name state detail <<<"$entry"
+      if [[ "$state" == fail ]]; then
+        failed_names+="${failed_names:+, }$name"
+      fi
+    done
+    fatal "$FAILURES check(s) failed: $failed_names"
   fi
   log "Drill passed: RTO ${RTO_SECONDS}s (target ${RTO_SECONDS_TARGET}s), backup age $(( $(date +%s) - BACKUP_TAKEN_AT ))s (RPO ${RPO_SECONDS}s)"
 }

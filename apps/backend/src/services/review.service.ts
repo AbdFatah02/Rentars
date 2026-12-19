@@ -169,6 +169,255 @@ async function isReviewTxConfirmed(txHash: string, network: string): Promise<boo
   return status === 'confirmed';
 }
 
+// ─── Review eligibility ───────────────────────────────────────────────────────
+
+/** Which party a review is directed at. */
+export type ReviewTargetRole = 'host' | 'guest';
+
+/** Machine-readable reasons a review cannot be submitted. */
+export type ReviewIneligibleReason =
+  | 'booking_not_found'
+  | 'not_a_participant'
+  | 'booking_not_completed'
+  | 'booking_cancelled'
+  | 'booking_disputed'
+  | 'policy_window_not_elapsed'
+  | 'invalid_target'
+  | 'property_mismatch'
+  | 'already_reviewed';
+
+/** Result of the server-side eligibility query. */
+export interface ReviewEligibility {
+  eligible: boolean;
+  reason?: ReviewIneligibleReason;
+  message?: string;
+  bookingId: string;
+  reviewerId: string;
+  targetId?: string;
+  propertyId?: string;
+  targetRole?: ReviewTargetRole;
+  /** ISO timestamp when the review window opens (checkout + policy window). */
+  availableAt?: string;
+  /** Existing review id when the relationship has already been reviewed. */
+  existingReviewId?: string;
+}
+
+/** Minimum time after checkout before a review may be submitted (hours). */
+const REVIEW_POLICY_WINDOW_HOURS = Number(process.env.REVIEW_POLICY_WINDOW_HOURS ?? 0);
+
+/** Terminal booking statuses that permit a review. */
+const REVIEWABLE_BOOKING_STATUSES = new Set(['Completed']);
+
+interface EligibilityBookingRow {
+  id: string;
+  status: string;
+  check_out: string | null;
+  property_id: string | null;
+  tenant_id: string | null;
+  host_id: string | null;
+  owner_id?: string | null;
+}
+
+/**
+ * Derive review eligibility from the booking record.
+ *
+ * The booking is the single source of truth: the reviewer must be a verified
+ * participant (guest or host), the booking must be in a terminal completed
+ * state, the checkout/policy window must have elapsed, and the target must be
+ * the counterparty of the booking. Request-supplied target/property values are
+ * never trusted — they are validated against the booking.
+ */
+export async function getReviewEligibility(
+  bookingId: string,
+  reviewerId: string,
+  requestedTargetId?: string,
+  requestedPropertyId?: string,
+): Promise<ServiceResponse<ReviewEligibility>> {
+  const { data: booking, error: bookingError } = await supabase
+    .from('bookings')
+    .select('id, status, check_out, property_id, tenant_id, host_id')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (bookingError || !booking) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_not_found',
+        message: 'Booking not found',
+        bookingId,
+        reviewerId,
+      },
+    };
+  }
+
+  const b = booking as EligibilityBookingRow;
+
+  // ── Participant check ───────────────────────────────────────────────────────
+  const isGuest = b.tenant_id === reviewerId;
+  const isHost = b.host_id === reviewerId;
+  if (!isGuest && !isHost) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'not_a_participant',
+        message: 'You are not a participant in this booking',
+        bookingId,
+        reviewerId,
+      },
+    };
+  }
+
+  const targetRole: ReviewTargetRole = isGuest ? 'host' : 'guest';
+  const derivedTargetId = isGuest ? b.host_id : b.tenant_id;
+
+  // ── Terminal status check ───────────────────────────────────────────────────
+  if (b.status === 'Cancelled') {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_cancelled',
+        message: 'Cannot review a cancelled booking',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+  if (b.status === 'Disputed') {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_disputed',
+        message: 'Cannot review a disputed booking',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+  if (!REVIEWABLE_BOOKING_STATUSES.has(b.status)) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'booking_not_completed',
+        message: 'Can only review after the stay is completed',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+
+  // ── Policy window check ─────────────────────────────────────────────────────
+  if (b.check_out) {
+    const availableAt = new Date(
+      new Date(b.check_out).getTime() + REVIEW_POLICY_WINDOW_HOURS * 3_600_000,
+    );
+    if (availableAt.getTime() > Date.now()) {
+      return {
+        success: true,
+        data: {
+          eligible: false,
+          reason: 'policy_window_not_elapsed',
+          message: 'Cannot review before the checkout date has passed',
+          bookingId,
+          reviewerId,
+          targetRole,
+          availableAt: availableAt.toISOString(),
+        },
+      };
+    }
+  }
+
+  // ── Target relationship check ───────────────────────────────────────────────
+  if (!derivedTargetId) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'invalid_target',
+        message: 'The booking has no counterparty to review',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+  if (requestedTargetId && requestedTargetId !== derivedTargetId) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'invalid_target',
+        message: 'Review target does not match the booking counterparty',
+        bookingId,
+        reviewerId,
+        targetRole,
+      },
+    };
+  }
+
+  // ── Property binding check ──────────────────────────────────────────────────
+  if (requestedPropertyId && b.property_id && requestedPropertyId !== b.property_id) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'property_mismatch',
+        message: 'Property does not match the reviewed booking',
+        bookingId,
+        reviewerId,
+        targetRole,
+        propertyId: b.property_id,
+      },
+    };
+  }
+
+  // ── One review per eligible relationship ────────────────────────────────────
+  const { data: existing } = await supabase
+    .from('reviews')
+    .select('id')
+    .eq('booking_id', bookingId)
+    .eq('reviewer_id', reviewerId)
+    .eq('target_id', derivedTargetId)
+    .maybeSingle();
+
+  if (existing) {
+    return {
+      success: true,
+      data: {
+        eligible: false,
+        reason: 'already_reviewed',
+        message: 'You have already reviewed this booking',
+        bookingId,
+        reviewerId,
+        targetId: derivedTargetId,
+        propertyId: b.property_id ?? undefined,
+        targetRole,
+        existingReviewId: (existing as { id: string }).id,
+      },
+    };
+  }
+
+  return {
+    success: true,
+    data: {
+      eligible: true,
+      bookingId,
+      reviewerId,
+      targetId: derivedTargetId,
+      propertyId: b.property_id ?? undefined,
+      targetRole,
+    },
+  };
+}
+
 export async function submitReview(
   bookingId: string,
   reviewerId: string,
@@ -190,48 +439,24 @@ export async function submitReview(
     return { success: false, error: 'Comment is required' };
   }
 
-  // Verify booking belongs to reviewer
-  const { data: booking, error: bookingError } = await supabase
-    .from('bookings')
-    .select('id, status, check_out')
-    .eq('id', bookingId)
-    .eq('tenant_id', reviewerId)
-    .single();
-
-  if (bookingError || !booking) {
-    return { success: false, error: 'Booking not found or not owned by reviewer' };
+  // ── Server-side eligibility (derived from the booking, never the request) ───
+  const eligibilityResponse = await getReviewEligibility(
+    bookingId,
+    reviewerId,
+    targetId,
+    propertyId,
+  );
+  if (!eligibilityResponse.success || !eligibilityResponse.data) {
+    return { success: false, error: eligibilityResponse.error ?? 'Unable to verify review eligibility' };
   }
 
-  const b = booking as { id: string; status: string; check_out: string };
-
-  if (b.status === 'Cancelled') {
-    return { success: false, error: 'Cannot review a cancelled booking' };
-  }
-  if (b.status === 'Disputed') {
-    return { success: false, error: 'Cannot review a disputed booking' };
-  }
-  if (b.status !== 'Completed') {
-    return { success: false, error: 'Can only review after the stay is completed' };
-  }
-  if (new Date(b.check_out) >= new Date()) {
-    return { success: false, error: 'Cannot review before the checkout date has passed' };
+  const eligibility = eligibilityResponse.data;
+  if (!eligibility.eligible) {
+    return { success: false, error: eligibility.message ?? 'You are not eligible to review this booking' };
   }
 
-  // ── Bind the review to the completed booking's property ─────────────────────
-  // The booking is the source of truth for which property was actually stayed
-  // at; a caller-supplied propertyId that disagrees is rejected so an on-chain
-  // reference can never point at the wrong property.
-  const { data: bookingProperty } = await supabase
-    .from('bookings')
-    .select('property_id')
-    .eq('id', bookingId)
-    .single();
-
-  const bookingPropertyId = (bookingProperty as { property_id?: string } | null)?.property_id;
-  if (propertyId && bookingPropertyId && propertyId !== bookingPropertyId) {
-    return { success: false, error: 'Property does not match the reviewed booking' };
-  }
-  const resolvedPropertyId = bookingPropertyId ?? propertyId;
+  const resolvedTargetId = eligibility.targetId ?? targetId;
+  const resolvedPropertyId = eligibility.propertyId ?? propertyId;
 
   // ── Prepare the on-chain commitment (privacy-safe) ──────────────────────────
   // The commitment is persisted BEFORE the contract call so a crash mid-call
@@ -249,7 +474,7 @@ export async function submitReview(
     .insert({
       booking_id: bookingId,
       reviewer_id: reviewerId,
-      target_id: targetId,
+      target_id: resolvedTargetId,
       property_id: resolvedPropertyId,
       rating,
       comment: cleanComment,
@@ -269,6 +494,11 @@ export async function submitReview(
     .single();
 
   if (error) {
+    // Unique constraint violation (23505) — a concurrent request won the race.
+    const code = (error as { code?: string }).code;
+    if (code === '23505') {
+      return { success: false, error: 'You have already reviewed this booking' };
+    }
     return { success: false, error: error.message };
   }
 
@@ -332,8 +562,10 @@ export async function submitReview(
     // 'pending' moderation and is retry-safe via retryOnChainSubmission().
   }
 
-  // Invalidate the property detail cache so the updated rating aggregate is reflected.
+  // Recompute the canonical rating aggregate and invalidate caches so the
+  // updated rating summary is reflected on the next read.
   if (resolvedPropertyId) {
+    await recalculatePropertyRating(resolvedPropertyId);
     await cache.del(`property:${resolvedPropertyId}`);
   }
 
@@ -550,8 +782,8 @@ export async function getAverageRating(userId: string): Promise<ServiceResponse<
     .from('reviews')
     .select('rating')
     .eq('target_id', userId)
-    .eq('is_approved', true)
-    .eq('visibility', 'visible');
+    .eq('moderation_status', ELIGIBLE_REVIEW_FILTER.moderation_status)
+    .eq('visibility', ELIGIBLE_REVIEW_FILTER.visibility);
 
   if (error) return { success: false, error: error.message };
   // Return zero for both null responses and empty arrays so callers always
@@ -570,11 +802,69 @@ const RESPONSE_EDIT_WINDOW_HOURS = 48;
 const MAX_HOST_RESPONSE_LENGTH = 1000;
 
 /**
+ * Host response lifecycle states.
+ *
+ *  - 'active'  — response is posted and awaiting/cleared moderation
+ *  - 'edited'  — response has been edited at least once (still visible)
+ *  - 'removed' — response was removed by a moderator (not visible)
+ */
+export type HostResponseLifecycle = 'active' | 'edited' | 'removed';
+
+/** Roles explicitly authorized to respond to reviews on behalf of a property. */
+const AUTHORIZED_RESPONSE_ROLES = new Set(['admin', 'property_manager']);
+
+/**
+ * Resolve whether `actorId` is allowed to manage the response for a review.
+ *
+ * Ownership is enforced at the service layer: the property owner is always
+ * allowed; users holding an explicitly authorized role (admin / property
+ * manager) are also allowed. Everyone else is rejected — including a host
+ * attempting to respond to a review about a property they do not own.
+ */
+async function assertResponseOwnership(
+  review: { property_id: string | null; target_id: string },
+  actorId: string,
+): Promise<ServiceResponse<void>> {
+  if (review.property_id) {
+    const { data: property } = await supabase
+      .from('properties')
+      .select('owner_id')
+      .eq('id', review.property_id)
+      .single();
+
+    const ownerId = (property as { owner_id?: string } | null)?.owner_id;
+    if (ownerId && ownerId === actorId) {
+      return { success: true };
+    }
+  } else if (review.target_id === actorId) {
+    return { success: true };
+  }
+
+  // Fall back to an explicitly authorized role.
+  const { data: actor } = await supabase
+    .from('users')
+    .select('role')
+    .eq('id', actorId)
+    .single();
+
+  const role = (actor as { role?: string } | null)?.role;
+  if (role && AUTHORIZED_RESPONSE_ROLES.has(role)) {
+    return { success: true };
+  }
+
+  return {
+    success: false,
+    error: review.property_id
+      ? 'Only the property owner can respond to this review'
+      : 'Only the reviewed host can respond',
+  };
+}
+
+/**
  * Add or edit a host response to a review.
  *
  * Rules enforced:
- *  1. Only the property owner (or, for non-property reviews, the target user)
- *     may respond.
+ *  1. Only the property owner (or an explicitly authorized role) may respond.
  *  2. Exactly one visible response is allowed per review.
  *  3. Edits are permitted within RESPONSE_EDIT_WINDOW_HOURS of the first post.
  *  4. Every version (create + each edit) is appended to review_response_history
@@ -582,14 +872,25 @@ const MAX_HOST_RESPONSE_LENGTH = 1000;
  *  5. The response enters 'pending' moderation on first create; edits also reset
  *     moderation to 'pending' so moderators review the updated text.
  *  6. The reviewer is notified on first create only (not on edits) to avoid spam.
+ *  7. A failed edit never erases a valid prior response.
  */
 export async function addHostResponse(
   reviewId: string,
   hostId: string,
   response: string,
 ): Promise<ServiceResponse<Review>> {
+  // ── Validate & sanitize at the API boundary ─────────────────────────────────
+  if (typeof response !== 'string' || response.trim().length === 0) {
+    return { success: false, error: 'Response text is required' };
+  }
+  if (response.length > MAX_HOST_RESPONSE_LENGTH) {
+    return {
+      success: false,
+      error: `Response must be at most ${MAX_HOST_RESPONSE_LENGTH} characters`,
+    };
+  }
   const cleanResponse = sanitizeResponse(response, MAX_HOST_RESPONSE_LENGTH);
-  if (!cleanResponse) {
+  if (!cleanResponse || cleanResponse.trim().length === 0) {
     return { success: false, error: 'Response text is required' };
   }
   if (cleanResponse.length > MAX_HOST_RESPONSE_LENGTH) {
@@ -623,18 +924,9 @@ export async function addHostResponse(
   };
 
   // ── Authorization: verify caller owns the reviewed property ─────────────────
-  if (r.property_id) {
-    const { data: property } = await supabase
-      .from('properties')
-      .select('owner_id')
-      .eq('id', r.property_id)
-      .single();
-
-    if (!property || (property as { owner_id: string }).owner_id !== hostId) {
-      return { success: false, error: 'Only the property owner can respond to this review' };
-    }
-  } else if (r.target_id !== hostId) {
-    return { success: false, error: 'Only the reviewed host can respond' };
+  const ownership = await assertResponseOwnership(r, hostId);
+  if (!ownership.success) {
+    return { success: false, error: ownership.error };
   }
 
   const isFirstResponse = !r.host_response;
@@ -666,7 +958,23 @@ export async function addHostResponse(
     ? new Date(now.getTime() + RESPONSE_EDIT_WINDOW_HOURS * 3_600_000).toISOString()
     : r.host_response_edit_deadline; // preserve original deadline on edits
 
-  // ── Persist the updated response ─────────────────────────────────────────────
+  // ── Persist the updated response (transactional) ─────────────────────────────
+  // The history row is written first so that a failed review update leaves the
+  // prior valid response untouched and no orphaned visible state is produced.
+  const { error: historyError } = await supabase
+    .from('review_response_history')
+    .insert({
+      review_id: reviewId,
+      author_id: hostId,
+      body: cleanResponse,
+      version: nextVersion,
+      moderation_status: 'pending',
+    });
+
+  if (historyError) {
+    return { success: false, error: 'Failed to record response history' };
+  }
+
   const { data, error } = await supabase
     .from('reviews')
     .update({
@@ -681,22 +989,16 @@ export async function addHostResponse(
     .select()
     .single();
 
-  if (error) return { success: false, error: error.message };
-  if (!data) return { success: false, error: 'Failed to update review response' };
-
-  // ── Append to edit history ────────────────────────────────────────────────────
-  await supabase
-    .from('review_response_history')
-    .insert({
-      review_id: reviewId,
-      author_id: hostId,
-      body: cleanResponse,
-      version: nextVersion,
-      moderation_status: 'pending',
-    })
-    .catch((err) =>
-      console.error('[review.service] Failed to write response history:', err),
-    );
+  if (error || !data) {
+    // Roll back the history row so the audit trail matches persisted state.
+    await supabase
+      .from('review_response_history')
+      .delete()
+      .eq('review_id', reviewId)
+      .eq('version', nextVersion)
+      .catch(() => {});
+    return { success: false, error: error?.message ?? 'Failed to update review response' };
+  }
 
   // ── Notify reviewer on first post only ───────────────────────────────────────
   if (isFirstResponse) {
@@ -712,6 +1014,67 @@ export async function addHostResponse(
     } catch {
       // Notification failure must never block the host response submission
     }
+  }
+
+  return { success: true, data: data as Review };
+}
+
+/**
+ * Delete (retract) a host response.
+ *
+ * Ownership is enforced at the service layer. The visible response is cleared
+ * but the revision history is preserved for audit purposes.
+ */
+export async function deleteHostResponse(
+  reviewId: string,
+  actorId: string,
+): Promise<ServiceResponse<Review>> {
+  const { data: review, error: reviewError } = await supabase
+    .from('reviews')
+    .select('id, target_id, property_id, host_response, host_response_mod_status')
+    .eq('id', reviewId)
+    .single();
+
+  if (reviewError || !review) {
+    return { success: false, error: 'Review not found' };
+  }
+
+  const r = review as {
+    id: string;
+    target_id: string;
+    property_id: string | null;
+    host_response: string | null;
+    host_response_mod_status: string | null;
+  };
+
+  const ownership = await assertResponseOwnership(r, actorId);
+  if (!ownership.success) {
+    return { success: false, error: ownership.error };
+  }
+
+  if (!r.host_response) {
+    return { success: false, error: 'No response to delete' };
+  }
+
+  const { data, error } = await supabase
+    .from('reviews')
+    .update({
+      host_response: null,
+      host_response_mod_status: 'removed',
+    })
+    .eq('id', reviewId)
+    .select()
+    .single();
+
+  if (error || !data) {
+    return { success: false, error: error?.message ?? 'Failed to delete review response' };
+  }
+
+  try {
+    const { record } = await import('./auditLog.service.js');
+    await record(actorId, 'review.response.deleted', 'review', reviewId);
+  } catch {
+    // Audit log failure is non-fatal
   }
 
   return { success: true, data: data as Review };
@@ -1392,6 +1755,144 @@ export async function getPendingAppeals(): Promise<ServiceResponse<Review[]>> {
 // ─── Aggregate recalculation ──────────────────────────────────────────────────
 
 /**
+ * Canonical eligibility predicate for rating aggregates.
+ *
+ * A review contributes to a property's displayed rating summary only when it
+ * is both approved and visible. Hidden, removed, pending and rejected reviews
+ * are excluded.
+ */
+const ELIGIBLE_REVIEW_FILTER = {
+  moderation_status: 'approved',
+  visibility: 'visible',
+} as const;
+
+export interface PropertyRatingAggregate {
+  property_id: string;
+  review_count: number;
+  average_rating: number;
+}
+
+/**
+ * Canonical aggregate query for a property's rating summary.
+ *
+ * This is the single source of truth for what the displayed count and average
+ * should be; stored/denormalized values are reconciled against it.
+ */
+export async function computePropertyRatingAggregate(
+  propertyId: string,
+): Promise<ServiceResponse<PropertyRatingAggregate>> {
+  const { data, error } = await supabase
+    .from('reviews')
+    .select('rating')
+    .eq('property_id', propertyId)
+    .eq('moderation_status', ELIGIBLE_REVIEW_FILTER.moderation_status)
+    .eq('visibility', ELIGIBLE_REVIEW_FILTER.visibility);
+
+  if (error) return { success: false, error: error.message };
+
+  const rows = (data ?? []) as Array<{ rating: number }>;
+  const reviewCount = rows.length;
+  const averageRating =
+    reviewCount === 0
+      ? 0
+      : Math.round((rows.reduce((sum, r) => sum + r.rating, 0) / reviewCount) * 100) / 100;
+
+  return {
+    success: true,
+    data: { property_id: propertyId, review_count: reviewCount, average_rating: averageRating },
+  };
+}
+
+/**
+ * Recalculate and persist the rating aggregate for a property.
+ *
+ * Idempotent: recomputes from the canonical eligible-review query and writes
+ * the result to `property_rating_summaries` (upsert). Records a checkpoint so
+ * drift can be detected and repaired. Invalidates the property cache.
+ */
+export async function recalculatePropertyRating(
+  propertyId: string,
+): Promise<ServiceResponse<PropertyRatingAggregate>> {
+  const aggregate = await computePropertyRatingAggregate(propertyId);
+  if (!aggregate.success || !aggregate.data) {
+    return { success: false, error: aggregate.error ?? 'Failed to compute rating aggregate' };
+  }
+
+  const now = new Date().toISOString();
+  const { error } = await supabase
+    .from('property_rating_summaries')
+    .upsert(
+      {
+        property_id: propertyId,
+        review_count: aggregate.data.review_count,
+        average_rating: aggregate.data.average_rating,
+        recalculated_at: now,
+        checkpoint: now,
+      },
+      { onConflict: 'property_id' },
+    );
+
+  if (error) return { success: false, error: error.message };
+
+  await cache.del(`property:${propertyId}`);
+  await cache.del(`property_rating:${propertyId}`);
+
+  return { success: true, data: aggregate.data };
+}
+
+/**
+ * Reconcile every property's stored rating summary against the canonical
+ * eligible-review query. Idempotent — safe to run repeatedly; repairs drift.
+ */
+export async function reconcileAllPropertyRatings(): Promise<
+  ServiceResponse<{ checked: number; repaired: number }>
+> {
+  const { data: properties, error } = await supabase
+    .from('properties')
+    .select('id');
+
+  if (error) return { success: false, error: error.message };
+
+  const { data: stored } = await supabase
+    .from('property_rating_summaries')
+    .select('property_id, review_count, average_rating');
+
+  const storedMap = new Map<string, { review_count: number; average_rating: number }>();
+  for (const row of (stored ?? []) as Array<{
+    property_id: string;
+    review_count: number;
+    average_rating: number;
+  }>) {
+    storedMap.set(row.property_id, {
+      review_count: row.review_count,
+      average_rating: row.average_rating,
+    });
+  }
+
+  let checked = 0;
+  let repaired = 0;
+
+  for (const property of (properties ?? []) as Array<{ id: string }>) {
+    checked += 1;
+    const aggregate = await computePropertyRatingAggregate(property.id);
+    if (!aggregate.success || !aggregate.data) continue;
+
+    const current = storedMap.get(property.id);
+    const drifted =
+      !current ||
+      current.review_count !== aggregate.data.review_count ||
+      current.average_rating !== aggregate.data.average_rating;
+
+    if (drifted) {
+      const result = await recalculatePropertyRating(property.id);
+      if (result.success) repaired += 1;
+    }
+  }
+
+  return { success: true, data: { checked, repaired } };
+}
+
+/**
  * Recalculate the rating aggregate for a property after a moderation action.
  *
  * Only reviews with `moderation_status = 'approved'` AND `visibility = 'visible'`
@@ -1404,7 +1905,8 @@ export async function getPendingAppeals(): Promise<ServiceResponse<Review[]>> {
  */
 async function recalculateAggregate(review: Review): Promise<void> {
   if (review.property_id) {
-    // Invalidate the property detail cache.
+    // Recompute and persist the canonical aggregate, then invalidate caches.
+    await recalculatePropertyRating(review.property_id);
     await cache.del(`property:${review.property_id}`);
   }
 

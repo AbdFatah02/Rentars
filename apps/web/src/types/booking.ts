@@ -460,3 +460,67 @@ export interface BookingWithProperty extends BookingDetail {
     owner_id?: string;
   };
 }
+
+// ─── Realtime event identity & reconciliation ────────────────────────────────
+
+/**
+ * Identity of a realtime booking event, used to deduplicate replayed events
+ * after a reconnect and to track the last processed event per booking.
+ */
+export interface BookingRealtimeEventMeta {
+  /** Stable, monotonically ordered identifier of the event. */
+  event_id: string;
+  /** Booking the event applies to. */
+  booking_id: string;
+  /** ISO timestamp of when the server persisted the event. */
+  occurred_at: string;
+  /** ISO timestamp of the authoritative booking state after this event. */
+  updated_at?: string;
+  /** Monotonic sequence number, when the channel provides one. */
+  sequence?: number;
+}
+
+/** Reconciliation metadata tracked by realtime consumers per booking. */
+export interface BookingReconciliationState {
+  /** Last event ID successfully applied to local state. */
+  last_processed_event_id: string | null;
+  /** ISO timestamp of the last authoritative server refresh. */
+  last_refreshed_at: string | null;
+  /** True when local state may be behind the server (e.g. after a disconnect). */
+  needs_refresh: boolean;
+}
+
+// ─── Review eligibility ──────────────────────────────────────────────────────
+
+/** Party a review may be written about. */
+export type ReviewTarget = 'property' | 'tenant' | 'owner';
+
+/** Reason a review is not currently available, for UI messaging. */
+export type ReviewIneligibilityReason =
+  | 'booking_not_completed'
+  | 'booking_cancelled'
+  | 'booking_pending'
+  | 'not_participant'
+  | 'outside_policy_window'
+  | 'already_reviewed'
+  | 'wrong_property';
+
+/**
+ * Server-derived review eligibility for a booking. Never trust client-supplied
+ * eligibility; this mirrors the authoritative server query.
+ */
+export interface BookingReviewEligibility {
+  booking_id: string;
+  /** True only when the current user may submit a review for this booking. */
+  eligible: boolean;
+  /** Targets the current user is allowed to review. */
+  allowed_targets: ReviewTarget[];
+  /** Targets already reviewed by the current user for this booking. */
+  reviewed_targets: ReviewTarget[];
+  /** ISO timestamp when the review window closes, if applicable. */
+  review_deadline?: string | null;
+  /** Machine-readable reason when `eligible` is false. */
+  reason?: ReviewIneligibilityReason | null;
+  /** Human-readable explanation safe to display in the UI. */
+  message?: string | null;
+}

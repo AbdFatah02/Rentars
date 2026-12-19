@@ -239,6 +239,112 @@ const envSchema = z.object({
     .default('true')
     .transform((v) => v === 'true'),
 
+  // ── Exchange rates ────────────────────────────────────────────────────────
+  // Maximum age (in seconds) of a cached exchange rate that is still
+  // considered "fresh" for payment-critical quote creation.  Quotes must
+  // never be created from a rate older than this threshold.
+  EXCHANGE_RATE_MAX_AGE_SECONDS: z
+    .string()
+    .default('300')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('EXCHANGE_RATE_MAX_AGE_SECONDS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum age (in seconds) of a cached exchange rate that may still be
+  // served for display-only conversions.  Rates older than this are treated
+  // as unavailable.  Must be >= EXCHANGE_RATE_MAX_AGE_SECONDS.
+  EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS: z
+    .string()
+    .default('3600')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS must be a positive integer');
+      return n;
+    }),
+
+  // Policy for display-only conversions when the provider is unavailable or
+  // the cached rate is stale: "indicative" (serve the stale rate, clearly
+  // labelled as indicative) or "unavailable" (return no rate).
+  EXCHANGE_RATE_STALE_FALLBACK: z
+    .enum(['indicative', 'unavailable'])
+    .default('indicative'),
+
+  // Per-request timeout (in milliseconds) for exchange-rate provider calls.
+  EXCHANGE_RATE_PROVIDER_TIMEOUT_MS: z
+    .string()
+    .default('5000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('EXCHANGE_RATE_PROVIDER_TIMEOUT_MS must be a positive integer');
+      return n;
+    }),
+
+  // ── Reconciliation worker ─────────────────────────────────────────────────
+  // Interval (in milliseconds) between reconciliation worker sweeps.
+  RECONCILIATION_INTERVAL_MS: z
+    .string()
+    .default('30000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_INTERVAL_MS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum number of events processed per reconciliation sweep.
+  RECONCILIATION_BATCH_SIZE: z
+    .string()
+    .default('100')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_BATCH_SIZE must be a positive integer');
+      return n;
+    }),
+
+  // Maximum number of retry attempts for a transiently failing reconciliation
+  // event before it is escalated to the operator review queue.
+  RECONCILIATION_MAX_RETRIES: z
+    .string()
+    .default('5')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_MAX_RETRIES must be a positive integer');
+      return n;
+    }),
+
+  // Base delay (in milliseconds) for exponential backoff between retries.
+  RECONCILIATION_RETRY_BASE_DELAY_MS: z
+    .string()
+    .default('1000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_RETRY_BASE_DELAY_MS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum delay (in milliseconds) between retries.  Must be >= base delay.
+  RECONCILIATION_RETRY_MAX_DELAY_MS: z
+    .string()
+    .default('60000')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECONCILIATION_RETRY_MAX_DELAY_MS must be a positive integer');
+      return n;
+    }),
+
+  // ── Payment receipts ──────────────────────────────────────────────────────
+  // Lifetime (in seconds) of signed receipt download URLs.  Kept short so
+  // leaked links expire quickly.
+  RECEIPT_SIGNED_URL_TTL_SECONDS: z
+    .string()
+    .default('300')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('RECEIPT_SIGNED_URL_TTL_SECONDS must be a positive integer');
+      return n;
+    }),
+
   // ── Geocoding ─────────────────────────────────────────────────────────────
   GEOCODING_API_KEY: z.string().optional(),
   // hCaptcha bot protection (set HCAPTCHA_ENABLED=false to bypass in dev)
@@ -581,6 +687,25 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ['STELLAR_TX_POLL_MAX_DELAY_MS'],
       message: 'STELLAR_TX_POLL_MAX_DELAY_MS must be >= STELLAR_TX_POLL_BASE_DELAY_MS',
+    });
+  }
+
+  // Display-only rate freshness must be at least as permissive as the
+  // payment-critical threshold, otherwise fresh quotes could never be served.
+  if (value.EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS < value.EXCHANGE_RATE_MAX_AGE_SECONDS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS'],
+      message: 'EXCHANGE_RATE_DISPLAY_MAX_AGE_SECONDS must be >= EXCHANGE_RATE_MAX_AGE_SECONDS',
+    });
+  }
+
+  // Reconciliation retry backoff must be bounded and monotonic.
+  if (value.RECONCILIATION_RETRY_MAX_DELAY_MS < value.RECONCILIATION_RETRY_BASE_DELAY_MS) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['RECONCILIATION_RETRY_MAX_DELAY_MS'],
+      message: 'RECONCILIATION_RETRY_MAX_DELAY_MS must be >= RECONCILIATION_RETRY_BASE_DELAY_MS',
     });
   }
 

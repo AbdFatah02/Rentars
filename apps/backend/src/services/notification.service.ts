@@ -15,6 +15,111 @@ type NotificationChannel = 'in_app' | 'email' | 'push';
 /** Bounded outcome vocabulary for notification delivery events. */
 type NotificationOutcome = 'enqueued' | 'sent' | 'failed' | 'suppressed';
 
+/** Lifecycle states for a durable delivery attempt. */
+export type DeliveryAttemptStatus = 'queued' | 'processing' | 'sent' | 'dead_letter';
+
+/** Classification of a provider response. */
+export type ProviderErrorClass = 'transient' | 'rate_limited' | 'terminal';
+
+/** Bounded retry policy for delivery attempts. */
+export const DELIVERY_RETRY_POLICY = {
+  /** Maximum number of delivery attempts before a record is dead-lettered. */
+  maxAttempts: 5,
+  /** Base delay (ms) for the first retry. */
+  baseDelayMs: 30_000,
+  /** Upper bound (ms) for any single backoff delay. */
+  maxDelayMs: 60 * 60 * 1000,
+  /** Fractional jitter applied to the computed delay (0..1). */
+  jitterRatio: 0.2,
+  /** A queued attempt stuck in `processing` longer than this is reclaimable. */
+  processingLeaseMs: 5 * 60 * 1000,
+  /** Dead letters older than this (ms) trigger an aged-dead-letter alert. */
+  deadLetterAlertAgeMs: 24 * 60 * 60 * 1000,
+} as const;
+
+/**
+ * Classify a provider error into a bounded retry decision.
+ *
+ * - `rate_limited` / `transient` → retry with backoff
+ * - `terminal` → dead-letter immediately (never retried)
+ */
+export function classifyProviderError(err: unknown): ProviderErrorClass {
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : typeof err === 'object' && err !== null && 'statusCode' in err
+        ? Number((err as { statusCode?: unknown }).statusCode)
+        : NaN;
+
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+
+  if (status === 429 || code === 'RATE_LIMITED' || code === 'rate_limited') {
+    return 'rate_limited';
+  }
+  if (Number.isFinite(status)) {
+    // 4xx (except 408/429) are permanent client errors — never retry.
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      return 'terminal';
+    }
+    if (status >= 500) return 'transient';
+  }
+
+  const message =
+    typeof err === 'object' && err !== null && 'message' in err
+      ? String((err as { message?: unknown }).message ?? '').toLowerCase()
+      : String(err ?? '').toLowerCase();
+
+  if (message.includes('timeout') || message.includes('timed out') || message.includes('econnreset')) {
+    return 'transient';
+  }
+  if (message.includes('rate limit') || message.includes('too many requests')) {
+    return 'rate_limited';
+  }
+  if (message.includes('invalid') || message.includes('unauthorized') || message.includes('forbidden')) {
+    return 'terminal';
+  }
+
+  // Unknown errors default to transient so we retry within bounded limits.
+  return 'transient';
+}
+
+/**
+ * Compute the next retry timestamp using bounded exponential backoff with jitter.
+ */
+export function computeNextRetryAt(attemptCount: number, errorClass: ProviderErrorClass): Date {
+  const exponent = Math.max(0, attemptCount - 1);
+  const base = Math.min(
+    DELIVERY_RETRY_POLICY.maxDelayMs,
+    DELIVERY_RETRY_POLICY.baseDelayMs * Math.pow(2, exponent),
+  );
+  // Rate-limited providers get a slightly longer floor.
+  const floor = errorClass === 'rate_limited' ? base * 1.5 : base;
+  const capped = Math.min(DELIVERY_RETRY_POLICY.maxDelayMs, floor);
+  const jitter = capped * DELIVERY_RETRY_POLICY.jitterRatio * Math.random();
+  return new Date(Date.now() + Math.round(capped + jitter));
+}
+
+/** Durable delivery attempt record. */
+export interface DeliveryAttempt {
+  id: string;
+  notification_id: string | null;
+  user_id: string;
+  channel: NotificationChannel;
+  notification_type: NotificationType;
+  dedupe_key: string;
+  payload: Record<string, unknown>;
+  status: DeliveryAttemptStatus;
+  attempt_count: number;
+  next_retry_at: string | null;
+  last_error_class: ProviderErrorClass | null;
+  last_error: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
 /**
  * Record a single logical notification delivery event.
  * Labels are bounded (channel + outcome) — never user or notification IDs.
@@ -175,6 +280,16 @@ export interface ScheduledNotification {
   type: NotificationType;
   data: Record<string, unknown>;
   sendAfter: Date;
+  /**
+   * Idempotent delivery key for this scheduled notification. When provided,
+   * worker retries reuse the same key so a reminder is never delivered twice.
+   */
+  deliveryKey?: string;
+  /**
+   * IANA timezone the schedule was computed in (source-zone context). Stored
+   * alongside the UTC `sendAfter` instant so delivery logs can be audited.
+   */
+  timezone?: string;
 }
 
 const EMAIL_TEMPLATES: Partial<Record<NotificationType, string>> = {
@@ -344,13 +459,257 @@ export async function createNotification(
     .from('notifications')
     .insert(insertPayload)
     .select()
-    .eq('user_id', userId)
-    .eq('idempotency_key', idempotencyKey!)
     .single();
-  if (lookupError || !existing) {
-    return { success: false, error: lookupError?.message ?? 'Idempotent notification could not be loaded' };
+
+  if (error) {
+    // Unique violation on (user_id, event_id) means a concurrent writer won
+    // the race — return the existing row idempotently.
+    if (options?.eventId && (error.code === '23505' || error.message.includes('duplicate'))) {
+      const { data: existing, error: lookupError } = await supabase
+        .from('notifications')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('event_id', options.eventId)
+        .maybeSingle();
+      if (!lookupError && existing) {
+        return { success: true, data: existing as Notification };
+      }
+    }
+    recordNotificationEvent('in_app', 'failed');
+    return { success: false, error: error.message };
   }
-  return { success: true, data: existing as Notification };
+
+  recordNotificationEvent('in_app', 'sent');
+  await invalidateNotificationCache(userId);
+  return { success: true, data: notification as Notification };
+}
+
+/**
+ * Create a durable delivery attempt for a channel.
+ *
+ * Idempotent on `dedupe_key` — a worker crash or retry of the same logical
+ * event never produces a second attempt row.
+ */
+export async function enqueueDeliveryAttempt(
+  userId: string,
+  channel: NotificationChannel,
+  type: NotificationType,
+  payload: Record<string, unknown>,
+  dedupeKey: string,
+  notificationId?: string | null,
+): Promise<ServiceResponse<DeliveryAttempt>> {
+  if (!userId || !dedupeKey) {
+    return { success: false, error: 'userId and dedupeKey are required' };
+  }
+  if (!VALID_NOTIFICATION_TYPES.includes(type)) {
+    return { success: false, error: `Unknown notification type: ${type}` };
+  }
+
+  const { data, error } = await supabase
+    .from('notification_delivery_attempts')
+    .upsert(
+      {
+        notification_id: notificationId ?? null,
+        user_id: userId,
+        channel,
+        notification_type: type,
+        dedupe_key: dedupeKey,
+        payload,
+        status: 'queued',
+        attempt_count: 0,
+        next_retry_at: new Date().toISOString(),
+      },
+      { onConflict: 'dedupe_key', ignoreDuplicates: true },
+    )
+    .select()
+    .maybeSingle();
+
+  if (error) {
+    recordNotificationEvent(channel, 'failed');
+    return { success: false, error: error.message };
+  }
+
+  if (data) {
+    recordNotificationEvent(channel, 'enqueued');
+    return { success: true, data: data as DeliveryAttempt };
+  }
+
+  // Row already existed (ignoreDuplicates) — load it idempotently.
+  const { data: existing, error: lookupError } = await supabase
+    .from('notification_delivery_attempts')
+    .select('*')
+    .eq('dedupe_key', dedupeKey)
+    .maybeSingle();
+
+  if (lookupError || !existing) {
+    return { success: false, error: lookupError?.message ?? 'Delivery attempt could not be loaded' };
+  }
+  return { success: true, data: existing as DeliveryAttempt };
+}
+
+/**
+ * Claim due delivery attempts for processing.
+ *
+ * Worker-safe: rows are only claimed when `status = 'queued'` and
+ * `next_retry_at <= now`, or when a `processing` row's lease has expired
+ * (indicating a crashed worker). The attempt count is incremented atomically
+ * via a conditional update so two workers cannot double-process a row.
+ */
+export async function claimDueDeliveryAttempts(
+  limit = 25,
+  channel?: NotificationChannel,
+): Promise<ServiceResponse<DeliveryAttempt[]>> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const leaseCutoff = new Date(now.getTime() - DELIVERY_RETRY_POLICY.processingLeaseMs).toISOString();
+
+  let query = supabase
+    .from('notification_delivery_attempts')
+    .select('*')
+    .or(
+      `and(status.eq.queued,next_retry_at.lte.${nowIso}),and(status.eq.processing,updated_at.lt.${leaseCutoff})`,
+    )
+    .order('next_retry_at', { ascending: true })
+    .limit(Math.min(Math.max(1, limit), 100));
+
+  if (channel) query = query.eq('channel', channel);
+
+  const { data: candidates, error } = await query;
+  if (error) return { success: false, error: error.message };
+
+  const claimed: DeliveryAttempt[] = [];
+  for (const row of (candidates ?? []) as DeliveryAttempt[]) {
+    const nextCount = (row.attempt_count ?? 0) + 1;
+    const { data: updated, error: claimError } = await supabase
+      .from('notification_delivery_attempts')
+      .update({
+        status: 'processing',
+        attempt_count: nextCount,
+        updated_at: nowIso,
+      })
+      .eq('id', row.id)
+      .eq('attempt_count', row.attempt_count ?? 0)
+      .select()
+      .maybeSingle();
+
+    if (claimError || !updated) continue; // lost the race — another worker claimed it
+    claimed.push(updated as DeliveryAttempt);
+  }
+
+  return { success: true, data: claimed };
+}
+
+/**
+ * Record the outcome of a delivery attempt.
+ *
+ * - Success → `sent`
+ * - Transient / rate-limited failure within bounds → `queued` with backoff
+ * - Terminal failure or exhausted attempts → `dead_letter`
+ */
+export async function recordDeliveryOutcome(
+  attempt: DeliveryAttempt,
+  outcome: { success: true } | { success: false; error: unknown },
+): Promise<ServiceResponse<DeliveryAttempt>> {
+  const nowIso = new Date().toISOString();
+
+  if (outcome.success) {
+    const { data, error } = await supabase
+      .from('notification_delivery_attempts')
+      .update({
+        status: 'sent',
+        next_retry_at: null,
+        last_error_class: null,
+        last_error: null,
+        updated_at: nowIso,
+      })
+      .eq('id', attempt.id)
+      .select()
+      .maybeSingle();
+    if (error) return { success: false, error: error.message };
+    recordNotificationEvent(attempt.channel, 'sent');
+    return { success: true, data: data as DeliveryAttempt };
+  }
+
+  const errorClass = classifyProviderError(outcome.error);
+  const message =
+    outcome.error instanceof Error
+      ? outcome.error.message
+      : typeof outcome.error === 'string'
+        ? outcome.error
+        : 'Unknown provider error';
+
+  const exhausted = attempt.attempt_count >= DELIVERY_RETRY_POLICY.maxAttempts;
+  const deadLetter = errorClass === 'terminal' || exhausted;
+
+  const update = deadLetter
+    ? {
+        status: 'dead_letter' as const,
+        next_retry_at: null,
+        last_error_class: errorClass,
+        last_error: message,
+        updated_at: nowIso,
+      }
+    : {
+        status: 'queued' as const,
+        next_retry_at: computeNextRetryAt(attempt.attempt_count, errorClass).toISOString(),
+        last_error_class: errorClass,
+        last_error: message,
+        updated_at: nowIso,
+      };
+
+  const { data, error } = await supabase
+    .from('notification_delivery_attempts')
+    .update(update)
+    .eq('id', attempt.id)
+    .select()
+    .maybeSingle();
+
+  if (error) return { success: false, error: error.message };
+  recordNotificationEvent(attempt.channel, deadLetter ? 'failed' : 'enqueued');
+  return { success: true, data: data as DeliveryAttempt };
+}
+
+/**
+ * Return dead-lettered attempts for operator review.
+ * Optionally filter to attempts older than `minAgeMs` to surface aged failures.
+ */
+export async function listDeadLetterAttempts(
+  limit = 50,
+  minAgeMs?: number,
+): Promise<ServiceResponse<DeliveryAttempt[]>> {
+  let query = supabase
+    .from('notification_delivery_attempts')
+    .select('*')
+    .eq('status', 'dead_letter')
+    .order('updated_at', { ascending: true })
+    .limit(Math.min(Math.max(1, limit), 200));
+
+  if (minAgeMs && minAgeMs > 0) {
+    const cutoff = new Date(Date.now() - minAgeMs).toISOString();
+    query = query.lt('updated_at', cutoff);
+  }
+
+  const { data, error } = await query;
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: (data ?? []) as DeliveryAttempt[] };
+}
+
+/**
+ * Count aged dead letters — used by alerting so operators are paged when
+ * permanent failures accumulate without action.
+ */
+export async function countAgedDeadLetters(
+  minAgeMs: number = DELIVERY_RETRY_POLICY.deadLetterAlertAgeMs,
+): Promise<ServiceResponse<number>> {
+  const cutoff = new Date(Date.now() - minAgeMs).toISOString();
+  const { count, error } = await supabase
+    .from('notification_delivery_attempts')
+    .select('id', { count: 'exact', head: true })
+    .eq('status', 'dead_letter')
+    .lt('updated_at', cutoff);
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: count ?? 0 };
 }
 
 export async function enqueueNotificationOutbox(
@@ -366,30 +725,25 @@ export async function enqueueNotificationOutbox(
     return { success: false, error: `Unknown notification type: ${type}` };
   }
 
-  // Message notifications must carry a stable message ID so realtime
-  // consumers can deduplicate events. Enqueuing never marks the message read.
-  const normalizedData: Record<string, unknown> =
-    type === 'message_received' && typeof data.messageId === 'string'
-      ? { ...data, eventId: data.eventId ?? messageNotificationEventId(data.messageId) }
-      : data;
-
-  const { error } = await supabase
-    .from('notification_outbox')
-    .upsert(
-      {
-        recipient_id: userId,
-        notification_type: type,
-        data: normalizedData,
-        dedupe_key: dedupeKey,
-      },
-      { onConflict: 'recipient_id,dedupe_key', ignoreDuplicates: true },
-    );
-  if (error) {
-    recordNotificationEvent('in_app', 'failed');
-    return { success: false, error: error.message };
+  // Create the in-app notification idempotently first so the durable
+  // delivery attempt can reference it. A crash between these two writes
+  // leaves a notification with no attempt, which is safe (no duplicate).
+  const notificationResult = await createNotification(userId, type, data, { eventId: dedupeKey });
+  if (!notificationResult.success) {
+    return { success: false, error: notificationResult.error };
   }
 
-  recordNotificationEvent('in_app', 'enqueued');
+  const attemptResult = await enqueueDeliveryAttempt(
+    userId,
+    'in_app',
+    type,
+    data,
+    dedupeKey,
+    notificationResult.data.id,
+  );
+  if (!attemptResult.success) {
+    return { success: false, error: attemptResult.error };
+  }
 
   // Invalidate the notification cache so the next list request sees the new row.
   await invalidateNotificationCache(userId);
@@ -530,8 +884,7 @@ export async function markAsRead(
   notificationId: string,
   userId: string
 ): Promise<ServiceResponse<void>> {
-  // Idempotent: only flips unread rows, so repeated calls are no-ops and
-  // concurrent read/send races converge on the durable read state.
+  // Idempotent: already-read rows are unaffected by the UPDATE.
   const { error } = await supabase
     .from('notifications')
     .update({ read: true })
@@ -573,7 +926,8 @@ export async function bulkMarkAsRead(
 
   // The eq('user_id', userId) clause is the authorization boundary —
   // even if an attacker passes another user's notification IDs, the update
-  // will not affect them.
+  // will not affect them. The `read = false` guard makes the operation
+  // idempotent and returns only rows actually transitioned.
   const { data, error } = await supabase
     .from('notifications')
     .update({ read: true })
@@ -624,10 +978,13 @@ export async function deleteNotification(
 }
 
 export async function deleteAllNotifications(userId: string): Promise<ServiceResponse<number>> {
+  // Preserve high-priority payment/dispute events per retention policy —
+  // bulk delete only removes non-audit categories.
   const { data, error } = await supabase
     .from('notifications')
     .delete()
     .eq('user_id', userId)
+    .not('category', 'in', '("payment","dispute")')
     .select('id');
 
   if (error) return { success: false, error: error.message };
@@ -862,18 +1219,21 @@ export async function createNotificationWithEmail(
       preferencesUrl,
     };
 
-    const emailPromise =
-      type === 'booking_created'
-        ? emailService.sendBookingCreated(emailData)
-        : type === 'booking_confirmed'
-          ? emailService.sendBookingConfirmed(emailData)
-          : type === 'booking_cancelled'
-            ? emailService.sendBookingCancelled(emailData)
-            : Promise.resolve();
-
-    await emailPromise.catch((err) =>
-      console.error(`[NotificationService] Email send failed for type ${type}:`, err)
+    // Enqueue a durable delivery attempt instead of sending inline so
+    // transient provider errors are retried without duplicating the
+    // notification. Dedupe on the notification id so retries are idempotent.
+    const dedupeKey = `email:${result.data.id}`;
+    const attemptResult = await enqueueDeliveryAttempt(
+      userId,
+      'email',
+      type,
+      emailData,
+      dedupeKey,
+      result.data.id,
     );
+    if (!attemptResult.success) {
+      recordNotificationEvent('email', 'failed');
+    }
   }
 
   return result;
@@ -887,7 +1247,17 @@ export async function sendBatchedNotifications(
 
   let sent = 0;
   for (const n of due) {
-    const result = await createNotificationWithEmail(n.userId, n.type, n.data);
+    // Build an idempotent event id from the delivery key so worker retries
+    // (or duplicate runs) never create a second notification for the same
+    // booking reminder schedule version.
+    const eventId = n.deliveryKey
+      ? `scheduled:${n.deliveryKey}`
+      : `scheduled:${n.type}:${n.userId}:${n.sendAfter.toISOString()}`;
+
+    const result = await createNotificationWithEmail(n.userId, n.type, n.data, {
+      eventId,
+      ...(n.timezone ? { deepLink: undefined } : {}),
+    });
     if (result.success) sent++;
   }
 
@@ -921,6 +1291,18 @@ export async function createNotificationWithAllChannels(
     return { success: false, error: inAppResult.error };
   }
 
+  const notificationId = inAppResult.data.id;
+
+  // Durable in-app delivery attempt (deduped on the notification id).
+  await enqueueDeliveryAttempt(
+    userId,
+    'in_app',
+    type,
+    data,
+    `in_app:${notificationId}`,
+    notificationId,
+  );
+
   const emailShouldSend = await shouldSendEmail(userId, type);
   if (emailShouldSend && data.userEmail) {
     const emailData = {
@@ -932,18 +1314,46 @@ export async function createNotificationWithAllChannels(
       totalPrice: Number(data.totalPrice ?? 0),
     };
 
-    const emailPromise =
-      type === 'booking_created'
-        ? emailService.sendBookingCreated(emailData)
-        : type === 'booking_confirmed'
-          ? emailService.sendBookingConfirmed(emailData)
-          : type === 'booking_cancelled'
-            ? emailService.sendBookingCancelled(emailData)
-            : Promise.resolve();
-
-    await emailPromise.catch((err) =>
-      console.error(`[NotificationService] Email send failed for type ${type}:`, err)
+    await enqueueDeliveryAttempt(
+      userId,
+      'email',
+      type,
+      emailData,
+      `email:${notificationId}`,
+      notificationId,
     );
+  }
+
+  const pushShouldSend = await shouldSendPush(userId, type);
+  if (pushShouldSend) {
+    await enqueueDeliveryAttempt(
+      userId,
+      'push',
+      type,
+      data,
+      `push:${notificationId}`,
+      notificationId,
+    );
+  }
+
+  // Push delivery is best-effort and must never block in-app or email
+  // delivery. When push is unsupported, denied, or the user has revoked
+  // permission, the preference check short-circuits and other channels
+  // continue to function normally.
+  try {
+    const pushShouldSend = await shouldSendPush(userId, type);
+    if (pushShouldSend) {
+      const { pushService } = await import('./push.service.js');
+      if (pushService && typeof pushService.sendToUser === 'function') {
+        await pushService
+          .sendToUser(userId, { type, data })
+          .catch((err: unknown) =>
+            console.error(`[NotificationService] Push send failed for type ${type}:`, err),
+          );
+      }
+    }
+  } catch (err) {
+    console.error(`[NotificationService] Push dispatch error for type ${type}:`, err);
   }
 
   return { success: true };

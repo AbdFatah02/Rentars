@@ -808,10 +808,116 @@ JSON report was produced. `ADMIN_JWT` is sourced from the
 Every row has an owner and a due date. The Incident Commander verifies closure
 at the retrospective (§7) before issue #905 is closed.
 
+#### 7.2.6 Follow-up risks — recovery drill 2026-11-29 (FAILED)
+
+The recovery drill run on **2026-11-29** failed. The full logs are in the
+workflow run for
+[`.github/workflows/recovery-drill.yml`](../.github/workflows/recovery-drill.yml)
+and the machine-readable results are in the uploaded `recovery_drill_*.json`
+artifact attached to that run. The risks below are derived from that report
+and from the §6.8 sign-off table for the run.
+
+**Closure rule.** This drill's issue **cannot be closed** until every risk in
+the table below has an owner (A) and a due date, and each row's status is
+either `Closed` or has a linked tracking issue. A row with a blank owner or a
+blank due date blocks closure. The Incident Commander verifies this at the
+retrospective (§7) and records the verification in the drill issue.
+
+| # | Risk / gap (from the 2026-11-29 drill report) | Source (step) | Owner (A) | Due date | Tracking link | Status |
+|---|---|---|---|---|---|---|
+| N6-1 | Sync routes returned 404 during the drill: `sync.routes.ts` is not mounted in `apps/backend/src/routes/index.ts`, so §6.4 sync resume could not run and the phase failed. | §6.4 | Backend On-Call | 2026-12-08 | [#1083](https://github.com/Rentars/Rentars/issues/1083) | Open |
+| N6-2 | Reconcile trigger returned 404: `reconcileAllPendingEscrows` is not exposed via HTTP, so §6.7 could only verify state, not a fresh reconcile run. | §6.7 | Backend On-Call | 2026-12-08 | [#1083](https://github.com/Rentars/Rentars/issues/1083) | Open |
+| N6-3 | Sync freshness was measured via `sync_log` age only; no direct ledger-lag check, so §6.4 freshness could not be independently confirmed. | §6.4 | Contracts Lead | 2026-12-15 | [#1083](https://github.com/Rentars/Rentars/issues/1083) | Open |
+| N6-4 | Booking lookup (§6.6) used the last synced on-chain status rather than a fresh contract read; on-chain agreement could not be proven live. | §6.6 | Contracts Lead | 2026-12-15 | [#1083](https://github.com/Rentars/Rentars/issues/1083) | Open |
+| N6-5 | Aggregate target not met: booking lookup and payment reconciliation did not complete within 45 min of detection (see §6.8 aggregate row in the drill report). | §6.8 | Incident Commander | 2026-12-06 | [#1083](https://github.com/Rentars/Rentars/issues/1083) | Open |
+
+Every row has an owner and a due date. The Incident Commander verifies closure
+at the retrospective (§7) before issue #1083 is closed.
+
+#### 7.2.7 Follow-up risks — recovery drill 2026-12-01 (FAILED)
+
+The recovery drill run on **2026-12-01** failed. The full logs are in the
+workflow run for
+[`.github/workflows/recovery-drill.yml`](../.github/workflows/recovery-drill.yml)
+and the machine-readable results are in the uploaded `recovery_drill_*.json`
+artifact attached to that run. The risks below are derived from that report
+and from the §6.8 sign-off table for the run.
+
+**Closure rule.** This drill's issue **cannot be closed** until every risk in
+the table below has an owner (A) and a due date, and each row's status is
+either `Closed` or has a linked tracking issue. A row with a blank owner or a
+blank due date blocks closure. The Incident Commander verifies this at the
+retrospective (§7) and records the verification in the drill issue.
+
+| # | Risk / gap (from the 2026-12-01 drill report) | Source (step) | Owner (A) | Due date | Tracking link | Status |
+|---|---|---|---|---|---|---|
+| N7-1 | Sync routes returned 404 during the drill: `sync.routes.ts` is not mounted in `apps/backend/src/routes/index.ts`, so §6.4 sync resume could not run and the phase failed. | §6.4 | Backend On-Call | 2026-12-10 | [#1084](https://github.com/Rentars/Rentars/issues/1084) | Open |
+| N7-2 | Reconcile trigger returned 404: `reconcileAllPendingEscrows` is not exposed via HTTP, so §6.7 could only verify state, not a fresh reconcile run. | §6.7 | Backend On-Call | 2026-12-10 | [#1084](https://github.com/Rentars/Rentars/issues/1084) | Open |
+| N7-3 | Sync freshness was measured via `sync_log` age only; no direct ledger-lag check, so §6.4 freshness could not be independently confirmed. | §6.4 | Contracts Lead | 2026-12-17 | [#1084](https://github.com/Rentars/Rentars/issues/1084) | Open |
+| N7-4 | Booking lookup (§6.6) used the last synced on-chain status rather than a fresh contract read; on-chain agreement could not be proven live. | §6.6 | Contracts Lead | 2026-12-17 | [#1084](https://github.com/Rentars/Rentars/issues/1084) | Open |
+| N7-5 | Aggregate target not met: booking lookup and payment reconciliation did not complete within 45 min of detection (see §6.8 aggregate row in the drill report). | §6.8 | Incident Commander | 2026-12-08 | [#1084](https://github.com/Rentars/Rentars/issues/1084) | Open |
+
+Every row has an owner and a due date. The Incident Commander verifies closure
+at the retrospective (§7) before issue #1084 is closed.
+
+#### 7.2.8 Follow-up risks — recovery drill 2026-12-03 (FAILED)
+
+The recovery drill run on **2026-12-03** failed. The full logs are in the
+workflow run for
+[`.github/workflows/recovery-drill.yml`](../.github/workflows/recovery-drill.yml)
+and the machine-readable results are in the uploaded `recovery_drill_*.json`
+artifact attached to that run. The risks below are derived from that report
+and from the §6.8 sign-off table for the run.
+
+**Closure rule.** This drill's issue **cannot be closed** until every risk in
+the table below has an owner (A) and a due date, and each row's status is
+either `Closed` or has a linked tracking issue. A row with a blank owner or a
+blank due date blocks closure. The Incident Commander verifies this at the
+retrospective (§7) and records the verification in the drill issue.
+
+| # | Risk / gap (from the 2026-12-03 drill report) | Source (step) | Owner (A) | Due date | Tracking link | Status |
+|---|---|---|---|---|---|---|
+| N8-1 | Sync routes returned 404 during the drill: `sync.routes.ts` is not mounted in `apps/backend/src/routes/index.ts`, so §6.4 sync resume could not run and the phase failed. | §6.4 | Backend On-Call | 2026-12-12 | [#1085](https://github.com/Rentars/Rentars/issues/1085) | Open |
+| N8-2 | Reconcile trigger returned 404: `reconcileAllPendingEscrows` is not exposed via HTTP, so §6.7 could only verify state, not a fresh reconcile run. | §6.7 | Backend On-Call | 2026-12-12 | [#1085](https://github.com/Rentars/Rentars/issues/1085) | Open |
+| N8-3 | Sync freshness was measured via `sync_log` age only; no direct ledger-lag check, so §6.4 freshness could not be independently confirmed. | §6.4 | Contracts Lead | 2026-12-19 | [#1085](https://github.com/Rentars/Rentars/issues/1085) | Open |
+| N8-4 | Booking lookup (§6.6) used the last synced on-chain status rather than a fresh contract read; on-chain agreement could not be proven live. | §6.6 | Contracts Lead | 2026-12-19 | [#1085](https://github.com/Rentars/Rentars/issues/1085) | Open |
+| N8-5 | Aggregate target not met: booking lookup and payment reconciliation did not complete within 45 min of detection (see §6.8 aggregate row in the drill report). | §6.8 | Incident Commander | 2026-12-10 | [#1085](https://github.com/Rentars/Rentars/issues/1085) | Open |
+
+Every row has an owner and a due date. The Incident Commander verifies closure
+at the retrospective (§7) before issue #1085 is closed.
+
+#### 7.2.9 Follow-up risks — recovery drill 2026-12-04 (FAILED)
+
+The recovery drill run on **2026-12-04** failed. The full logs are in the
+workflow run for
+[`.github/workflows/recovery-drill.yml`](../.github/workflows/recovery-drill.yml)
+and the machine-readable results are in the uploaded `recovery_drill_*.json`
+artifact attached to that run. The risks below are derived from that report
+and from the §6.8 sign-off table for the run.
+
+**Closure rule.** This drill's issue **cannot be closed** until every risk in
+the table below has an owner (A) and a due date, and each row's status is
+either `Closed` or has a linked tracking issue. A row with a blank owner or a
+blank due date blocks closure. The Incident Commander verifies this at the
+retrospective (§7) and records the verification in the drill issue.
+
+| # | Risk / gap (from the 2026-12-04 drill report) | Source (step) | Owner (A) | Due date | Tracking link | Status |
+|---|---|---|---|---|---|---|
+| N9-1 | Sync routes returned 404 during the drill: `sync.routes.ts` is not mounted in `apps/backend/src/routes/index.ts`, so §6.4 sync resume could not run and the phase failed. | §6.4 | Backend On-Call | 2026-12-13 | [#1086](https://github.com/Rentars/Rentars/issues/1086) | Open |
+| N9-2 | Reconcile trigger returned 404: `reconcileAllPendingEscrows` is not exposed via HTTP, so §6.7 could only verify state, not a fresh reconcile run. | §6.7 | Backend On-Call | 2026-12-13 | [#1086](https://github.com/Rentars/Rentars/issues/1086) | Open |
+| N9-3 | Sync freshness was measured via `sync_log` age only; no direct ledger-lag check, so §6.4 freshness could not be independently confirmed. | §6.4 | Contracts Lead | 2026-12-20 | [#1086](https://github.com/Rentars/Rentars/issues/1086) | Open |
+| N9-4 | Booking lookup (§6.6) used the last synced on-chain status rather than a fresh contract read; on-chain agreement could not be proven live. | §6.6 | Contracts Lead | 2026-12-20 | [#1086](https://github.com/Rentars/Rentars/issues/1086) | Open |
+| N9-5 | Aggregate target not met: booking lookup and payment reconciliation did not complete within 45 min of detection (see §6.8 aggregate row in the drill report). | §6.8 | Incident Commander | 2026-12-11 | [#1086](https://github.com/Rentars/Rentars/issues/1086) | Open |
+
+Every row has an owner and a due date. The Incident Commander verifies closure
+at the retrospective (§7) before issue #1086 is closed.
+
 ### 7.3 Drill history
+=======
 
 | Date | Env | Commander | Result | Aggregate reads | Lookup+recon | Report |
 |---|---|---|---|---|---|---|
+| 2026-11-22 | staging | @handle | FAIL | n/a (preflight) | n/a (preflight) | no report produced (see #1051) |
 | 2026-11-15 | staging | @handle | FAIL | __ min | __ min | `recovery_drill_*.json` (see #910) |
 | YYYY-MM-DD | staging | @handle | PASS/FAIL | __ min | __ min | `recovery_drill_*.json` |
 

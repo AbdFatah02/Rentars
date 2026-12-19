@@ -58,6 +58,40 @@ export interface InboxRecord {
     correlation_id: string | null;
     booking_id: string | null;
     operation_id: string | null;
+    /** Provider-side event id (e.g. Stripe event id, Stellar tx hash). */
+    provider_event_id: string | null;
+    /** Provider name that emitted the event, when applicable. */
+    provider: string | null;
+    /** Discrepancy classification recorded for operator review, if any. */
+    failure_class: ReconciliationFailureClass | null;
+}
+
+/**
+ * Classification of a reconciliation discrepancy.
+ *
+ * Transient delays are kept separate from hard mismatches so operators can
+ * distinguish "wait for the provider" from "a human must investigate".
+ */
+export type ReconciliationFailureClass =
+    | 'transient_delay'
+    | 'amount_mismatch'
+    | 'account_mismatch'
+    | 'booking_mismatch'
+    | 'unknown_event';
+
+export interface ProviderEventContext extends CorrelationContext {
+    /** Provider-side event id used for durable deduplication. */
+    providerEventId?: string | null;
+    /** Provider name (e.g. `stripe`, `stellar`). */
+    provider?: string | null;
+}
+
+/**
+ * Normalise a provider event id before persistence.  Returns null for values
+ * that are missing or not opaque identifiers.
+ */
+export function sanitizeProviderEventId(value: string | null | undefined): string | null {
+    return sanitizeCorrelationId(value);
 }
 
 /**
@@ -189,8 +223,31 @@ export const MAX_PAGE_SIZE = 50;
 export async function recordEventInbox(
     eventKey: string,
     workerId: string,
-    context: CorrelationContext = {},
+    context: ProviderEventContext = {},
 ): Promise<ServiceResponse<{ isNew: boolean }>> {
+    const providerEventId = sanitizeProviderEventId(context.providerEventId);
+    const provider = sanitizeCorrelationId(context.provider);
+
+    // Durable provider-event dedupe: if this provider event id was already
+    // ingested under a different event_key, treat it as a duplicate delivery.
+    if (providerEventId) {
+        const { data: existing, error: existingError } = await supabase
+            .from('ledger_event_inbox')
+            .select('event_key')
+            .eq('provider_event_id', providerEventId)
+            .maybeSingle();
+
+        if (existingError) {
+            return {
+                success: false,
+                error: `Failed to check provider event id: ${existingError.message}`,
+            };
+        }
+        if (existing && (existing as InboxRecord).event_key !== eventKey) {
+            return { success: true, data: { isNew: false } };
+        }
+    }
+
     const { data, error } = await supabase
         .from('ledger_event_inbox')
         .upsert(
@@ -203,6 +260,8 @@ export async function recordEventInbox(
                 correlation_id: sanitizeCorrelationId(context.correlationId),
                 booking_id: sanitizeCorrelationId(context.bookingId),
                 operation_id: sanitizeCorrelationId(context.operationId),
+                provider_event_id: providerEventId,
+                provider,
             },
             { onConflict: 'event_key', ignoreDuplicates: true },
         )
@@ -278,16 +337,34 @@ export async function loadEventCorrelation(
 export async function markEventProjected(
     eventKey: string,
 ): Promise<ServiceResponse<void>> {
-    const { error } = await supabase
+    // Guarded transition: only a non-terminal inbox row may move to
+    // 'projected'.  Replaying the same event therefore cannot flip a terminal
+    // record twice or overwrite a dead-lettered event.
+    const { data, error } = await supabase
         .from('ledger_event_inbox')
         .update({
             status: 'projected',
             projected_at: new Date().toISOString(),
         })
-        .eq('event_key', eventKey);
+        .eq('event_key', eventKey)
+        .in('status', ['received'])
+        .select('event_key')
+        .maybeSingle();
 
     if (error) {
         return { success: false, error: `Failed to mark event projected: ${error.message}` };
+    }
+
+    if (!data) {
+        // Either already projected (idempotent no-op) or dead-lettered.
+        const statusResult = await isEventProjected(eventKey);
+        if (statusResult.success && statusResult.data) {
+            return { success: true };
+        }
+        return {
+            success: false,
+            error: `Event ${eventKey} is not in a projectable state`,
+        };
     }
 
     return { success: true };
@@ -335,23 +412,68 @@ export async function quarantineEvent(
     eventKey: string,
     reason: string,
     context: CorrelationContext = {},
+    failureClass: ReconciliationFailureClass = 'unknown_event',
 ): Promise<ServiceResponse<void>> {
+    // Never demote an already-projected event into the dead-letter queue.
     const { error } = await supabase
         .from('ledger_event_inbox')
         .update({
             status: 'dead_letter',
             last_error: reason,
+            failure_class: failureClass,
         })
-        .eq('event_key', eventKey);
+        .eq('event_key', eventKey)
+        .neq('status', 'projected');
 
     if (error) {
         return { success: false, error: `Failed to quarantine event: ${error.message}` };
     }
 
+    metrics.reconciliationFailureClass.inc({ failure_class: failureClass });
     console.error(
-        `[LedgerSync] DEAD_LETTER event_key=${eventKey}${formatCorrelationContext(context)} reason="${reason}"`,
+        `[LedgerSync] DEAD_LETTER event_key=${eventKey} failure_class=${failureClass}` +
+            `${formatCorrelationContext(context)} reason="${reason}"`,
     );
     return { success: true };
+}
+
+/**
+ * Record a discrepancy for operator review without settling the booking.
+ *
+ * Used when an event is unmatched or inconsistent (amount/account/booking
+ * mismatch).  The inbox row is moved to `dead_letter` with a classification so
+ * it surfaces in the operator review queue, and the booking is never settled.
+ */
+export async function recordDiscrepancyForReview(
+    eventKey: string,
+    failureClass: ReconciliationFailureClass,
+    reason: string,
+    context: CorrelationContext = {},
+): Promise<ServiceResponse<void>> {
+    return quarantineEvent(eventKey, reason, context, failureClass);
+}
+
+/**
+ * List inbox events awaiting operator review (dead-lettered or classified).
+ */
+export async function listReviewQueue(
+    workerId?: string,
+): Promise<ServiceResponse<InboxRecord[]>> {
+    let query = supabase
+        .from('ledger_event_inbox')
+        .select('*')
+        .eq('status', 'dead_letter')
+        .order('received_at', { ascending: true });
+
+    if (workerId) {
+        query = query.eq('worker_id', workerId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+        return { success: false, error: `Failed to list review queue: ${error.message}` };
+    }
+    return { success: true, data: (data ?? []) as InboxRecord[] };
 }
 
 // ─── Cursor Management ────────────────────────────────────────────────────────
@@ -403,6 +525,31 @@ export async function loadCursor(
     }
 
     return { success: true, data: (data as CursorRecord | null)?.last_value ?? null };
+}
+
+/**
+ * Load the durable checkpoint for a reconciliation worker.
+ *
+ * Returns `null` when the worker has never checkpointed, so the caller starts
+ * from the beginning rather than skipping events.
+ */
+export async function loadCheckpoint(
+    workerKey: string,
+): Promise<ServiceResponse<string | null>> {
+    return loadCursor(workerKey);
+}
+
+/**
+ * Persist the durable checkpoint for a reconciliation worker.
+ *
+ * Checkpoints are only advanced after the corresponding events are durably
+ * recorded, so a restart resumes from the last safe point without gaps.
+ */
+export async function saveCheckpoint(
+    workerKey: string,
+    value: string,
+): Promise<ServiceResponse<void>> {
+    return saveCursor(workerKey, value);
 }
 
 // ─── Lag Measurement ─────────────────────────────────────────────────────────
@@ -654,16 +801,21 @@ export async function processEventOnce(
         correlationId,
         bookingId,
         operationId,
-    }: { eventKey: string; workerId: string } & CorrelationContext,
+        providerEventId,
+        provider,
+    }: { eventKey: string; workerId: string } & ProviderEventContext,
     project: (context: CorrelationContext) => Promise<void>,
     { maxAttempts = 5 }: { maxAttempts?: number } = {},
 ): Promise<ServiceResponse<{ outcome: 'projected' | 'skipped' | 'dead_letter' }>> {
     // 1. Record in inbox — idempotent; duplicate delivery → isNew = false.
-    //    Correlation IDs are persisted so a restart can restore the context.
+    //    Correlation IDs and provider event ids are persisted so a restart can
+    //    restore the context and deduplicate redelivered provider events.
     const inboxResult = await recordEventInbox(eventKey, workerId, {
         correlationId,
         bookingId,
         operationId,
+        providerEventId,
+        provider,
     });
     if (!inboxResult.success) {
         finish('failed');
@@ -712,6 +864,7 @@ export async function processEventOnce(
         return { success: true, data: { outcome: 'projected' } };
     } catch (err) {
         const message = (err as Error).message;
+        const failureClass = classifyReconciliationError(err);
         const failureResult = await recordEventAttemptFailure(eventKey, message);
 
         if (!failureResult.success) {
@@ -719,8 +872,15 @@ export async function processEventOnce(
             return { success: false, error: failureResult.error };
         }
 
-        if (failureResult.data.attempts >= maxAttempts) {
-            await quarantineEvent(eventKey, message, context);
+        metrics.reconciliationRetries.inc({ worker: workerId });
+
+        // Hard mismatches go straight to operator review; transient delays
+        // retry until maxAttempts is exhausted.
+        if (
+            failureClass !== 'transient_delay' ||
+            failureResult.data.attempts >= maxAttempts
+        ) {
+            await quarantineEvent(eventKey, message, context, failureClass);
             return { success: true, data: { outcome: 'dead_letter' } };
         }
 
@@ -734,6 +894,23 @@ export async function processEventOnce(
             error: `Projection failed (attempt ${failureResult.data.attempts})${formatCorrelationContext(context)}: ${message}`,
         };
     }
+}
+
+/**
+ * Classify a projection error into a reconciliation failure class.
+ *
+ * Transient delays (network/timeouts/rate limits) are separated from hard
+ * mismatches so they are retried rather than surfaced as discrepancies.
+ */
+export function classifyReconciliationError(err: unknown): ReconciliationFailureClass {
+    const message = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+    if (/amount|mismatch.*amount|underpaid|overpaid/.test(message)) return 'amount_mismatch';
+    if (/account|wallet|address/.test(message)) return 'account_mismatch';
+    if (/booking|reservation/.test(message)) return 'booking_mismatch';
+    if (/timeout|timed out|network|econn|rate.?limit|temporar|unavailable|503|429/.test(message)) {
+        return 'transient_delay';
+    }
+    return 'unknown_event';
 }
 
 // ─── Payment Reconciliation ───────────────────────────────────────────────────
@@ -1116,4 +1293,53 @@ export async function reconcileDeferredEscrowOperations(
             notes,
         },
     };
+}
+
+/**
+ * Compare an off-chain booking record against the derived payment state and
+ * classify any discrepancy.  Returns `null` when the two agree.
+ *
+ * Never settles a booking: callers must route a non-null classification to
+ * `recordDiscrepancyForReview` so the discrepancy is visible to operators.
+ */
+export function classifyBookingDiscrepancy(
+    booking: { id: string; expected_amount?: string | null; currency?: string | null },
+    events: readonly PaymentLedgerEvent[],
+): ReconciliationFailureClass | null {
+    if (events.length === 0) return 'transient_delay';
+
+    const foreign = events.find((e) => e.booking_id !== booking.id);
+    if (foreign) return 'booking_mismatch';
+
+    if (booking.currency) {
+        const currencyMismatch = events.find(
+            (e) => e.event_type !== 'attempt' && e.currency !== booking.currency,
+        );
+        if (currencyMismatch) return 'amount_mismatch';
+    }
+
+    if (booking.expected_amount) {
+        const captured = deriveCapturedAmount(events);
+        const expected = BigInt(booking.expected_amount);
+        if (captured > 0n && captured !== expected) return 'amount_mismatch';
+    }
+
+    return null;
+}
+
+/**
+ * Emit queue-age and retry metrics for the operator review queue.
+ */
+export function recordReviewQueueMetrics(records: readonly InboxRecord[]): void {
+    const now = Date.now();
+    for (const record of records) {
+        const receivedAt = Date.parse(record.received_at);
+        if (!Number.isNaN(receivedAt)) {
+            const ageSeconds = Math.max(0, Math.floor((now - receivedAt) / 1000));
+            metrics.reconciliationQueueAgeSeconds.set(
+                { worker: record.worker_id },
+                ageSeconds,
+            );
+        }
+    }
 }

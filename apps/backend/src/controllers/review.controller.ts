@@ -21,16 +21,36 @@ import {
   getResponseHistory,
   getModerationQueue,
   getPendingAppeals,
+  editHostResponse,
+  deleteHostResponse,
 } from '../services/review.service.js';
 import {
   getReviewRepairQueue,
   reconcileAllReviews,
   resolveRepairTask,
+  getRatingReconciliationStatus,
 } from '../services/reviewSync.service.js';
 import {
   getReviewOnChainStatus,
   retryOnChainSubmission,
 } from '../services/reviewOnChain.service.js';
+
+const ELIGIBILITY_ERROR_CODES = new Set([
+  'BOOKING_NOT_FOUND',
+  'NOT_A_PARTICIPANT',
+  'BOOKING_NOT_COMPLETED',
+  'REVIEW_WINDOW_CLOSED',
+  'REVIEW_WINDOW_NOT_OPEN',
+  'REVIEW_ALREADY_EXISTS',
+  'INVALID_REVIEW_TARGET',
+  'WRONG_PROPERTY',
+  'SELF_REVIEW_NOT_ALLOWED',
+]);
+
+function isEligibilityError(error?: string): boolean {
+  if (!error) return false;
+  return ELIGIBILITY_ERROR_CODES.has(error);
+}
 
 export async function createReview(req: AuthRequest, res: Response): Promise<void> {
   const { bookingId, targetId, rating, comment, propertyId } = req.body;
@@ -41,12 +61,97 @@ export async function createReview(req: AuthRequest, res: Response): Promise<voi
     return;
   }
 
-  const result = await submitReview(bookingId, reviewerId, targetId, rating, comment, propertyId);
+  if (!bookingId || typeof bookingId !== 'string') {
+    res.status(400).json({ error: 'bookingId is required', code: 'BOOKING_NOT_FOUND' });
+    return;
+  }
+
+  if (!targetId || typeof targetId !== 'string') {
+    res.status(400).json({ error: 'targetId is required', code: 'INVALID_REVIEW_TARGET' });
+    return;
+  }
+
+  if (typeof rating !== 'number' || Number.isNaN(rating) || rating < 1 || rating > 5) {
+    res.status(400).json({ error: 'rating must be a number between 1 and 5' });
+    return;
+  }
+
+  // Eligibility is derived server-side from the booking; any client-supplied
+  // propertyId is only used as a consistency check, never as authority.
+  const eligibility = await getReviewEligibility(bookingId, reviewerId, targetId);
+  if (!eligibility.success) {
+    res.status(400).json({ error: eligibility.error });
+    return;
+  }
+
+  if (!eligibility.data.eligible) {
+    const code = eligibility.data.reasonCode ?? 'NOT_ELIGIBLE';
+    const status = code === 'REVIEW_ALREADY_EXISTS' ? 409 : 403;
+    res.status(status).json({
+      error: eligibility.data.reason ?? 'You are not eligible to review this booking',
+      code,
+      eligibility: eligibility.data,
+    });
+    return;
+  }
+
+  if (propertyId && eligibility.data.propertyId && propertyId !== eligibility.data.propertyId) {
+    res.status(403).json({
+      error: 'Review property does not match the booking property',
+      code: 'WRONG_PROPERTY',
+      eligibility: eligibility.data,
+    });
+    return;
+  }
+
+  const result = await submitReview(
+    bookingId,
+    reviewerId,
+    targetId,
+    rating,
+    comment,
+    eligibility.data.propertyId ?? propertyId,
+  );
   if (!result.success) {
+    if (isEligibilityError(result.error)) {
+      const code = result.error as string;
+      const status = code === 'REVIEW_ALREADY_EXISTS' ? 409 : 403;
+      res.status(status).json({ error: result.error, code });
+      return;
+    }
     res.status(400).json({ error: result.error });
     return;
   }
   res.status(201).json(result.data);
+}
+
+/**
+ * GET /api/v1/reviews/eligibility/:bookingId
+ * Returns whether the authenticated user may review the given booking, and why not.
+ * Ownership-scoped: only booking participants can query eligibility.
+ */
+export async function getBookingReviewEligibility(req: AuthRequest, res: Response): Promise<void> {
+  const reviewerId = req.userId;
+  if (!reviewerId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const bookingId = req.params.bookingId;
+  if (!bookingId) {
+    res.status(400).json({ error: 'bookingId is required' });
+    return;
+  }
+
+  const targetId = typeof req.query.targetId === 'string' ? req.query.targetId : undefined;
+
+  const result = await getReviewEligibilityForBooking(bookingId, reviewerId, targetId);
+  if (!result.success) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+
+  res.json(result.data);
 }
 
 export async function getPropertyReviews(req: Request, res: Response): Promise<void> {
@@ -78,31 +183,101 @@ export async function getUserAverageRating(req: Request, res: Response): Promise
   res.json({ average: result.data });
 }
 
+const MAX_HOST_RESPONSE_LENGTH = 1000;
+
+function classifyHostResponseError(error?: string): number {
+  const message = (error ?? '').toLowerCase();
+  if (
+    message.includes('only the property owner') ||
+    message.includes('only the reviewed host') ||
+    message.includes('not authorized') ||
+    message.includes('forbidden')
+  ) {
+    return 403;
+  }
+  if (
+    message.includes('already exists') ||
+    message.includes('conflict') ||
+    message.includes('cannot be edited') ||
+    message.includes('not editable')
+  ) {
+    return 409;
+  }
+  if (
+    message.includes('edit') ||
+    message.includes('removed') ||
+    message.includes('moderation') ||
+    message.includes('deleted') ||
+    message.includes('lifecycle')
+  ) {
+    return 422;
+  }
+  return 400;
+}
+
+function validateHostResponseContent(raw: unknown): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { ok: false, error: 'response is required' };
+  }
+  const value = raw.trim();
+  if (value.length > MAX_HOST_RESPONSE_LENGTH) {
+    return { ok: false, error: `Response must be at most ${MAX_HOST_RESPONSE_LENGTH} characters` };
+  }
+  return { ok: true, value };
+}
+
 export async function respondToReview(req: AuthRequest, res: Response): Promise<void> {
   const hostId = req.userId;
   if (!hostId) {
     res.status(401).json({ error: 'Unauthorized' });
     return;
   }
-  const { response } = req.body;
-  if (!response || typeof response !== 'string' || !response.trim()) {
-    res.status(400).json({ error: 'response is required' });
+  const validated = validateHostResponseContent(req.body?.response);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
     return;
   }
-  if (response.trim().length > 1000) {
-    res.status(400).json({ error: 'Response must be at most 1000 characters' });
-    return;
-  }
-  const result = await addHostResponse(req.params.id, hostId, response.trim());
+  const result = await addHostResponse(req.params.id, hostId, validated.value);
   if (!result.success) {
-    const isOwnershipError =
-      result.error === 'Only the property owner can respond to this review' ||
-      result.error === 'Only the reviewed host can respond';
-    const isEditWindowError = result.error?.includes('edit') || result.error?.includes('removed');
-    res.status(isOwnershipError ? 403 : isEditWindowError ? 422 : 400).json({ error: result.error });
+    res.status(classifyHostResponseError(result.error)).json({ error: result.error });
     return;
   }
   res.json(result.data);
+}
+
+/** PATCH /api/reviews/:id/response — host: edit an existing response (owner only) */
+export async function editReviewResponse(req: AuthRequest, res: Response): Promise<void> {
+  const hostId = req.userId;
+  if (!hostId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  const validated = validateHostResponseContent(req.body?.response);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const result = await editHostResponse(req.params.id, hostId, validated.value);
+  if (!result.success) {
+    res.status(classifyHostResponseError(result.error)).json({ error: result.error });
+    return;
+  }
+  res.json(result.data);
+}
+
+/** DELETE /api/reviews/:id/response — host: delete a response (owner only) */
+export async function deleteReviewResponse(req: AuthRequest, res: Response): Promise<void> {
+  const hostId = req.userId;
+  if (!hostId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  const result = await deleteHostResponse(req.params.id, hostId);
+  if (!result.success) {
+    res.status(classifyHostResponseError(result.error)).json({ error: result.error });
+    return;
+  }
+  res.json(result.data ?? { message: 'Host response deleted' });
 }
 
 /** GET /api/reviews/:id/response/history — admin: full edit history for a response */
@@ -137,7 +312,7 @@ export async function moderateHostResponseHandler(req: AuthRequest, res: Respons
   );
 
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    res.status(classifyHostResponseError(result.error)).json({ error: result.error });
     return;
   }
   res.json(result.data);
@@ -380,6 +555,19 @@ export async function getRepairQueueHandler(req: AuthRequest, res: Response): Pr
  */
 export async function reconcileReviewsHandler(_req: AuthRequest, res: Response): Promise<void> {
   const result = await reconcileAllReviews();
+  if (!result.success) {
+    res.status(500).json({ error: result.error });
+    return;
+  }
+  res.json(result.data);
+}
+
+/**
+ * GET /api/v1/reviews/sync/rating-status
+ * Read the current rating reconciliation status/checkpoint.  Admin-only.
+ */
+export async function getRatingReconciliationStatusHandler(_req: AuthRequest, res: Response): Promise<void> {
+  const result = await getRatingReconciliationStatus();
   if (!result.success) {
     res.status(500).json({ error: result.error });
     return;

@@ -152,8 +152,18 @@ export function sanitizeLongText(input: unknown, maxLength = 10_000): string {
 }
 
 /**
- * Sanitize a host response or message (medium length, ~2000 chars).
+ * Sanitize a host response or message.
+ *
+ * Policy: host responses are limited to 1 000 characters by default.
+ * HTML tags and dangerous protocols are stripped, whitespace is normalised,
+ * and empty/whitespace-only input yields an empty string so callers can
+ * reject empty responses consistently.
  */
-export function sanitizeResponse(input: unknown, maxLength = 2_000): string {
-  return sanitizeText(input, { maxLength });
+export function sanitizeResponse(input: unknown, maxLength = 1_000): string {
+  if (input === null || input === undefined) return '';
+  if (typeof input !== 'string') return '';
+
+  const clean = sanitizeText(input, { maxLength });
+  // Treat whitespace-only content (including after tag stripping) as empty
+  return clean.trim().length === 0 ? '' : clean;
 }

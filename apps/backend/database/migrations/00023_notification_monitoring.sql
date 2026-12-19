@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS notification_delivery_log (
   -- Outcome
   status              TEXT        NOT NULL DEFAULT 'queued'
                         CHECK (status IN ('queued','sent','delivered','failed',
-                                          'suppressed','skipped')),
+                                          'suppressed','skipped','dead_letter')),
   attempt_count       INTEGER     NOT NULL DEFAULT 0,
   last_error          TEXT,
   next_retry_at       TIMESTAMPTZ,
@@ -46,6 +46,17 @@ CREATE TABLE IF NOT EXISTS notification_delivery_log (
                           'provider_unavailable','rate_limited','invalid_token',
                           'suppressed','timeout','unknown'
                         )),
+
+  -- Retry / dead-letter metadata
+  -- error_class distinguishes retryable transient errors from terminal ones.
+  error_class         TEXT
+                        CHECK (error_class IN ('retryable','terminal')),
+  -- Idempotency key: prevents duplicate delivery attempts for the same
+  -- notification/channel when a worker crashes and re-enqueues.
+  deduplication_key   TEXT,
+  -- When the row was moved to dead_letter (for aged dead-letter alerting).
+  dead_lettered_at    TIMESTAMPTZ,
+=======
 
   created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -60,6 +71,21 @@ CREATE INDEX IF NOT EXISTS idx_ndl_channel_type    ON notification_delivery_log 
 CREATE INDEX IF NOT EXISTS idx_ndl_enqueued_at     ON notification_delivery_log (enqueued_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ndl_next_retry      ON notification_delivery_log (next_retry_at)
   WHERE next_retry_at IS NOT NULL AND status = 'queued';
+
+-- Idempotent enqueue: at most one delivery record per deduplication key.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ndl_deduplication_key
+  ON notification_delivery_log (deduplication_key)
+  WHERE deduplication_key IS NOT NULL;
+
+-- Aged dead-letter queries for operator alerting.
+CREATE INDEX IF NOT EXISTS idx_ndl_dead_letter_aged
+  ON notification_delivery_log (dead_lettered_at)
+  WHERE status = 'dead_letter';
+
+-- Retry lag monitoring: queued rows whose next_retry_at is due.
+CREATE INDEX IF NOT EXISTS idx_ndl_retry_lag
+  ON notification_delivery_log (next_retry_at)
+  WHERE status = 'queued' AND next_retry_at IS NOT NULL;
 
 CREATE OR REPLACE FUNCTION set_ndl_updated_at()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$

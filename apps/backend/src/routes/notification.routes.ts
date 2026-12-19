@@ -35,13 +35,13 @@ router.get('/', authenticate, validatePagination, listNotifications);
 // GET /api/v1/notifications/cursor  (cursor pagination; ?category=, ?unread=true, ?limit=)
 router.get('/cursor', authenticate, listNotificationsCursorHandler);
 
-// GET /api/v1/notifications/unread-count
+// GET /api/v1/notifications/unread-count  (supports ?category= for filtered totals)
 router.get('/unread-count', authenticate, unreadCountHandler);
 
-// POST /api/v1/notifications/bulk-read
+// POST /api/v1/notifications/bulk-read  (ownership-scoped, idempotent)
 router.post('/bulk-read', authenticate, validateBody(bulkMarkAsReadSchema), bulkReadNotifications);
 
-// PATCH /api/v1/notifications/read-all
+// PATCH /api/v1/notifications/read-all  (ownership-scoped, idempotent; ?category= optional)
 router.patch('/read-all', authenticate, readAllNotifications);
 
 // DELETE /api/v1/notifications/clear-all
@@ -54,9 +54,13 @@ router.get('/preferences', authenticate, getNotificationPreferences);
 router.patch('/preferences', authenticate, updateNotificationPreferences);
 
 // GET  /api/v1/notifications/manage-preferences?token=...  (token-based, no login)
+// Non-destructive confirmation view only. Email clients that prefetch links
+// will hit this route, so it must never mutate preferences.
 router.get('/manage-preferences', getPreferencesByToken);
 
 // PATCH /api/v1/notifications/manage-preferences?token=...  (token-based, no login)
+// Explicit confirmation step required for preference changes; the token is
+// scoped to preference updates only and cannot touch account/booking/payment data.
 router.patch('/manage-preferences', updatePreferencesByToken);
 
 // POST /api/v1/notifications/push/subscribe

@@ -145,9 +145,78 @@ export interface Payment {
   version: number;
   /** SHA-256 of the last event payload that triggered a transition. */
   last_event_hash: string | null;
+  /** Verified ledger sequence of the sealed settlement event, if known. */
+  settlement_ledger: number | null;
+  /** ISO-8601 timestamp of when the payment reached a verified terminal state. */
+  completed_at: string | null;
+  /** Total amount refunded against this payment, in stroops (verified). */
+  refunded_amount_stroops: bigint;
   created_at: string;
   updated_at: string;
   metadata: Record<string, unknown> | null;
+}
+
+/**
+ * Verified ledger totals for a payment, derived from immutable ledger events
+ * and verified settlement evidence. Used by receipt generation so receipts
+ * always match the ledger rather than mutable payment rows.
+ */
+export interface VerifiedLedgerTotals {
+  paymentId: string;
+  bookingId: string;
+  currency: 'USDC';
+  /** Gross amount captured (verified settled amount), in stroops. */
+  capturedStroops: bigint;
+  /** Total verified refunded amount, in stroops. */
+  refundedStroops: bigint;
+  /** Net amount retained after verified refunds, in stroops. */
+  netStroops: bigint;
+  /** True only when the payment is in a verified terminal state. */
+  settled: boolean;
+  /** Terminal status backing the totals (confirmed/refunded/failed). */
+  terminalStatus: PaymentStatus | null;
+  /** Stellar transaction hash of the verified settlement, if any. */
+  txHash: string | null;
+  /** Ledger sequence of the verified settlement, if any. */
+  ledger: number | null;
+  /** ISO-8601 timestamp of verified completion, if any. */
+  completedAt: string | null;
+}
+
+/**
+ * Refund lifecycle status. A policy decision alone is never reported as a
+ * completed refund — only verified provider state may mark `completed`.
+ */
+export type RefundStatus =
+  | 'requested'
+  | 'policy_calculated'
+  | 'submitted'
+  | 'pending'
+  | 'partial'
+  | 'completed'
+  | 'failed'
+  | 'under_review';
+
+export interface RefundRecord {
+  id: string;
+  payment_id: string;
+  booking_id: string;
+  /** Requested refund amount in stroops (integer minor units). */
+  requested_amount_stroops: bigint;
+  /** Policy-calculated refund amount in stroops. */
+  calculated_amount_stroops: bigint | null;
+  /** Final verified refunded amount in stroops (null until provider confirms). */
+  final_amount_stroops: bigint | null;
+  /** Booking policy version the calculation was based on. */
+  policy_version: string | null;
+  /** Provider transaction reference for the refund, once known. */
+  provider_tx_ref: string | null;
+  status: RefundStatus;
+  /** Idempotency key so repeated refund requests cannot double-refund. */
+  idempotency_key: string;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface CreatePaymentIntentParams {
@@ -1268,6 +1337,10 @@ export async function transitionPaymentStatus(
     updated_at: new Date().toISOString(),
   };
   if (txHash !== undefined) updatePayload.stellar_tx_hash = txHash;
+  if (evidence && isTerminalStatus(targetStatus)) {
+    updatePayload.settlement_ledger = evidence.ledger;
+    updatePayload.completed_at = new Date().toISOString();
+  }
   if (quarantineReason) {
     // Store quarantine reason in metadata for manual review
     updatePayload.metadata = {
@@ -1298,18 +1371,31 @@ export async function transitionPaymentStatus(
     operation: 'transition',
   });
 
-  const { data, error } = await supabase
+  // ── Transaction-safe terminal transition ──────────────────────────────────
+  // Terminal states are guarded so a replay can never apply a terminal
+  // transition twice, even under concurrent workers. The conditional update
+  // only matches when the row is still at the version we read AND (for
+  // terminal targets) not already in that terminal state.
+  let query = supabase
     .from('payments')
     .update(updatePayload)
     .eq('id', paymentId)
-    .eq('version', payment.version) // optimistic concurrency guard
-    .select()
-    .single();
+    .eq('version', payment.version); // optimistic concurrency guard
+  if (isTerminalStatus(targetStatus)) {
+    query = query.neq('status', targetStatus);
+  }
+  const { data, error } = await query.select().single();
 
   stopTimer();
 
   if (error || !data) {
-    // Version conflict — another process transitioned first
+    // Version conflict or terminal-state guard tripped — another process
+    // transitioned first. Re-read: if the payment already reached the same
+    // terminal state, treat as an idempotent replay rather than an error.
+    const current = await getPaymentStatus(paymentId);
+    if (current && isTerminalStatus(targetStatus) && current.status === targetStatus) {
+      return { success: true, data: { payment: current, replayed: true } };
+    }
     return {
       success: false,
       error: `Concurrent payment transition conflict for ${paymentId}: ${error?.message ?? 'version mismatch'}`,
@@ -1423,6 +1509,238 @@ export async function getPaymentByBookingId(bookingId: string): Promise<Payment 
 }
 
 /**
+ * Return verified ledger totals for a payment, derived from the immutable
+ * event ledger and verified settlement evidence. Receipt generation must use
+ * these totals rather than mutable payment fields so receipts always match
+ * the ledger.
+ */
+export async function getVerifiedLedgerTotals(
+  paymentId: string,
+): Promise<ServiceResponse<VerifiedLedgerTotals>> {
+  const payment = await getPaymentStatus(paymentId);
+  if (!payment) {
+    return { success: false, error: 'Payment not found' };
+  }
+
+  const { data: events } = await supabase
+    .from('payment_events')
+    .select()
+    .eq('payment_id', paymentId)
+    .order('created_at', { ascending: true });
+
+  const ledgerEvents: PaymentEvent[] = (events ?? []).map(rowToPaymentEvent);
+
+  // Captured amount is only counted once a verified terminal settlement exists.
+  const chainEvidence = (payment.metadata?.chain_evidence ?? null) as
+    | { tx_hash?: string; ledger?: number; amount_stroops?: string; status?: string }
+    | null;
+
+  const settled = isTerminalStatus(payment.status) && chainEvidence != null;
+  const capturedStroops = settled
+    ? BigInt(chainEvidence?.amount_stroops ?? payment.amount_stroops.toString())
+    : 0n;
+
+  // Verified refunds: sum of completed refund records for this payment.
+  const { data: refunds } = await supabase
+    .from('payment_refunds')
+    .select()
+    .eq('payment_id', paymentId)
+    .eq('status', 'completed');
+
+  const refundedStroops = (refunds ?? []).reduce(
+    (sum: bigint, row: { final_amount_stroops?: string | null }) =>
+      sum + BigInt(row.final_amount_stroops ?? '0'),
+    0n,
+  );
+
+  const netStroops = capturedStroops > refundedStroops ? capturedStroops - refundedStroops : 0n;
+
+  return {
+    success: true,
+    data: {
+      paymentId: payment.id,
+      bookingId: payment.booking_id,
+      currency: payment.currency,
+      capturedStroops,
+      refundedStroops,
+      netStroops,
+      settled,
+      terminalStatus: isTerminalStatus(payment.status) ? payment.status : null,
+      txHash: chainEvidence?.tx_hash ?? payment.stellar_tx_hash ?? null,
+      ledger: chainEvidence?.ledger ?? payment.settlement_ledger ?? null,
+      completedAt: payment.completed_at ?? null,
+    },
+  };
+}
+
+/**
+ * Returns true when a payment is eligible for receipt generation: it must be
+ * in a verified terminal state backed by settlement evidence.
+ */
+export async function isReceiptEligible(paymentId: string): Promise<boolean> {
+  const totals = await getVerifiedLedgerTotals(paymentId);
+  if (!totals.success || !totals.data) return false;
+  return totals.data.settled && totals.data.capturedStroops > 0n;
+}
+
+/**
+ * Compute the remaining refundable balance for a payment, in stroops.
+ * Refunds can never exceed captured funds minus already-verified refunds.
+ */
+export async function getRemainingRefundableStroops(
+  paymentId: string,
+): Promise<ServiceResponse<{ remainingStroops: bigint; capturedStroops: bigint; refundedStroops: bigint }>> {
+  const totals = await getVerifiedLedgerTotals(paymentId);
+  if (!totals.success || !totals.data) {
+    return { success: false, error: totals.error ?? 'Payment not found' };
+  }
+  const { capturedStroops, refundedStroops } = totals.data;
+  const remainingStroops = capturedStroops > refundedStroops ? capturedStroops - refundedStroops : 0n;
+  return { success: true, data: { remainingStroops, capturedStroops, refundedStroops } };
+}
+
+/**
+ * Create a refund request record linked to the payment and booking policy
+ * version. The refund amount is validated against the remaining refundable
+ * balance so repeated requests can never exceed captured funds.
+ *
+ * A policy decision alone never marks the refund completed — status starts at
+ * `requested` and only verified provider state may advance it to `completed`.
+ */
+export async function createRefundRequest(params: {
+  paymentId: string;
+  requestedAmountStroops: bigint;
+  calculatedAmountStroops?: bigint | null;
+  policyVersion?: string | null;
+  idempotencyKey?: string;
+}): Promise<ServiceResponse<RefundRecord>> {
+  const payment = await getPaymentStatus(params.paymentId);
+  if (!payment) {
+    return { success: false, error: 'Payment not found' };
+  }
+  if (params.requestedAmountStroops <= 0n) {
+    return { success: false, error: 'Refund amount must be positive' };
+  }
+
+  const idempotencyKey =
+    params.idempotencyKey ?? `refund:${params.paymentId}:${params.requestedAmountStroops.toString()}`;
+
+  // Idempotent replay: same key returns the existing refund record.
+  const { data: existing } = await supabase
+    .from('payment_refunds')
+    .select()
+    .eq('idempotency_key', idempotencyKey)
+    .maybeSingle();
+  if (existing) {
+    return { success: true, data: rowToRefundRecord(existing) };
+  }
+
+  const remaining = await getRemainingRefundableStroops(params.paymentId);
+  if (!remaining.success || !remaining.data) {
+    return { success: false, error: remaining.error ?? 'Unable to compute refundable balance' };
+  }
+  if (params.requestedAmountStroops > remaining.data.remainingStroops) {
+    return {
+      success: false,
+      error:
+        `Refund amount ${params.requestedAmountStroops.toString()} exceeds remaining ` +
+        `refundable balance ${remaining.data.remainingStroops.toString()}`,
+    };
+  }
+
+  const { data, error } = await supabase
+    .from('payment_refunds')
+    .insert({
+      payment_id: params.paymentId,
+      booking_id: payment.booking_id,
+      requested_amount_stroops: params.requestedAmountStroops.toString(),
+      calculated_amount_stroops: params.calculatedAmountStroops?.toString() ?? null,
+      final_amount_stroops: null,
+      policy_version: params.policyVersion ?? null,
+      provider_tx_ref: null,
+      status: 'requested',
+      idempotency_key: idempotencyKey,
+      last_error: null,
+    })
+    .select()
+    .single();
+
+  if (error || !data) {
+    return { success: false, error: `Failed to create refund request: ${error?.message ?? 'unknown error'}` };
+  }
+
+  return { success: true, data: rowToRefundRecord(data) };
+}
+
+/**
+ * Update a refund record from verified provider state. Only verified provider
+ * outcomes may move a refund to `completed` or `partial`; failures remain
+ * actionable for operations.
+ */
+export async function updateRefundFromProvider(params: {
+  refundId: string;
+  status: RefundStatus;
+  finalAmountStroops?: bigint | null;
+  providerTxRef?: string | null;
+  lastError?: string | null;
+}): Promise<ServiceResponse<RefundRecord>> {
+  const { data: existing } = await supabase
+    .from('payment_refunds')
+    .select()
+    .single()
+    .eq('id', params.refundId);
+  if (!existing) {
+    return { success: false, error: 'Refund record not found' };
+  }
+
+  const update: Record<string, unknown> = {
+    status: params.status,
+    updated_at: new Date().toISOString(),
+  };
+  if (params.finalAmountStroops !== undefined) {
+    update.final_amount_stroops = params.finalAmountStroops?.toString() ?? null;
+  }
+  if (params.providerTxRef !== undefined) {
+    update.provider_tx_ref = params.providerTxRef;
+  }
+  if (params.lastError !== undefined) {
+    update.last_error = params.lastError;
+  }
+
+  const { data, error } = await supabase
+    .from('payment_refunds')
+    .update(update)
+    .eq('id', params.refundId)
+    .select()
+    .single();
+
+  if (error || !data) {
+    return { success: false, error: `Failed to update refund: ${error?.message ?? 'unknown error'}` };
+  }
+
+  const record = rowToRefundRecord(data);
+
+  // When a refund completes, reflect the verified refunded total on the
+  // payment record so ledger totals stay consistent.
+  if (record.status === 'completed' && record.final_amount_stroops != null) {
+    const payment = await getPaymentStatus(record.payment_id);
+    if (payment) {
+      await supabase
+        .from('payments')
+        .update({
+          refunded_amount_stroops: (
+            payment.refunded_amount_stroops + record.final_amount_stroops
+          ).toString(),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', payment.id);
+    }
+  }
+
+  return { success: true, data: record };
+}
+
+/**
  * Reconcile a payment against an externally reported amount.
  *
  * Comparison is performed exclusively on integer minor units (USDC stroops)
@@ -1531,6 +1849,27 @@ function rowToPaymentEvent(row: any): PaymentEvent {
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: raw Supabase row
+function rowToRefundRecord(row: any): RefundRecord {
+  return {
+    id:                          row.id,
+    payment_id:                  row.payment_id,
+    booking_id:                  row.booking_id,
+    requested_amount_stroops:    BigInt(row.requested_amount_stroops ?? 0),
+    calculated_amount_stroops:
+      row.calculated_amount_stroops != null ? BigInt(row.calculated_amount_stroops) : null,
+    final_amount_stroops:
+      row.final_amount_stroops != null ? BigInt(row.final_amount_stroops) : null,
+    policy_version:              row.policy_version ?? null,
+    provider_tx_ref:             row.provider_tx_ref ?? null,
+    status:                      row.status as RefundStatus,
+    idempotency_key:             row.idempotency_key,
+    last_error:                  row.last_error ?? null,
+    created_at:                  row.created_at,
+    updated_at:                  row.updated_at,
+  };
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: raw Supabase row
 function rowToPayment(row: any): Payment {
   return {
     id:               row.id,
@@ -1554,6 +1893,9 @@ function rowToPayment(row: any): Payment {
     status:           row.status as PaymentStatus,
     version:          row.version ?? 1,
     last_event_hash:  row.last_event_hash ?? null,
+    settlement_ledger: row.settlement_ledger ?? null,
+    completed_at:     row.completed_at ?? null,
+    refunded_amount_stroops: BigInt(row.refunded_amount_stroops ?? 0),
     created_at:       row.created_at,
     updated_at:       row.updated_at,
     metadata:         row.metadata ?? null,
