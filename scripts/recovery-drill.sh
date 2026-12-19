@@ -173,6 +173,69 @@ validate_env_for_phase() {
   esac
 }
 
+# Preflight: name every missing required env var (and any missing CLI tools)
+# before any phase starts, so a failed drill is diagnosed immediately instead
+# of surfacing as a confusing mid-phase abort.
+preflight_check() {
+  local required=()
+  case "$PHASE" in
+    db-restore)
+      required=(PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD VERIFY_DB_HOST VERIFY_DB_USER VERIFY_DB_PASSWORD) ;;
+    cache-rebuild)
+      required=(STAGING_API_URL) ;;
+    sync-resume)
+      required=(STAGING_API_URL ADMIN_JWT PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD) ;;
+    core-reads)
+      required=(STAGING_API_URL ADMIN_JWT) ;;
+    booking-lookup)
+      required=(STAGING_API_URL ADMIN_JWT PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD) ;;
+    reconciliation)
+      required=(STAGING_API_URL ADMIN_JWT PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD) ;;
+    report)
+      required=(STAGING_API_URL ADMIN_JWT) ;;
+    all)
+      required=(STAGING_API_URL ADMIN_JWT PROD_DB_HOST PROD_DB_USER PROD_DB_PASSWORD VERIFY_DB_HOST VERIFY_DB_USER VERIFY_DB_PASSWORD) ;;
+  esac
+
+  local missing=() var
+  for var in "${required[@]}"; do
+    [ -z "${!var:-}" ] && missing+=("$var")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    err "Preflight FAILED — missing required environment variables: ${missing[*]}"
+    err "Set these before running phase '${PHASE}' (see docs/RECOVERY_RUNBOOK.md §6)."
+    exit 1
+  fi
+
+  # cache-rebuild also needs a Redis target (REDIS_URL or REDIS_HOST).
+  if [ "$PHASE" = "cache-rebuild" ] || [ "$PHASE" = "all" ]; then
+    if [ -z "${REDIS_URL:-}" ] && [ -z "${REDIS_HOST:-}" ]; then
+      err "Preflight FAILED — missing required environment variable: REDIS_URL (or REDIS_HOST)"
+      exit 1
+    fi
+  fi
+
+  # Required CLI tools.
+  local tools=() tool
+  case "$PHASE" in
+    db-restore) tools=(pg_dump pg_restore psql) ;;
+    cache-rebuild) tools=(redis-cli curl jq) ;;
+    sync-resume|core-reads|booking-lookup|reconciliation) tools=(curl jq psql) ;;
+    report) tools=(curl jq) ;;
+    all) tools=(pg_dump pg_restore psql redis-cli curl jq) ;;
+  esac
+  local missing_tools=()
+  for tool in "${tools[@]}"; do
+    command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+  done
+  if [ "${#missing_tools[@]}" -gt 0 ]; then
+    err "Preflight FAILED — missing required tools: ${missing_tools[*]}"
+    exit 1
+  fi
+  log "Preflight OK — all required env vars and tools present for phase '${PHASE}'."
+}
+
+preflight_check
 validate_env_for_phase
 
 REDIS_HOST="${REDIS_HOST:-$(echo "${REDIS_URL:-}" | sed -E 's#redis://([^:@/]+).*#\1#' 2>/dev/null || true)}"
@@ -210,15 +273,23 @@ write_report() {
   json+="},"
   json+="\"phases\":{"
   local first=1
-  for step in "${!RESULTS[@]}"; do
+  # Sort keys for deterministic reports (associative array order is random).
+  local sorted_steps
+  sorted_steps=$(printf '%s\n' "${!RESULTS[@]}" | sort)
+  while IFS= read -r step; do
+    [ -z "$step" ] && continue
     [ $first -eq 1 ] && first=0 || json+=","
     # escape notes and remediation
     tmp="${NOTES[$step]:-}"
+    tmp="${tmp//\\/\\\\}"
     tmp="${tmp//\"/\\\"}"
+    tmp="${tmp//$'\n'/\\n}"
     rem="${REMEDIATION[$step]:-}"
+    rem="${rem//\\/\\\\}"
     rem="${rem//\"/\\\"}"
+    rem="${rem//$'\n'/\\n}"
     json+="\"$step\":{\"result\":\"${RESULTS[$step]}\",\"note\":\"$tmp\",\"remediation\":\"$rem\"}"
-  done
+  done <<< "$sorted_steps"
   json+="}"
   # Determine overall
   for step in "${!RESULTS[@]}"; do
@@ -323,7 +394,9 @@ phase_db_restore() {
 
   # Validate extensions (informational — a missing extension is a warning, not
   # a drill failure, since pg_restore may legitimately skip unused ones).
-  local exts=("uuid-ossp" "pgcrypto" "pgtrgm")
+  # Note: the trigram extension is named "pg_trgm" (not "pgtrgm"); checking the
+  # wrong name produced a spurious MISSING warning in every drill run.
+  local exts=("uuid-ossp" "pgcrypto" "pg_trgm")
   for e in "${exts[@]}"; do
     local c
     c=$(psql -h "$VERIFY_DB_HOST" -U "$VERIFY_DB_USER" -d "$verify_db" \
@@ -331,21 +404,36 @@ phase_db_restore() {
     if [ "${c:-0}" -gt 0 ]; then log "  extension $e: present"; else warn "  extension $e: MISSING"; fi
   done
 
-  # Validate RLS policies
-  local policy_count
+  # Validate RLS policies. A restored schema with zero RLS policies on public
+  # means tenant isolation was lost in the restore — that is a drill failure,
+  # not just an informational log line.
+  local policy_count rls_ok=1
   policy_count=$(psql -h "$VERIFY_DB_HOST" -U "$VERIFY_DB_USER" -d "$verify_db" \
-    -t -A -c "SELECT COUNT(*) FROM pg_policies WHERE schemaname='public';" 2>>"$LOG_FILE" || echo 0)
-  log "  RLS policies on public: $policy_count"
+    -t -A -c "SELECT COUNT(*) FROM pg_policies WHERE schemaname='public';" 2>>"$LOG_FILE" || echo "ERR")
+  if [[ "$policy_count" =~ ^[0-9]+$ ]]; then
+    log "  RLS policies on public: $policy_count"
+    if [ "$policy_count" -lt 1 ]; then
+      err "  RLS validation failed: no policies restored on public schema"
+      rls_ok=0
+    fi
+  else
+    err "  RLS validation failed: could not query pg_policies ('$policy_count')"
+    rls_ok=0
+  fi
+=======
 
   # Validate migration compatibility: the restored schema's applied
   # migrations must match the migration files shipped in the repo. A missing
   # migration means the backup predates a required schema change.
+  #
+  # NOTE: a missing schema_migrations table is only a warning (some backups
+  # legitimately predate the table); it must not fail the drill on its own.
   local mig_ok=1 mig_applied mig_expected
   mig_applied=$(psql -h "$VERIFY_DB_HOST" -U "$VERIFY_DB_USER" -d "$verify_db" \
     -t -A -c "SELECT COUNT(*) FROM schema_migrations;" 2>>"$LOG_FILE" || echo "ERR")
-  if [[ "$mig_applied" == "ERR" ]]; then
+  if [[ "$mig_applied" == "ERR" ]] || ! [[ "$mig_applied" =~ ^[0-9]+$ ]]; then
     warn "  schema_migrations table not found — cannot verify migration compatibility"
-    mig_ok=0
+    mig_applied="unknown"
   else
     if [ -d "apps/backend/migrations" ]; then
       mig_expected=$(find apps/backend/migrations -maxdepth 1 -name '*.sql' | wc -l | tr -d ' ')
@@ -391,14 +479,18 @@ phase_db_restore() {
   rm -f "$backup_file"
 
   if [ "${RESULTS[db_restore]:-pass}" != "fail" ] && [ "$rto" -le "$RTO_DB" ] \
-     && [ "$mig_ok" -eq 1 ] && [ "$integrity_fail" -eq 0 ]; then
+     && [ "$mig_ok" -eq 1 ] && [ "$integrity_fail" -eq 0 ] && [ "$rls_ok" -eq 1 ]; then
     RESULTS["db_restore"]="pass"
     NOTES["db_restore"]="rto=${rto}s backup_size=${size} policies=${policy_count} migrations=${mig_applied} rpo_age=${age_s}s"
   else
     RESULTS["db_restore"]="fail"
-    if [ "$rto" -gt "$RTO_DB" ]; then
-      NOTES["db_restore"]="rto=${rto}s exceeds ${RTO_DB}s"
-    fi
+    local reasons=""
+    [ "$rto" -gt "$RTO_DB" ] && reasons+="rto=${rto}s exceeds ${RTO_DB}s; "
+    [ "$mig_ok" -ne 1 ] && reasons+="restored schema behind repo migrations; "
+    [ "$integrity_fail" -ne 0 ] && reasons+="integrity checks failed; "
+    [ -z "$reasons" ] && reasons="${NOTES[db_restore]:-unknown failure}"
+    NOTES["db_restore"]="${reasons}rto=${rto}s migrations=${mig_applied} rpo_age=${age_s}s"
+    REMEDIATION["db_restore"]="Restore failed validation — inspect db_restore log lines and re-run pg_restore"
   fi
   log "Phase db_restore: ${RESULTS[db_restore]}"
 }
@@ -483,7 +575,11 @@ phase_cache_rebuild() {
     NOTES["cache_rebuild"]="rto=${rto}s hit_rate=${hit_rate}% attempts=${attempts}"
   else
     RESULTS["cache_rebuild"]="fail"
-    NOTES["cache_rebuild"]="rto=${rto}s hit_rate=${hit_rate}% attempts=${attempts} (target rto<=${RTO_CACHE}s hit>50%)"
+    local cr_reason=""
+    [ "$rto" -gt "$RTO_CACHE" ] && cr_reason+="rto=${rto}s exceeds ${RTO_CACHE}s; "
+    [ "$hit_ok" -ne 1 ] && cr_reason+="hit_rate=${hit_rate}% <= 50%; "
+    NOTES["cache_rebuild"]="${cr_reason}rto=${rto}s hit_rate=${hit_rate}% attempts=${attempts} (target rto<=${RTO_CACHE}s hit>50%)"
+    REMEDIATION["cache_rebuild"]="Cache rebuild missed target — check Redis connectivity and warm-up endpoints"
   fi
   log "Phase cache_rebuild: ${RESULTS[cache_rebuild]}"
 }
@@ -547,7 +643,12 @@ phase_sync_resume() {
     NOTES["sync_resume"]="rto=${rto}s age=${age}s sync_props=$sync_props_code sync_book=$sync_book_code"
   else
     RESULTS["sync_resume"]="fail"
-    NOTES["sync_resume"]="rto=${rto}s converged=$converged sync_props=$sync_props_code sync_book=$sync_book_code (if 404: sync.routes.ts not mounted at /api/v1/sync — see §7.2)"
+    local sr_reason=""
+    [ "$converged" -ne 1 ] && sr_reason+="sync did not converge (age=${age}s); "
+    [ "$rto" -gt "$RTO_SYNC" ] && sr_reason+="rto=${rto}s exceeds ${RTO_SYNC}s; "
+    { [ "$sync_props_code" != "200" ] && [ "$sync_props_code" != "202" ]; } && sr_reason+="sync_props=$sync_props_code; "
+    { [ "$sync_book_code" != "200" ] && [ "$sync_book_code" != "202" ]; } && sr_reason+="sync_book=$sync_book_code; "
+    NOTES["sync_resume"]="${sr_reason}rto=${rto}s converged=$converged sync_props=$sync_props_code sync_book=$sync_book_code (if 404: sync.routes.ts not mounted at /api/v1/sync — see §7.2)"
     REMEDIATION["sync_resume"]="Sync did not converge within RTO — check sync worker health and RPC availability"
   fi
   log "Phase sync_resume: ${RESULTS[sync_resume]}"
@@ -596,7 +697,7 @@ phase_core_reads() {
     NOTES["core_reads"]="max_latency=${max_lat}ms"
   else
     RESULTS["core_reads"]="fail"
-    NOTES["core_reads"]="failures=$failures max_latency=${max_lat}ms"
+    NOTES["core_reads"]="failures=$failures max_latency=${max_lat}ms (target 200, <=${LATENCY_P99_MS}ms)"
     REMEDIATION["core_reads"]="Core read path degraded — check API/DB health and p99 latency"
   fi
   log "Phase core_reads: ${RESULTS[core_reads]}"
@@ -695,7 +796,11 @@ phase_booking_lookup() {
     NOTES["booking_lookup"]="agree=$agree/$total rto=${rto}s"
   else
     RESULTS["booking_lookup"]="fail"
-    NOTES["booking_lookup"]="agree=$agree/$total disagree=$disagree rto=${rto}s"
+    local bl_reason=""
+    [ "$total" -lt 1 ] && bl_reason+="no bookings sampled; "
+    [ "$agree" -ne "$total" ] && bl_reason+="disagree=$disagree; "
+    [ "$rto" -gt "$RTO_BOOKING_LOOKUP" ] && bl_reason+="rto=${rto}s exceeds ${RTO_BOOKING_LOOKUP}s; "
+    NOTES["booking_lookup"]="${bl_reason}agree=$agree/$total disagree=$disagree rto=${rto}s"
     REMEDIATION["booking_lookup"]="Booking lookups disagree across DB/API/chain — inspect flagged booking ids"
   fi
   log "Phase booking_lookup: ${RESULTS[booking_lookup]}"
@@ -762,7 +867,10 @@ phase_reconciliation() {
     NOTES["reconciliation"]="discrepancies=0 A=${disc_a} B=${disc_b} C=${disc_c} rto=${rto}s reconcile_http=$reconcile_code"
   else
     RESULTS["reconciliation"]="fail"
-    NOTES["reconciliation"]="discrepancies=$discrepancies A=${disc_a} B=${disc_b} C=${disc_c} rto=${rto}s reconcile_http=$reconcile_code"
+    local rec_reason=""
+    [ "$discrepancies" -ne 0 ] && rec_reason+="discrepancies=$discrepancies (A=${disc_a} B=${disc_b} C=${disc_c}); "
+    [ "$rto" -gt "$RTO_RECONCILE" ] && rec_reason+="rto=${rto}s exceeds ${RTO_RECONCILE}s; "
+    NOTES["reconciliation"]="${rec_reason}rto=${rto}s reconcile_http=$reconcile_code"
     REMEDIATION["reconciliation"]="Escrow/booking state mismatch — run reconcileAllPendingEscrows and triage A/B/C classes"
   fi
   log "Phase reconciliation: ${RESULTS[reconciliation]}"
@@ -800,6 +908,11 @@ phase_report() {
     RESULTS["overall"]="pass"
   else
     RESULTS["overall"]="fail"
+    local failed_phases=""
+    for step in db_restore cache_rebuild sync_resume core_reads booking_lookup reconciliation; do
+      [ "${RESULTS[$step]:-}" = "pass" ] || failed_phases+="$step "
+    done
+    NOTES["overall"]="failed phases: ${failed_phases:-unknown}"
   fi
 
   write_report
@@ -832,12 +945,14 @@ case "$PHASE" in
   all)
     # Each phase records its own result; a failure in one phase must not
     # abort the remaining phases so the report captures the full picture.
-    phase_db_restore || true
-    phase_cache_rebuild || true
-    phase_sync_resume || true
-    phase_core_reads || true
-    phase_booking_lookup || true
-    phase_reconciliation || true
+    # Run each phase in a subshell so a mid-phase `exit 1` (e.g. missing
+    # Redis) cannot terminate the whole drill before the report is written.
+    ( phase_db_restore ) || true
+    ( phase_cache_rebuild ) || true
+    ( phase_sync_resume ) || true
+    ( phase_core_reads ) || true
+    ( phase_booking_lookup ) || true
+    ( phase_reconciliation ) || true
     phase_report
     ;;
   *) err "Unknown phase: $PHASE"; exit 2 ;;
@@ -845,7 +960,21 @@ esac
 
 # Exit non-zero on failure so CI can gate. Only a real drill failure (overall
 # != pass) yields a non-zero exit; missing env / bad args already exited above.
-if [ "${RESULTS[overall]:-pass}" = "pass" ]; then
+# When --phase all is used, phase_report sets RESULTS[overall]; for a single
+# phase, derive the exit status from that phase's own result.
+if [ "$PHASE" = "all" ] || [ "$PHASE" = "report" ]; then
+  [ "${RESULTS[overall]:-fail}" = "pass" ] && exit 0 || exit 1
+fi
+case "$PHASE" in
+  db-restore)     step=db_restore ;;
+  cache-rebuild)  step=cache_rebuild ;;
+  sync-resume)    step=sync_resume ;;
+  core-reads)     step=core_reads ;;
+  booking-lookup) step=booking_lookup ;;
+  reconciliation) step=reconciliation ;;
+  *)              step="" ;;
+esac
+if [ -n "$step" ] && [ "${RESULTS[$step]:-fail}" = "pass" ]; then
   exit 0
 else
   exit 1

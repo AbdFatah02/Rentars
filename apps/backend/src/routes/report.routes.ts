@@ -18,6 +18,9 @@ import {
   assignReportHandler,
   setSeverityHandler,
   addEvidenceHandler,
+  getEvidenceHandler,
+  deleteEvidenceHandler,
+  cleanupEvidenceHandler,
   hidePropertyHandler,
   unhidePropertyHandler,
   escalateReportHandler,
@@ -53,14 +56,18 @@ router.get(
   getMessageReportEvidenceHandler,
 );
 
-// GET /api/v1/reports — list/filter reports (moderator-only)
-router.get('/', authenticate, requireRole('admin'), listReportsHandler);
+// Moderator/admin role boundary for the moderation queue and workflow actions.
+const requireModerator = requireRole('admin', 'moderator');
+
+// GET /api/v1/reports — paginated, filterable moderation queue (moderator-only)
+// Supports ?status=&category=&severity=&targetType=&assignedTo=&page=&limit=
+router.get('/', authenticate, requireModerator, listReportsHandler);
 
 // PATCH /api/v1/reports/:id/resolve — resolve or dismiss a report (moderator-only)
 router.patch(
   '/:id/resolve',
   authenticate,
-  requireRole('admin'),
+  requireModerator,
   validateBody(resolveReportSchema),
   resolveReportHandler,
 );
@@ -68,30 +75,49 @@ router.patch(
 // ─── Moderation Workflow ──────────────────────────────────────────────────────
 
 // PATCH /api/v1/reports/:id/assign — assign to moderator
-router.patch('/:id/assign', authenticate, requireRole('admin'), assignReportHandler);
+router.patch('/:id/assign', authenticate, requireModerator, assignReportHandler);
 
 // PATCH /api/v1/reports/:id/escalate — hand a pending report to senior review
-router.patch('/:id/escalate', authenticate, requireRole('admin'), escalateReportHandler);
+router.patch('/:id/escalate', authenticate, requireModerator, escalateReportHandler);
 
 // PATCH /api/v1/reports/:id/severity — set severity level
-router.patch('/:id/severity', authenticate, requireRole('admin'), setSeverityHandler);
+router.patch('/:id/severity', authenticate, requireModerator, setSeverityHandler);
 
 // POST /api/v1/reports/:id/evidence — add evidence
-router.post('/:id/evidence', authenticate, requireRole('admin'), addEvidenceHandler);
+router.post('/:id/evidence', authenticate, requireModerator, addEvidenceHandler);
+
+// GET /api/v1/reports/:id/evidence — view retained evidence (moderator-only, assigned reports)
+router.get('/:id/evidence', authenticate, requireRole('admin'), getEvidenceHandler);
+
+// DELETE /api/v1/reports/:id/evidence/:evidenceId — remove retained evidence (moderator-only)
+router.delete(
+  '/:id/evidence/:evidenceId',
+  authenticate,
+  requireRole('admin'),
+  deleteEvidenceHandler,
+);
+
+// POST /api/v1/reports/evidence/cleanup — run retention cleanup (admin-only, audited)
+router.post(
+  '/evidence/cleanup',
+  authenticate,
+  requireRole('admin'),
+  cleanupEvidenceHandler,
+);
 
 // PATCH /api/v1/reports/:id/hide — hide property from search
-router.patch('/:id/hide', authenticate, requireRole('admin'), hidePropertyHandler);
+router.patch('/:id/hide', authenticate, requireModerator, hidePropertyHandler);
 
 // PATCH /api/v1/reports/:id/unhide — unhide property
-router.patch('/:id/unhide', authenticate, requireRole('admin'), unhidePropertyHandler);
+router.patch('/:id/unhide', authenticate, requireModerator, unhidePropertyHandler);
 
-// POST /api/v1/reports/:id/appeal — host submits appeal
+// POST /api/v1/reports/:id/appeal — host submits appeal (no identifying details exposed)
 router.post('/:id/appeal', authenticate, submitAppealHandler);
 
 // PATCH /api/v1/reports/:id/appeal/review — review appeal (moderator-only)
-router.patch('/:id/appeal/review', authenticate, requireRole('admin'), reviewAppealHandler);
+router.patch('/:id/appeal/review', authenticate, requireModerator, reviewAppealHandler);
 
-// GET /api/v1/reports/impact — get report impact stats
+// GET /api/v1/reports/impact — get report impact stats (aggregate, non-identifying)
 router.get('/impact', getReportImpactHandler);
 
 // ─── Report & Analytics Exports ──────────────────────────────────────────────

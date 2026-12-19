@@ -31,6 +31,7 @@ export type EndpointClass =
   | 'message'
   | 'messageReport'
   | 'expensive'
+  | 'report'
   | 'general';
 
 export interface RateLimitPolicy {
@@ -73,10 +74,51 @@ export const DEFAULT_POLICIES: Record<EndpointClass, { user: RateLimitPolicy; ip
     user: { endpoint: 'expensive', identity: 'user', points: 20, durationSeconds: 60 },
     ip: { endpoint: 'expensive', identity: 'ip', points: 5, durationSeconds: 60 },
   },
+  report: {
+    user: { endpoint: 'report', identity: 'user', points: 10, durationSeconds: 300 },
+    ip: { endpoint: 'report', identity: 'ip', points: 3, durationSeconds: 300 },
+  },
   general: {
     user: { endpoint: 'general', identity: 'user', points: 300, durationSeconds: 60 },
     ip: { endpoint: 'general', identity: 'ip', points: 100, durationSeconds: 60 },
   },
+  review: {
+    user: { endpoint: 'review', identity: 'user', points: 10, durationSeconds: 60 },
+    ip: { endpoint: 'review', identity: 'ip', points: 3, durationSeconds: 60 },
+  },
+  flag: {
+    user: { endpoint: 'flag', identity: 'user', points: 20, durationSeconds: 60 },
+    ip: { endpoint: 'flag', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  response: {
+    user: { endpoint: 'response', identity: 'user', points: 20, durationSeconds: 60 },
+    ip: { endpoint: 'response', identity: 'ip', points: 5, durationSeconds: 60 },
+  },
+  follow: {
+    user: { endpoint: 'follow', identity: 'user', points: 30, durationSeconds: 60 },
+    ip: { endpoint: 'follow', identity: 'ip', points: 10, durationSeconds: 60 },
+  },
+};
+
+/**
+ * Per-target budgets for domain actions. These bound abuse aimed at a single
+ * target (e.g. review-bombing one property, or mass-following one host) even
+ * when the caller rotates IPs or uses multiple accounts.
+ */
+export interface TargetRateLimitPolicy {
+  /** Domain action this policy applies to. */
+  endpoint: EndpointClass;
+  /** Maximum number of actions allowed against a single target within the window. */
+  points: number;
+  /** Window length in seconds. */
+  durationSeconds: number;
+}
+
+export const DEFAULT_TARGET_POLICIES: Record<'review' | 'flag' | 'response' | 'follow', TargetRateLimitPolicy> = {
+  review: { endpoint: 'review', points: 3, durationSeconds: 3600 },
+  flag: { endpoint: 'flag', points: 10, durationSeconds: 3600 },
+  response: { endpoint: 'response', points: 10, durationSeconds: 3600 },
+  follow: { endpoint: 'follow', points: 5, durationSeconds: 3600 },
 };
 
 const useRedis = !!process.env.REDIS_URL;
@@ -238,6 +280,8 @@ async function handleRejection(
     await new Promise(resolve => setTimeout(resolve, progressiveDelay));
   }
 
+  const retryAfterSeconds = Math.ceil((limiterRes?.msBeforeNext ?? 0) / 1000);
+
   res.status(429).json({
     error: {
       code: 'RATE_LIMIT_EXCEEDED',
@@ -331,11 +375,74 @@ export const messageRateLimiter = createRateLimiter(
   'Too many messages sent, please slow down.',
 );
 
-export const messageReportRateLimiter = createRateLimiter(
-  'messageReport',
+export const reportRateLimiter = createRateLimiter(
+  'report',
   undefined,
-  'Too many message reports submitted, please try again later.',
+  'Too many report submissions, please try again later.',
 );
+
+/**
+ * Per-reporter, per-target report submission cooldown.
+ *
+ * Complements service-level deduplication by throttling repeat submissions
+ * against the same target from the same reporter. The target identifier is
+ * hashed so raw target ids are never used as limiter keys.
+ *
+ * @param targetType - Report target type (e.g. "property", "user").
+ * @param targetId   - Identifier of the reported target.
+ */
+export function createReportTargetRateLimiter({
+  targetType,
+  targetId,
+  windowMs = 300_000,
+  max = 1,
+}: {
+  targetType: string;
+  targetId: string;
+  windowMs?: number;
+  max?: number;
+}): (req: AuthRequest, res: Response, next: NextFunction) => void {
+  const durationSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+  const targetHash = hashIdentity(`${targetType}:${targetId}`);
+  const namespacedPrefix = redisKeys.rateLimitCustom(`report:target:${targetType}:${targetHash}`);
+
+  const limiter: RateLimiterRedis | RateLimiterMemory = useRedis
+    ? new RateLimiterRedis({
+        storeClient: redisClient,
+        keyPrefix: namespacedPrefix,
+        points: max,
+        duration: durationSeconds,
+      })
+    : new RateLimiterMemory({ keyPrefix: namespacedPrefix, points: max, duration: durationSeconds });
+
+  return function reportTargetRateLimiterMiddleware(
+    req: AuthRequest,
+    res: Response,
+    next: NextFunction,
+  ): void {
+    if (process.env.NODE_ENV === 'test' && !namespacedPrefix.startsWith('test')) {
+      return next();
+    }
+    const { key } = resolveIdentity(req);
+
+    limiter
+      .consume(key)
+      .then((limiterRes) => {
+        setRateLimitHeaders(res, limiterRes);
+        next();
+      })
+      .catch((limiterRes) => {
+        handleRejection(
+          req,
+          res,
+          limiterRes,
+          `report:target:${targetType}`,
+          key,
+          'You have already reported this item recently. Please wait before submitting again.',
+        );
+      });
+  };
+}
 
 /**
  * Factory that creates a per-user rate-limiter middleware.
