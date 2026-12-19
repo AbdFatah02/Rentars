@@ -21,7 +21,13 @@ import type { AdminRole } from '@/config/adminScopes.js';
  *   update                change status or escrow fields on a booking
  *   delete                remove a booking record
  */
-export type BookingOperation = 'read' | 'read_status_history' | 'update' | 'delete';
+export type BookingOperation =
+  | 'read'
+  | 'read_status_history'
+  | 'update'
+  | 'delete'
+  | 'message_read'
+  | 'message_write';
 
 /**
  * The authenticated caller. Built from the signed JWT by the auth middleware,
@@ -61,6 +67,31 @@ export const BOOKING_OPERATION_POLICY: Record<BookingOperation, OperationPolicy>
   },
   update: { elevatedRoles: ['admin'], participants: false },
   delete: { elevatedRoles: ['admin'], participants: false },
+  // Messaging is strictly participant-only: no elevated role may read or write
+  // booking messages, and a thread ID alone is never authorization.
+  message_read: { elevatedRoles: [], participants: true },
+  message_write: { elevatedRoles: [], participants: true },
+};
+
+/**
+ * Trusted participant snapshot resolved from storage for a booking.
+ * Never derived from request body or parameters.
+ */
+export interface BookingParticipants {
+  bookingId: string;
+  tenantId: string | null;
+  hostId: string | null;
+  status: string | null;
+}
+
+/**
+ * Uniform, non-enumerating denial used for all message operations so callers
+ * cannot distinguish "thread does not exist" from "you are not a participant".
+ */
+export const MESSAGE_ACCESS_DENIED: BookingAuthorizationDecision = {
+  allowed: false,
+  status: 404,
+  reason: 'Booking not found',
 };
 
 export class BookingAuthorizationService {
@@ -78,6 +109,12 @@ export class BookingAuthorizationService {
     }
 
     const policy = BOOKING_OPERATION_POLICY[operation];
+
+    // Message operations are participant-only: elevated roles never bypass.
+    if (operation === 'message_read' || operation === 'message_write') {
+      return this.authorizeMessageAccess(bookingId, actor);
+    }
+
     if (actor.role && (policy.elevatedRoles as readonly string[]).includes(actor.role)) {
       return { allowed: true };
     }
@@ -99,6 +136,73 @@ export class BookingAuthorizationService {
     }
 
     return { allowed: false, status: 404, reason: 'Booking not found' };
+  }
+
+  /**
+   * Resolve the booking's current participants from trusted storage.
+   * Returns null when the booking does not exist or cannot be read.
+   */
+  async getParticipants(bookingId: string): Promise<BookingParticipants | null> {
+    if (!bookingId) return null;
+
+    const { data, error } = await supabase
+      .from('bookings')
+      .select('id, tenant_id, status, properties!inner(owner_id)')
+      .eq('id', bookingId)
+      .single();
+
+    if (error || !data) return null;
+
+    const booking = data as unknown as {
+      id: string;
+      tenant_id: string | null;
+      status: string | null;
+      properties: { owner_id: string | null } | null;
+    };
+
+    return {
+      bookingId: booking.id,
+      tenantId: booking.tenant_id ?? null,
+      hostId: booking.properties?.owner_id ?? null,
+      status: booking.status ?? null,
+    };
+  }
+
+  /**
+   * Single participant check used by all message operations (listing, sending,
+   * read state, attachments).
+   *
+   * The actor is always the authenticated user; any identity supplied in the
+   * request body is ignored. Elevated roles (moderator, admin, support) are
+   * NOT granted access to booking messages. Denials are uniform and never
+   * disclose whether the thread exists or reveal message content.
+   *
+   * Behavior after booking completion: participants retain access to the
+   * thread so they can reference the booking history. After account deletion
+   * the deleted user's id no longer matches a participant record and access
+   * is denied.
+   */
+  async authorizeMessageAccess(
+    bookingId: string,
+    actor: BookingActor,
+  ): Promise<BookingAuthorizationDecision> {
+    if (!actor?.id) {
+      return MESSAGE_ACCESS_DENIED;
+    }
+
+    const participants = await this.getParticipants(bookingId);
+    if (!participants) {
+      return MESSAGE_ACCESS_DENIED;
+    }
+
+    const isParticipant =
+      participants.tenantId === actor.id || participants.hostId === actor.id;
+
+    if (!isParticipant) {
+      return MESSAGE_ACCESS_DENIED;
+    }
+
+    return { allowed: true };
   }
 
   /**

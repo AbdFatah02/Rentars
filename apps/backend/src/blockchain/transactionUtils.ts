@@ -11,12 +11,65 @@ import {
   NETWORK_PASSPHRASE,
   STELLAR_ADMIN_SECRET,
   STELLAR_SOURCE_ACCOUNT,
+  validateNetworkConfig,
+  validateContractAddress,
+  validateRpcUrl,
+  getNetworkIdentity,
 } from './config.js';
 import { getSorobanServer } from './soroban.js';
 import { BlockchainError } from './errors.js';
 
 const FEE_ESTIMATION_PERCENTILE = 90;
 const MAX_FEE_CEILING_MULTIPLIER = 10;
+
+/**
+ * Assert that the centralized network configuration is valid before any
+ * transaction is built. Throws an explicit CONFIG_ERROR on mismatch.
+ */
+export function assertValidNetworkConfig(): void {
+  const result = validateNetworkConfig();
+  if (!result.valid) {
+    throw new BlockchainError(
+      `Invalid Stellar network configuration: ${result.errors.join('; ')}`,
+      'CONFIG_ERROR',
+    );
+  }
+}
+
+/**
+ * Assert that a contract address is well-formed and belongs to the configured
+ * network. Throws an explicit CONFIG_ERROR otherwise.
+ */
+export function assertValidContractAddress(contractId: string): void {
+  const result = validateContractAddress(contractId);
+  if (!result.valid) {
+    throw new BlockchainError(
+      `Invalid contract address "${contractId}": ${result.errors.join('; ')}`,
+      'CONFIG_ERROR',
+    );
+  }
+}
+
+/**
+ * Assert that the configured RPC endpoint is a valid URL for the active network.
+ */
+export function assertValidRpcEndpoint(): void {
+  const result = validateRpcUrl();
+  if (!result.valid) {
+    throw new BlockchainError(
+      `Invalid Stellar RPC endpoint: ${result.errors.join('; ')}`,
+      'CONFIG_ERROR',
+    );
+  }
+}
+
+/**
+ * Return the network identity (network + passphrase) for wallet comparison.
+ */
+export function getTransactionNetworkIdentity(): { network: string; networkPassphrase: string } {
+  assertValidNetworkConfig();
+  return getNetworkIdentity();
+}
 
 /**
  * Estimate the recommended transaction fee from live network statistics.
@@ -53,6 +106,9 @@ export async function buildTransaction(
   sourceAddress: string = STELLAR_SOURCE_ACCOUNT,
   estimateFee: boolean = true,
 ): Promise<Transaction> {
+  assertValidNetworkConfig();
+  assertValidRpcEndpoint();
+
   const server = getSorobanServer();
   const account = await server.getAccount(sourceAddress);
 
@@ -88,6 +144,9 @@ export function signTransaction(tx: Transaction, keypair: Keypair): Transaction 
  * rejected before a signature is produced.
  */
 export async function buildPrepareAndSign(server: rpc.Server, operations: xdr.Operation[]): Promise<Transaction> {
+  assertValidNetworkConfig();
+  assertValidRpcEndpoint();
+
   if (!STELLAR_ADMIN_SECRET) {
     throw new BlockchainError(
       'STELLAR_ADMIN_SECRET is not configured',
@@ -187,5 +246,7 @@ export async function preflightTransaction(
   server: rpc.Server,
   tx: Transaction,
 ): Promise<SimulationResult> {
+  assertValidNetworkConfig();
+  assertValidRpcEndpoint();
   return simulateOrThrow(server, tx);
 }

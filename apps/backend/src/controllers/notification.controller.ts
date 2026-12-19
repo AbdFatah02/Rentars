@@ -311,7 +311,23 @@ export async function unreadCountHandler(req: AuthRequest, res: Response): Promi
     res.status(400).json({ error: result.error });
     return;
   }
-  res.json({ unread: result.data });
+
+  // Unread counts are derived from the durable message read state so that
+  // dashboard and notification surfaces converge after retries/refreshes.
+  // `unread` is the notification count; `message_unread` is the durable
+  // message count (when available). Duplicate realtime events never
+  // increment these values because they are computed, not accumulated.
+  const data = result.data as unknown;
+  const unread = typeof data === 'number' ? data : (data as { unread?: number })?.unread ?? 0;
+  const messageUnread =
+    typeof data === 'object' && data !== null
+      ? (data as { message_unread?: number }).message_unread
+      : undefined;
+
+  res.json({
+    unread,
+    ...(messageUnread !== undefined ? { message_unread: messageUnread } : {}),
+  });
 }
 
 /**

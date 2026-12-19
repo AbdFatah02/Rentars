@@ -401,7 +401,9 @@ async function enqueueReview(
  * When the callback carries an operation key/type, the operation state
  * machine is advanced from `pending`/`ambiguous` to a terminal state using
  * the provider's authoritative outcome. This is what allows a timed-out
- * submission to be resolved without a second external call.
+ * submission to be resolved without a second external call, and it is
+ * idempotent on the operation key so a retried callback cannot duplicate
+ * the operation.
  */
 async function reconcileFromCallback(
   body: CallbackBody,
@@ -867,7 +869,9 @@ export async function verifyAndProcessCallback(
   // Runs after the payment transition so the operation state machine sees
   // the authoritative provider outcome. Duplicate callbacks are already
   // filtered by the replay ledger above, and reconciliation itself is
-  // idempotent on the operation key.
+  // idempotent on the operation key — so a provider retry after a
+  // timeout-after-success resolves the pending operation without creating a
+  // second one.
   await reconcileFromCallback(body, canonicalStatus, ctx);
 
   const { replayed } = transition;

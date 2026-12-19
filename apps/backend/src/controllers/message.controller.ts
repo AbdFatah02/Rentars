@@ -6,6 +6,17 @@ import {
   getReportedMessageEvidence,
 } from '../services/message-report.service.js';
 
+const NOT_FOUND_ERROR = 'Conversation not found';
+
+function isNotFoundError(error: string | undefined): boolean {
+  return (
+    error === 'Conversation not found' ||
+    error === 'Property not found' ||
+    error === 'Message not found' ||
+    error === 'Not authorized'
+  );
+}
+
 export async function sendMessageHandler(req: AuthRequest, res: Response): Promise<void> {
   const senderId = req.userId;
   if (!senderId) {
@@ -14,10 +25,15 @@ export async function sendMessageHandler(req: AuthRequest, res: Response): Promi
   }
 
   const { propertyId, body, recipientId } = req.body;
+  // The authenticated actor is always the sender; any senderId in the body is ignored.
   const result = await sendMessage(senderId, propertyId, body, recipientId);
 
   if (!result.success) {
-    res.status(result.error === 'Property not found' ? 404 : 400).json({ error: result.error });
+    if (isNotFoundError(result.error)) {
+      res.status(404).json({ error: NOT_FOUND_ERROR });
+      return;
+    }
+    res.status(400).json({ error: result.error });
     return;
   }
 
@@ -41,6 +57,10 @@ export async function getConversationHandler(req: AuthRequest, res: Response): P
   const result = await getConversation(userId, otherUserId, propertyId);
 
   if (!result.success) {
+    if (isNotFoundError(result.error)) {
+      res.status(404).json({ error: NOT_FOUND_ERROR });
+      return;
+    }
     res.status(500).json({ error: result.error });
     return;
   }
@@ -58,7 +78,11 @@ export async function markReadHandler(req: AuthRequest, res: Response): Promise<
   const result = await markMessageRead(req.params.id, userId);
 
   if (!result.success) {
-    res.status(result.error === 'Message not found' ? 404 : 400).json({ error: result.error });
+    if (isNotFoundError(result.error)) {
+      res.status(404).json({ error: NOT_FOUND_ERROR });
+      return;
+    }
+    res.status(400).json({ error: result.error });
     return;
   }
 

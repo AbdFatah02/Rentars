@@ -1056,6 +1056,20 @@ export interface ReconciliationReport {
     settled: boolean;
     /** True when no provider callback has been observed for this booking. */
     missing_provider_callback: boolean;
+    /**
+     * True when the booking has a deferred escrow operation that has not yet
+     * been confirmed by the provider.  Operators use this to distinguish a
+     * genuinely unpaid booking from one whose confirmation is still queued.
+     */
+    pending_escrow_confirmation: boolean;
+    /**
+     * True when the derived state is consistent with the provider's reported
+     * state (or no provider state was supplied).  False signals a divergence
+     * that requires operator reconciliation.
+     */
+    reconciled: boolean;
+    /** Human-readable reconciliation notes for operators (never secrets). */
+    reconciliation_notes: string[];
 }
 
 /**
@@ -1069,6 +1083,12 @@ export interface ReconciliationReport {
 export function reconcilePaymentEvents(
     bookingId: string,
     events: readonly PaymentLedgerEvent[],
+    options: {
+        /** Provider-reported status, when available after recovery. */
+        providerStatus?: DerivedPaymentStatus | null;
+        /** True when a deferred escrow confirmation is still queued. */
+        pendingEscrowConfirmation?: boolean;
+    } = {},
 ): ReconciliationReport {
     const counts = new Map<string, number>();
     for (const event of events) {
@@ -1085,6 +1105,30 @@ export function reconcilePaymentEvents(
     const hasProviderCallback = events.some(
         (e) => e.external_reference !== null && e.event_type !== 'attempt',
     );
+
+    const pending_escrow_confirmation = options.pendingEscrowConfirmation === true;
+    const reconciliation_notes: string[] = [];
+
+    if (duplicate_event_ids.length > 0) {
+        reconciliation_notes.push(
+            `collapsed ${duplicate_event_ids.length} duplicate event(s)`,
+        );
+    }
+    if (!hasProviderCallback) {
+        reconciliation_notes.push('no provider callback observed');
+    }
+    if (pending_escrow_confirmation) {
+        reconciliation_notes.push('deferred escrow confirmation still queued');
+    }
+
+    let reconciled = true;
+    const providerStatus = options.providerStatus ?? null;
+    if (providerStatus !== null && providerStatus !== derived_status) {
+        reconciled = false;
+        reconciliation_notes.push(
+            `provider reported ${providerStatus} but ledger derives ${derived_status}`,
+        );
+    }
 
     return {
         booking_id: bookingId,
@@ -1103,6 +1147,151 @@ export function reconcilePaymentEvents(
                             : 'attempt',
         ),
         missing_provider_callback: !hasProviderCallback,
+        pending_escrow_confirmation,
+        reconciled,
+        reconciliation_notes,
+    };
+}
+
+// ─── Deferred Escrow Reconciliation ───────────────────────────────────────────
+
+/**
+ * A deferred escrow operation queued while the provider was unavailable.
+ *
+ * Deferred operations are durable (persisted in the inbox) and keyed by a
+ * deterministic `operation_key` so replay after recovery cannot duplicate the
+ * provider call or the resulting ledger event.
+ */
+export interface DeferredEscrowOperation {
+    /** Deterministic idempotency key, e.g. `escrow:confirm:booking:42`. */
+    operation_key: string;
+    booking_id: string;
+    /** Kind of escrow action that was deferred. */
+    operation_type: 'create_escrow' | 'confirm_escrow' | 'release_funds' | 'refund';
+    /** Correlation id propagated across the deferred call. */
+    correlation_id: string | null;
+    /** ISO timestamp when the operation was queued. */
+    queued_at: string;
+    /** Number of delivery attempts so far. */
+    attempts: number;
+}
+
+export interface EscrowReconciliationOutcome {
+    booking_id: string;
+    /** Operations that were applied during this reconciliation pass. */
+    applied_operations: string[];
+    /** Operations skipped because they were already applied (idempotent). */
+    skipped_operations: string[];
+    /** Operations that failed and remain queued for a later pass. */
+    failed_operations: string[];
+    /** Final derived payment status after reconciliation. */
+    derived_status: DerivedPaymentStatus;
+    /** True when the booking is fully reconciled with the provider. */
+    reconciled: boolean;
+    /** Operator-facing notes describing what happened. */
+    notes: string[];
+}
+
+/**
+ * Reconcile deferred escrow operations for a booking after provider recovery.
+ *
+ * Guarantees:
+ *  - Each deferred operation is applied at most once, keyed by
+ *    `operation_key`, so recovery replays cannot duplicate provider calls or
+ *    ledger events.
+ *  - A booking is never marked escrowed/paid unless the provider confirms it;
+ *    failed operations remain queued and are reported to operators.
+ *  - The returned outcome exposes reconciliation state for both users (via
+ *    `derived_status`/`reconciled`) and operators (via `notes`).
+ *
+ * @param bookingId  - Booking being reconciled.
+ * @param operations - Durable deferred operations queued during the outage.
+ * @param apply      - Applies one operation against the provider.  Must be
+ *                     idempotent with respect to `operation_key`.
+ * @param events     - Payment ledger events observed so far for the booking.
+ * @param options.providerStatus - Provider-reported status after recovery.
+ */
+export async function reconcileDeferredEscrowOperations(
+    bookingId: string,
+    operations: readonly DeferredEscrowOperation[],
+    apply: (operation: DeferredEscrowOperation) => Promise<void>,
+    events: readonly PaymentLedgerEvent[] = [],
+    options: { providerStatus?: DerivedPaymentStatus | null } = {},
+): Promise<ServiceResponse<EscrowReconciliationOutcome>> {
+    const applied_operations: string[] = [];
+    const skipped_operations: string[] = [];
+    const failed_operations: string[] = [];
+    const notes: string[] = [];
+
+    // Deterministic ordering so recovery passes are reproducible.
+    const ordered = [...operations].sort((a, b) =>
+        a.queued_at < b.queued_at ? -1 : a.queued_at > b.queued_at ? 1 : a.operation_key < b.operation_key ? -1 : 1,
+    );
+
+    for (const operation of ordered) {
+        const outcome = await processEventOnce(
+            {
+                eventKey: operation.operation_key,
+                workerId: 'escrow_reconcile',
+                correlationId: operation.correlation_id,
+                bookingId: operation.booking_id,
+                operationId: operation.operation_key,
+            },
+            async () => {
+                await apply(operation);
+            },
+            { maxAttempts: 5 },
+        );
+
+        if (!outcome.success) {
+            failed_operations.push(operation.operation_key);
+            notes.push(`operation ${operation.operation_key} failed and remains queued`);
+            continue;
+        }
+
+        if (outcome.data.outcome === 'skipped') {
+            skipped_operations.push(operation.operation_key);
+        } else if (outcome.data.outcome === 'projected') {
+            applied_operations.push(operation.operation_key);
+        } else {
+            failed_operations.push(operation.operation_key);
+            notes.push(`operation ${operation.operation_key} dead-lettered`);
+        }
+    }
+
+    const report = reconcilePaymentEvents(bookingId, events, {
+        providerStatus: options.providerStatus ?? null,
+        pendingEscrowConfirmation: failed_operations.length > 0,
+    });
+
+    notes.push(...report.reconciliation_notes);
+
+    if (applied_operations.length > 0) {
+        notes.push(`applied ${applied_operations.length} deferred operation(s)`);
+    }
+    if (skipped_operations.length > 0) {
+        notes.push(`skipped ${skipped_operations.length} already-applied operation(s)`);
+    }
+
+    const reconciled = report.reconciled && failed_operations.length === 0;
+
+    console.info(
+        `[LedgerSync] RECONCILE booking_id=${bookingId} derived_status=${report.derived_status} ` +
+            `applied=${applied_operations.length} skipped=${skipped_operations.length} ` +
+            `failed=${failed_operations.length} reconciled=${reconciled}`,
+    );
+
+    return {
+        success: true,
+        data: {
+            booking_id: bookingId,
+            applied_operations,
+            skipped_operations,
+            failed_operations,
+            derived_status: report.derived_status,
+            reconciled,
+            notes,
+        },
     };
 }
 

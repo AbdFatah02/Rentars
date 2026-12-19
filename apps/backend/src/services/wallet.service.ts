@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { Keypair, Networks, StrKey } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import jwt from 'jsonwebtoken';
 import { supabase } from '@/config/supabase.js';
 import { getJwtSecret } from '@/config/jwtSecret.js';
+import { getStellarNetworkConfig } from '@/config/stellar.js';
 import { auditLogger } from './auditLogger.service.js';
 import type { ServiceResponse } from './index.js';
 import type { AuditAction } from './auditLogger.service.js';
@@ -36,14 +37,42 @@ export interface ChallengeOptions {
   purpose?: WalletChallengePurpose;
   /** Required for link and unlink. The authenticated account the challenge is bound to. */
   userId?: string;
+  /** Network identity reported by the wallet client. Must match the backend network. */
+  network?: string;
 }
 
 const CHALLENGE_EXPIRY = 5 * 60 * 1000; // 5 minutes
 
-/** Network passphrase a challenge is bound to. Overridable for tests and non-default deployments. */
+/**
+ * Network passphrase a challenge is bound to, derived from the single validated
+ * Stellar network configuration. Throws when the configuration is invalid so a
+ * misconfigured deployment cannot silently fall back to a default network.
+ */
 export function getWalletNetworkPassphrase(): string {
-  if (process.env.STELLAR_NETWORK_PASSPHRASE) return process.env.STELLAR_NETWORK_PASSPHRASE;
-  return process.env.STELLAR_NETWORK === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+  return getStellarNetworkConfig().networkPassphrase;
+}
+
+/**
+ * Compare the network reported by the wallet against the backend's validated
+ * network identity. Returns an explicit error when they differ.
+ */
+export function assertWalletNetwork(network: string | undefined): ServiceResponse<never> | null {
+  const expected = getStellarNetworkConfig();
+  if (!network) {
+    return fail(
+      `Wallet network is required; backend is configured for ${expected.network}`,
+      400,
+      'NETWORK_MISMATCH',
+    );
+  }
+  if (network !== expected.network && network !== expected.networkPassphrase) {
+    return fail(
+      `Wallet network mismatch: expected ${expected.network}, received ${network}`,
+      400,
+      'NETWORK_MISMATCH',
+    );
+  }
+  return null;
 }
 
 function fail<T = never>(error: string, statusCode: number, code: string): ServiceResponse<T> {
@@ -76,6 +105,9 @@ export class WalletAuthService {
     if (purpose !== 'login' && !options.userId) {
       return fail('Authentication required', 401, 'UNAUTHORIZED');
     }
+
+    const networkError = assertWalletNetwork(options.network);
+    if (networkError) return networkError;
 
     try {
       if (purpose === 'link') {
@@ -137,6 +169,9 @@ export class WalletAuthService {
       return fail('Authentication required', 401, 'UNAUTHORIZED');
     }
 
+    const networkError = assertWalletNetwork(options.network);
+    if (networkError) return networkError;
+
     try {
       let consume = supabase
         .from('wallet_challenges')
@@ -159,6 +194,9 @@ export class WalletAuthService {
       const [row] = consumed as Array<{ id: string; network: string | null }>;
       if (row.network && row.network !== getWalletNetworkPassphrase()) {
         return fail('Challenge was issued for a different network', 401, 'NETWORK_MISMATCH');
+      }
+      if (!row.network) {
+        return fail('Challenge is missing network binding', 401, 'NETWORK_MISMATCH');
       }
 
       try {
@@ -304,7 +342,13 @@ export class WalletAuthService {
   }
 
   /** Begin unlinking: issues a challenge for the wallet currently linked to the account. */
-  async generateUnlinkChallenge(userId: string): Promise<ServiceResponse<ChallengeResponse & { address: string }>> {
+  async generateUnlinkChallenge(
+    userId: string,
+    network?: string,
+  ): Promise<ServiceResponse<ChallengeResponse & { address: string }>> {
+    const networkError = assertWalletNetwork(network);
+    if (networkError) return networkError;
+
     const { data } = await supabase
       .from('users')
       .select('stellar_address')
@@ -316,7 +360,7 @@ export class WalletAuthService {
       return fail('No wallet is linked to your account', 409, 'WALLET_NOT_LINKED');
     }
 
-    const result = await this.generateChallenge(address, { purpose: 'unlink', userId });
+    const result = await this.generateChallenge(address, { purpose: 'unlink', userId, network });
     if (!result.success) return result as ServiceResponse<ChallengeResponse & { address: string }>;
     return { success: true, data: { challenge: result.data!.challenge, address } };
   }
@@ -336,5 +380,16 @@ export class WalletAuthService {
       success,
       meta: { address, ...(reason ? { reason } : {}) },
     });
+  }
+}
+
+/**
+ * Guard for payment and signing flows: refuse to proceed when the wallet's
+ * reported network does not match the backend's validated network identity.
+ */
+export function requireMatchingWalletNetwork(network: string | undefined): void {
+  const error = assertWalletNetwork(network);
+  if (error) {
+    throw new Error(error.error ?? 'Wallet network mismatch');
   }
 }

@@ -26,6 +26,17 @@ import type {
   FundEscrowParams,
   ResolveDisputeParams,
 } from './types.js';
+import {
+  getNetworkConfig,
+  validateContractId,
+  validateRpcUrl,
+  type StellarNetworkConfig,
+} from './networkConfig.js';
+import {
+  CircuitBreaker,
+  CircuitOpenError,
+  withBoundedRetry,
+} from '../utils/resilience.js';
 
 import { describe, it, expect } from 'vitest';
 
@@ -71,15 +82,64 @@ export class BookingClient {
   private readonly contract: Contract;
   private readonly server: rpc.Server;
   private readonly networkPassphrase: string;
+  private readonly networkConfig: StellarNetworkConfig;
+  private readonly breaker: CircuitBreaker;
 
   constructor(
-    contractId: string,
-    rpcUrl: string,
-    networkPassphrase: string = Networks.TESTNET,
+    contractId?: string,
+    rpcUrl?: string,
+    networkPassphrase?: string,
   ) {
-    this.contract = new Contract(contractId);
-    this.server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
-    this.networkPassphrase = networkPassphrase;
+    // Derive network identity from the single supported environment contract
+    // unless the caller explicitly overrides it (e.g. in tests).
+    const config = getNetworkConfig();
+    const resolvedContractId = contractId ?? config.bookingContractId;
+    const resolvedRpcUrl = rpcUrl ?? config.rpcUrl;
+    const resolvedPassphrase = networkPassphrase ?? config.networkPassphrase;
+
+    // Fail fast on misconfiguration: a malformed contract ID or RPC endpoint
+    // must never reach the network layer.
+    validateContractId(resolvedContractId, 'BOOKING_CONTRACT_ID');
+    validateRpcUrl(resolvedRpcUrl, 'STELLAR_RPC_URL');
+
+    if (!resolvedPassphrase) {
+      throw new Error(
+        'Stellar network passphrase is not configured; refusing to construct BookingClient.',
+      );
+    }
+
+    this.networkConfig = {
+      ...config,
+      bookingContractId: resolvedContractId,
+      rpcUrl: resolvedRpcUrl,
+      networkPassphrase: resolvedPassphrase,
+    };
+    this.contract = new Contract(resolvedContractId);
+    this.server = new rpc.Server(resolvedRpcUrl, {
+      allowHttp: resolvedRpcUrl.startsWith('http://'),
+    });
+    this.networkPassphrase = resolvedPassphrase;
+    this.breaker = new CircuitBreaker({
+      name: 'booking-contract-rpc',
+      failureThreshold: 5,
+      resetTimeoutMs: 30_000,
+    });
+  }
+
+  /** Network identity this client is bound to, for wallet comparison. */
+  getNetworkIdentity(): { networkPassphrase: string; network: string } {
+    return {
+      networkPassphrase: this.networkPassphrase,
+      network: this.networkConfig.network,
+    };
+  }
+
+  /** Current provider availability signal for operational health checks. */
+  getProviderHealth(): { available: boolean; state: string } {
+    return {
+      available: this.breaker.isClosed(),
+      state: this.breaker.getState(),
+    };
   }
 
   // ── Read-only queries ─────────────────────────────────────────────────────
@@ -356,33 +416,48 @@ export class BookingClient {
     method: string,
     args: xdr.ScVal[],
   ): Promise<xdr.ScVal> {
-    const sourceAccount = await this.server.getAccount(
-      process.env.STELLAR_SOURCE_ACCOUNT ||
-        'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+    // Guard every provider call with the circuit breaker and bounded retry so
+    // an outage fails fast and never produces a false escrow/paid state.
+    return this.breaker.execute(() =>
+      withBoundedRetry(
+        async () => {
+          const sourceAccount = await this.server.getAccount(
+            process.env.STELLAR_SOURCE_ACCOUNT ||
+              'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN',
+          );
+
+          const tx = new TransactionBuilder(sourceAccount, {
+            fee: '100',
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(this.contract.call(method, ...args))
+            .setTimeout(30)
+            .build();
+
+          const simResult = await this.server.simulateTransaction(tx);
+
+          if (rpc.Api.isSimulationError(simResult)) {
+            throw new Error(
+              `Contract simulation failed [${CONTRACT_NAME}@${ABI_VERSION}::${method}]: ${simResult.error}`,
+            );
+          }
+
+          const successResult =
+            simResult as rpc.Api.SimulateTransactionSuccessResponse;
+          if (!successResult.result?.retval) {
+            throw new Error(`No return value from ${method}`);
+          }
+
+          return successResult.result.retval;
+        },
+        {
+          maxAttempts: 3,
+          baseDelayMs: 250,
+          maxDelayMs: 2_000,
+          retryOn: (err) => !(err instanceof CircuitOpenError),
+        },
+      ),
     );
-
-    const tx = new TransactionBuilder(sourceAccount, {
-      fee: '100',
-      networkPassphrase: this.networkPassphrase,
-    })
-      .addOperation(this.contract.call(method, ...args))
-      .setTimeout(30)
-      .build();
-
-    const simResult = await this.server.simulateTransaction(tx);
-
-    if (rpc.Api.isSimulationError(simResult)) {
-      throw new Error(
-        `Contract simulation failed [${CONTRACT_NAME}@${ABI_VERSION}::${method}]: ${simResult.error}`,
-      );
-    }
-
-    const successResult = simResult as rpc.Api.SimulateTransactionSuccessResponse;
-    if (!successResult.result?.retval) {
-      throw new Error(`No return value from ${method}`);
-    }
-
-    return successResult.result.retval;
   }
 }
 
@@ -404,7 +479,7 @@ const TENANT = 'GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI';
 const TOKEN = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 
 function makeClient(): BookingClient {
-  return new BookingClient(TEST_CONTRACT_ID, TEST_RPC_URL);
+  return new BookingClient(TEST_CONTRACT_ID, TEST_RPC_URL, Networks.TESTNET);
 }
 
 /**
@@ -712,5 +787,29 @@ describe('BookingClient cross-contract ABI compatibility', () => {
       native(args[1]),
       'dispute_booking: arg[1] booking_id value must round-trip',
     ).toBe(7n);
+  });
+});
+
+describe('BookingClient network configuration validation', () => {
+  it('rejects a malformed contract ID at construction time', () => {
+    expect(
+      () => new BookingClient('not-a-contract-id', TEST_RPC_URL, Networks.TESTNET),
+    ).toThrow(/contract/i);
+  });
+
+  it('rejects a malformed RPC URL at construction time', () => {
+    expect(
+      () => new BookingClient(TEST_CONTRACT_ID, 'not-a-url', Networks.TESTNET),
+    ).toThrow(/rpc/i);
+  });
+
+  it('exposes the network identity for wallet comparison', () => {
+    const client = makeClient();
+    expect(client.getNetworkIdentity().networkPassphrase).toBe(Networks.TESTNET);
+  });
+
+  it('reports provider health as available before any failure', () => {
+    const client = makeClient();
+    expect(client.getProviderHealth().available).toBe(true);
   });
 });

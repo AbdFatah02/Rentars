@@ -17,11 +17,26 @@ export const STELLAR_NETWORKS = {
   },
 };
 
-export function getNetworkConfig(network: StellarNetwork = 'testnet') {
+/**
+ * The network identity reported by the backend. Populated by
+ * `fetchActiveNetwork()` so that the rest of the app never relies on a
+ * hardcoded default network.
+ */
+let activeNetwork: StellarNetwork | null = null;
+
+export function getActiveNetwork(): StellarNetwork | null {
+  return activeNetwork;
+}
+
+export function setActiveNetwork(network: StellarNetwork | null): void {
+  activeNetwork = network;
+}
+
+export function getNetworkConfig(network: StellarNetwork = activeNetwork ?? 'testnet') {
   return STELLAR_NETWORKS[network];
 }
 
-export function getHorizonServer(network: StellarNetwork = 'testnet') {
+export function getHorizonServer(network: StellarNetwork = activeNetwork ?? 'testnet') {
   const config = getNetworkConfig(network);
   return new StellarSdk.Horizon.Server(config.horizonUrl);
 }
@@ -77,11 +92,12 @@ export function normalizeNetwork(value: unknown): StellarNetwork | null {
 
 /**
  * Fetch the active network configuration from the backend.
- * Falls back to testnet if the backend cannot be reached, but marks the
- * result as unverified so callers can decide whether to proceed.
+ * The backend is the single source of truth for network identity; if it
+ * cannot be reached or returns an unrecognized network, the result is marked
+ * as unverified and `network` is null so callers can refuse to proceed.
  */
 export async function fetchActiveNetwork(): Promise<{
-  network: StellarNetwork;
+  network: StellarNetwork | null;
   verified: boolean;
 }> {
   try {
@@ -92,18 +108,22 @@ export async function fetchActiveNetwork(): Promise<{
     });
 
     if (!response.ok) {
-      return { network: 'testnet', verified: false };
+      setActiveNetwork(null);
+      return { network: null, verified: false };
     }
 
     const data = (await response.json()) as { network?: unknown };
     const network = normalizeNetwork(data?.network);
     if (!network) {
-      return { network: 'testnet', verified: false };
+      setActiveNetwork(null);
+      return { network: null, verified: false };
     }
 
+    setActiveNetwork(network);
     return { network, verified: true };
   } catch {
-    return { network: 'testnet', verified: false };
+    setActiveNetwork(null);
+    return { network: null, verified: false };
   }
 }
 
@@ -157,9 +177,17 @@ export async function assertWalletNetwork(expectedNetwork: StellarNetwork): Prom
 /**
  * Resolve the active network from the backend and verify the wallet agrees.
  * Returns the validated network so callers can use it for signing.
+ * Throws if the backend network cannot be determined or the wallet does not
+ * match the backend transaction network.
  */
 export async function resolveAndValidateNetwork(): Promise<StellarNetwork> {
-  const { network } = await fetchActiveNetwork();
+  const { network, verified } = await fetchActiveNetwork();
+  if (!verified || !network) {
+    throw new Error(
+      'Unable to determine the active Stellar network from the backend. ' +
+        'Refusing to sign transactions until the network configuration is verified.',
+    );
+  }
   await assertWalletNetwork(network);
   return network;
 }

@@ -22,6 +22,92 @@ import { isUserSuspended } from './userModeration.service.js';
 import { writeAuditLog } from './auditLog.service.js';
 import type { ServiceResponse } from './index.js';
 
+// ─── Access control ────────────────────────────────────────────────────────────
+
+/**
+ * Non-enumerating error returned whenever a caller is not an eligible
+ * participant of the booking/thread. It deliberately does not distinguish
+ * between "thread does not exist", "booking not found", and "not a
+ * participant", so callers cannot probe for the existence of threads.
+ */
+const ACCESS_DENIED_ERROR = 'Conversation not found';
+
+/**
+ * A booking is considered "active" for messaging while it is not cancelled
+ * or rejected. Completed bookings remain readable (for dispute/history
+ * purposes) but are closed to new messages. Deleted accounts are never
+ * eligible participants.
+ */
+const CLOSED_BOOKING_STATUSES = new Set(['cancelled', 'canceled', 'rejected', 'declined']);
+
+interface BookingParticipantRow {
+  id: string;
+  property_id: string;
+  tenant_id: string | null;
+  host_id: string | null;
+  status: string | null;
+}
+
+interface ResolvedBooking {
+  booking: BookingParticipantRow;
+  /** The other eligible participant (never the caller). */
+  counterpartId: string;
+  /** True when the booking is closed to new messages. */
+  isClosed: boolean;
+}
+
+/**
+ * Resolve a booking from trusted storage and verify that `userId` is an
+ * eligible participant. Never trusts caller-supplied participant ids.
+ *
+ * Returns `null` for any failure (missing booking, non-participant, deleted
+ * account) so callers can respond with a single non-enumerating error.
+ */
+async function resolveBookingForParticipant(
+  bookingId: string,
+  userId: string,
+): Promise<ResolvedBooking | null> {
+  if (!bookingId || !userId) return null;
+
+  const { data, error } = await supabase
+    .from('bookings')
+    .select('id, property_id, tenant_id, host_id, status')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (error || !data) return null;
+
+  const booking = data as BookingParticipantRow;
+
+  const isTenant = booking.tenant_id === userId;
+  const isHost = booking.host_id === userId;
+  if (!isTenant && !isHost) return null;
+
+  const counterpartId = isTenant ? booking.host_id : booking.tenant_id;
+  if (!counterpartId || counterpartId === userId) return null;
+
+  // Deleted accounts are not eligible participants. Check both sides so a
+  // deleted counterpart cannot be messaged and a deleted caller cannot read.
+  const { data: users, error: usersError } = await supabase
+    .from('users')
+    .select('id, deleted_at')
+    .in('id', [userId, counterpartId]);
+
+  if (usersError) return null;
+
+  const rows = (users ?? []) as Array<{ id: string; deleted_at: string | null }>;
+  const caller = rows.find((u) => u.id === userId);
+  const counterpart = rows.find((u) => u.id === counterpartId);
+
+  if (!caller || caller.deleted_at) return null;
+  if (!counterpart || counterpart.deleted_at) return null;
+
+  const status = (booking.status ?? '').toLowerCase();
+  const isClosed = CLOSED_BOOKING_STATUSES.has(status);
+
+  return { booking, counterpartId, isClosed };
+}
+
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
 /** Maximum message body length (characters, after sanitisation). */
@@ -209,38 +295,36 @@ async function checkUserRateLimit(
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
- * Send a message about a property. If `recipientId` is omitted, the message
- * is addressed to the property's host (owner) — this is how a tenant starts
- * an inquiry without ever needing to know the host's user id up front.
+ * Send a message about a booking. The booking is resolved from trusted
+ * storage and the authenticated `senderId` must be one of its eligible
+ * participants; any caller-supplied `recipientId` is ignored so request-body
+ * identities can never override the authenticated actor.
  *
  * Abuse prevention flow:
- *  1. Block check (bidirectional).
- *  2. Daily per-conversation limit.
- *  3. Link safety: reject unsafe protocol links; flag shortener links.
- *  4. Sanitise body (HTML-strip + length cap).
+ *  1. Participant check against the booking.
+ *  2. Block check (bidirectional).
+ *  3. Daily per-conversation limit.
+ *  4. Link safety: reject unsafe protocol links; flag shortener links.
+ *  5. Sanitise body (HTML-strip + length cap).
  */
 export async function sendMessage(
   senderId: string,
-  propertyId: string,
+  bookingId: string,
   body: string,
-  recipientId?: string,
+  _recipientId?: string,
 ): Promise<ServiceResponse<Message>> {
-  // ── Resolve property & recipient ─────────────────────────────────────────────
-  const { data: property, error: propertyError } = await supabase
-    .from('properties')
-    .select('id, owner_id')
-    .eq('id', propertyId)
-    .single();
-
-  if (propertyError || !property) {
-    return { success: false, error: 'Property not found' };
+  // ── Resolve booking & verify participant ─────────────────────────────────────
+  const resolved = await resolveBookingForParticipant(bookingId, senderId);
+  if (!resolved) {
+    return { success: false, error: ACCESS_DENIED_ERROR };
   }
 
-  const resolvedRecipientId = recipientId || (property as { owner_id: string }).owner_id;
-
-  if (resolvedRecipientId === senderId) {
-    return { success: false, error: 'You cannot message yourself' };
+  if (resolved.isClosed) {
+    return { success: false, error: 'This booking is closed to new messages' };
   }
+
+  const propertyId = resolved.booking.property_id;
+  const resolvedRecipientId = resolved.counterpartId;
 
   // ── 0. Suspension check ───────────────────────────────────────────────────────
   // Suspended accounts cannot initiate or reply to messages. Read access is
@@ -368,8 +452,11 @@ export async function sendMessage(
 }
 
 /**
- * List the conversation between the caller and another user, scoped to a
- * single property. Both participants may call this for their own thread.
+ * List the conversation for a booking. The booking is resolved from trusted
+ * storage and the caller must be an eligible participant; any caller-supplied
+ * counterpart identifier is ignored. Completed bookings remain readable for
+ * history/dispute purposes; cancelled/rejected bookings and deleted accounts
+ * are denied with a non-enumerating error.
  *
  * Read access is deliberately NOT gated on suspension status: suspended users
  * (and moderators reviewing a dispute) must still be able to read existing
@@ -377,39 +464,78 @@ export async function sendMessage(
  */
 export async function getConversation(
   userId: string,
-  otherUserId: string,
-  propertyId: string,
+  bookingId: string,
+  _otherUserId?: string,
 ): Promise<ServiceResponse<Message[]>> {
+  const resolved = await resolveBookingForParticipant(bookingId, userId);
+  if (!resolved) {
+    return { success: false, error: ACCESS_DENIED_ERROR };
+  }
+
+  const { booking, counterpartId } = resolved;
+
   const { data, error } = await supabase
     .from('messages')
     .select('*')
-    .eq('property_id', propertyId)
+    .eq('property_id', booking.property_id)
     .or(
-      `and(sender_id.eq.${userId},recipient_id.eq.${otherUserId}),and(sender_id.eq.${otherUserId},recipient_id.eq.${userId})`,
+      `and(sender_id.eq.${userId},recipient_id.eq.${counterpartId}),and(sender_id.eq.${counterpartId},recipient_id.eq.${userId})`,
     )
     .order('created_at', { ascending: true });
 
-  if (error) return { success: false, error: error.message };
+  if (error) return { success: false, error: ACCESS_DENIED_ERROR };
   return { success: true, data: (data ?? []) as Message[] };
 }
 
 /**
- * Mark a message read. Only the recipient may mark their own inbound message.
+ * Mark a message read. The message's booking is resolved from trusted storage
+ * and only an eligible participant who is the message recipient may mark it
+ * read. Non-participants and non-recipients receive the same non-enumerating
+ * error so message existence is never disclosed.
  */
 export async function markMessageRead(
   messageId: string,
   userId: string,
 ): Promise<ServiceResponse<Message>> {
+  const { data: existing, error: fetchError } = await supabase
+    .from('messages')
+    .select('id, property_id, sender_id, recipient_id, booking_id')
+    .eq('id', messageId)
+    .maybeSingle();
+
+  if (fetchError || !existing) {
+    return { success: false, error: ACCESS_DENIED_ERROR };
+  }
+
+  const messageRow = existing as {
+    id: string;
+    property_id: string;
+    sender_id: string;
+    recipient_id: string;
+    booking_id?: string | null;
+  };
+
+  if (messageRow.recipient_id !== userId) {
+    return { success: false, error: ACCESS_DENIED_ERROR };
+  }
+
+  // Verify the caller is still an eligible participant of the booking.
+  if (messageRow.booking_id) {
+    const resolved = await resolveBookingForParticipant(messageRow.booking_id, userId);
+    if (!resolved) {
+      return { success: false, error: ACCESS_DENIED_ERROR };
+    }
+  }
+
   const { data, error } = await supabase
     .from('messages')
     .update({ read_at: new Date().toISOString() })
     .eq('id', messageId)
     .eq('recipient_id', userId)
     .select()
-    .single();
+    .maybeSingle();
 
-  if (error) return { success: false, error: error.message };
-  if (!data) return { success: false, error: 'Message not found' };
+  if (error || !data) return { success: false, error: ACCESS_DENIED_ERROR };
 
   return { success: true, data: data as Message };
 }

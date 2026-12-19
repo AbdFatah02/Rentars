@@ -60,6 +60,34 @@ export interface CircuitStatusInfo {
   openedAt: number | null;
   /** Milliseconds until the circuit transitions from OPEN → HALF_OPEN. */
   msUntilHalfOpen: number | null;
+  /** True when new submissions are currently accepted (CLOSED or HALF_OPEN with capacity). */
+  available: boolean;
+  /** Operator/user-facing availability label. */
+  availability: ProviderAvailability;
+}
+
+export type ProviderAvailability = 'available' | 'degraded' | 'unavailable';
+
+export interface ProviderHealthSignal {
+  provider: string;
+  availability: ProviderAvailability;
+  state: CircuitState;
+  failureCount: number;
+  openedAt: number | null;
+  msUntilHalfOpen: number | null;
+  /** True when the provider is currently rejecting new submissions. */
+  circuitOpen: boolean;
+  /** True when a probe request is permitted (HALF_OPEN with remaining capacity). */
+  probeAllowed: boolean;
+  checkedAt: number;
+}
+
+export interface ProviderHealthSummary {
+  status: 'healthy' | 'degraded' | 'unhealthy';
+  checkedAt: number;
+  providers: ProviderHealthSignal[];
+  /** Providers that are currently unavailable (circuit OPEN). */
+  unavailableProviders: string[];
 }
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
@@ -269,13 +297,161 @@ export async function getCircuitStatus(provider: string): Promise<CircuitStatusI
     msUntilHalfOpen = Math.max(0, config.openDurationMs - elapsed);
   }
 
+  let probeAllowed = false;
+  if (storedState === 'HALF_OPEN') {
+    const countStr = await redisClient.get(halfOpenCountKey(provider));
+    const count = countStr ? parseInt(countStr, 10) : 0;
+    probeAllowed = count < config.halfOpenMaxRequests;
+  }
+
+  const available = storedState === 'CLOSED' || probeAllowed;
+  const availability: ProviderAvailability =
+    storedState === 'CLOSED'
+      ? 'available'
+      : storedState === 'HALF_OPEN'
+        ? probeAllowed
+          ? 'degraded'
+          : 'unavailable'
+        : 'unavailable';
+
   return {
     provider,
     state: storedState,
     failureCount,
     openedAt,
     msUntilHalfOpen,
+    available,
+    availability,
   };
+}
+
+/**
+ * Build a health signal for a single provider, suitable for health and
+ * reconciliation endpoints. Read-only — performs no state mutations.
+ */
+export async function getProviderHealth(provider: string): Promise<ProviderHealthSignal> {
+  const status = await getCircuitStatus(provider);
+  const config = getConfig(provider);
+
+  let probeAllowed = false;
+  if (status.state === 'HALF_OPEN') {
+    const countStr = await redisClient.get(halfOpenCountKey(provider));
+    const count = countStr ? parseInt(countStr, 10) : 0;
+    probeAllowed = count < config.halfOpenMaxRequests;
+  }
+
+  return {
+    provider,
+    availability: status.availability,
+    state: status.state,
+    failureCount: status.failureCount,
+    openedAt: status.openedAt,
+    msUntilHalfOpen: status.msUntilHalfOpen,
+    circuitOpen: status.state === 'OPEN',
+    probeAllowed,
+    checkedAt: Date.now(),
+  };
+}
+
+/**
+ * Aggregate health across all known providers (or a supplied list).
+ * Used by operational health endpoints to surface provider availability.
+ */
+export async function getProvidersHealthSummary(
+  providers: readonly string[] = KNOWN_PROVIDERS,
+): Promise<ProviderHealthSummary> {
+  const signals = await Promise.all(providers.map((p) => getProviderHealth(p)));
+  const unavailableProviders = signals
+    .filter((s) => s.availability === 'unavailable')
+    .map((s) => s.provider);
+
+  const degraded = signals.some((s) => s.availability === 'degraded');
+
+  const status: ProviderHealthSummary['status'] =
+    unavailableProviders.length === signals.length && signals.length > 0
+      ? 'unhealthy'
+      : unavailableProviders.length > 0 || degraded
+        ? 'degraded'
+        : 'healthy';
+
+  return {
+    status,
+    checkedAt: Date.now(),
+    providers: signals,
+    unavailableProviders,
+  };
+}
+
+// ─── Bounded retry integration ────────────────────────────────────────────────
+
+export interface BoundedRetryOptions {
+  /** Maximum number of attempts (including the first). Defaults to 3. */
+  maxAttempts?: number;
+  /** Base delay in ms between attempts (exponential backoff). Defaults to 250. */
+  baseDelayMs?: number;
+  /** Maximum delay in ms between attempts. Defaults to 2_000. */
+  maxDelayMs?: number;
+  /** Optional predicate to decide whether an error is retryable. */
+  isRetryable?: (error: unknown) => boolean;
+}
+
+const DEFAULT_RETRY_OPTIONS: Required<Omit<BoundedRetryOptions, 'isRetryable'>> = {
+  maxAttempts: 3,
+  baseDelayMs: 250,
+  maxDelayMs: 2_000,
+};
+
+function defaultIsRetryable(error: unknown): boolean {
+  if (error instanceof PaymentCircuitOpenError) return false;
+  return true;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Execute a provider operation with a bounded retry policy that respects the
+ * circuit breaker. The circuit is checked before each attempt; a successful
+ * call records success, and a failed call records failure. Retries are capped
+ * by `maxAttempts` and back off exponentially up to `maxDelayMs`.
+ *
+ * This helper is intended for NEW submissions only — never for in-flight
+ * confirmation polling.
+ */
+export async function executeWithBoundedRetry<T>(
+  provider: string,
+  operation: () => Promise<T>,
+  options: BoundedRetryOptions = {},
+): Promise<T> {
+  const maxAttempts = options.maxAttempts ?? DEFAULT_RETRY_OPTIONS.maxAttempts;
+  const baseDelayMs = options.baseDelayMs ?? DEFAULT_RETRY_OPTIONS.baseDelayMs;
+  const maxDelayMs = options.maxDelayMs ?? DEFAULT_RETRY_OPTIONS.maxDelayMs;
+  const isRetryable = options.isRetryable ?? defaultIsRetryable;
+
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await checkCircuit(provider);
+
+    try {
+      const result = await operation();
+      await recordSuccess(provider);
+      return result;
+    } catch (error) {
+      lastError = error;
+      await recordFailure(provider);
+
+      if (attempt >= maxAttempts || !isRetryable(error)) {
+        throw error;
+      }
+
+      const delay = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      await sleep(delay);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Bounded retry exhausted');
 }
 
 /**

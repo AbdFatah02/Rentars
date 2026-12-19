@@ -92,20 +92,50 @@ const envSchema = z.object({
   // passphrase, RPC endpoint and contract IDs.  The passphrase is derived
   // from this value (never supplied free-form) so a mismatched passphrase
   // cannot be configured by accident.
+  //
+  // There is deliberately NO silent default: a deployment that forgets to
+  // declare its network must fail startup rather than quietly running
+  // against testnet.  Local development may opt into the testnet default by
+  // setting STELLAR_ALLOW_LOCAL_DEFAULTS=true (rejected in production).
   STELLAR_NETWORK: z
-    .enum(['testnet', 'mainnet'])
-    .default('testnet'),
+    .enum(['testnet', 'mainnet'], {
+      errorMap: () => ({ message: "STELLAR_NETWORK must be 'testnet' or 'mainnet'" }),
+    })
+    .optional(),
+
+  // Explicit opt-in for local development defaults (testnet network + public
+  // testnet RPC).  Never permitted in production.
+  STELLAR_ALLOW_LOCAL_DEFAULTS: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
 
   // Optional override of the default RPC endpoint for the active network.
   // When unset, the network's canonical public RPC URL is used.
-  STELLAR_RPC_URL: z.string().url().optional(),
+  STELLAR_RPC_URL: z
+    .string()
+    .url('STELLAR_RPC_URL must be a valid URL')
+    .refine(
+      (v) => v.startsWith('https://') || v.startsWith('http://localhost') || v.startsWith('http://127.0.0.1'),
+      'STELLAR_RPC_URL must use https:// (http:// is only allowed for localhost)',
+    )
+    .optional(),
 
   // Optional explicit network passphrase.  When provided it MUST match the
   // passphrase derived from STELLAR_NETWORK, otherwise startup fails.
   STELLAR_NETWORK_PASSPHRASE: z.string().optional(),
 
-  PROPERTY_LISTING_CONTRACT_ID: z.string().optional(),
-  BOOKING_CONTRACT_ID: z.string().optional(),
+  // Soroban contract IDs.  Validated as Stellar contract (C...) addresses so
+  // a truncated or malformed ID fails startup instead of producing failed
+  // on-chain calls.
+  PROPERTY_LISTING_CONTRACT_ID: z
+    .string()
+    .regex(/^C[A-Z2-7]{55}$/, 'PROPERTY_LISTING_CONTRACT_ID must be a valid Stellar contract ID (C…, 56 chars)')
+    .optional(),
+  BOOKING_CONTRACT_ID: z
+    .string()
+    .regex(/^C[A-Z2-7]{55}$/, 'BOOKING_CONTRACT_ID must be a valid Stellar contract ID (C…, 56 chars)')
+    .optional(),
 
   // ── Contract deployment manifest verification ─────────────────────────────
   // Path or URL to the integrity-checked deployment manifest produced by the
@@ -598,10 +628,36 @@ const envSchema = z.object({
   }
 
   // ── Stellar network consistency ─────────────────────────────────────────
+  // STELLAR_NETWORK has no silent default.  Local development may opt into
+  // the testnet default explicitly; every other environment must declare it.
+  if (value.STELLAR_NETWORK === undefined) {
+    if (value.STELLAR_ALLOW_LOCAL_DEFAULTS && value.NODE_ENV !== 'production') {
+      // Resolved to testnet below via resolveStellarNetwork().
+    } else {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['STELLAR_NETWORK'],
+        message:
+          'STELLAR_NETWORK is required (set it to "testnet" or "mainnet"; ' +
+          'local development may opt into the testnet default with STELLAR_ALLOW_LOCAL_DEFAULTS=true)',
+      });
+    }
+  }
+
+  if (value.STELLAR_ALLOW_LOCAL_DEFAULTS && value.NODE_ENV === 'production') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['STELLAR_ALLOW_LOCAL_DEFAULTS'],
+      message: 'STELLAR_ALLOW_LOCAL_DEFAULTS must not be enabled in production',
+    });
+  }
+
+  const activeNetwork = value.STELLAR_NETWORK ?? 'testnet';
+
   // The passphrase is derived from STELLAR_NETWORK.  If an explicit
   // passphrase is supplied it must agree, so a mainnet/testnet mismatch is
   // rejected at startup rather than producing unusable transactions.
-  const derivedPassphrase = STELLAR_NETWORK_PASSPHRASES[value.STELLAR_NETWORK];
+  const derivedPassphrase = STELLAR_NETWORK_PASSPHRASES[activeNetwork];
   if (
     value.STELLAR_NETWORK_PASSPHRASE !== undefined &&
     value.STELLAR_NETWORK_PASSPHRASE !== derivedPassphrase
@@ -610,8 +666,18 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ['STELLAR_NETWORK_PASSPHRASE'],
       message:
-        `STELLAR_NETWORK_PASSPHRASE does not match STELLAR_NETWORK='${value.STELLAR_NETWORK}' ` +
+        `STELLAR_NETWORK_PASSPHRASE does not match STELLAR_NETWORK='${activeNetwork}' ` +
         `(expected '${derivedPassphrase}')`,
+    });
+  }
+
+  // A manifest describing a different network than the active one is a
+  // deployment misconfiguration, regardless of NODE_ENV.
+  if (value.CONTRACT_MANIFEST_NETWORK && value.CONTRACT_MANIFEST_NETWORK !== activeNetwork) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['CONTRACT_MANIFEST_NETWORK'],
+      message: `CONTRACT_MANIFEST_NETWORK ('${value.CONTRACT_MANIFEST_NETWORK}') must match STELLAR_NETWORK ('${activeNetwork}')`,
     });
   }
 
@@ -665,11 +731,21 @@ const envSchema = z.object({
     });
   }
 
-  if (value.CONTRACT_MANIFEST_NETWORK && value.CONTRACT_MANIFEST_NETWORK !== value.STELLAR_NETWORK) {
+  // Production must declare the contract IDs it operates with — a missing ID
+  // would otherwise surface as a runtime failure on the first payment.
+  if (!value.PROPERTY_LISTING_CONTRACT_ID) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      path: ['CONTRACT_MANIFEST_NETWORK'],
-      message: `CONTRACT_MANIFEST_NETWORK ('${value.CONTRACT_MANIFEST_NETWORK}') must match STELLAR_NETWORK ('${value.STELLAR_NETWORK}')`,
+      path: ['PROPERTY_LISTING_CONTRACT_ID'],
+      message: 'PROPERTY_LISTING_CONTRACT_ID is required in production',
+    });
+  }
+
+  if (!value.BOOKING_CONTRACT_ID) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['BOOKING_CONTRACT_ID'],
+      message: 'BOOKING_CONTRACT_ID is required in production',
     });
   }
 
@@ -786,10 +862,28 @@ export interface StellarNetworkConfig {
   };
 }
 
+/**
+ * Resolve the active network.  Validation guarantees STELLAR_NETWORK is set
+ * unless local defaults were explicitly opted into outside production.
+ */
+export function resolveStellarNetwork(
+  network: StellarNetwork | undefined,
+  allowLocalDefaults: boolean,
+): StellarNetwork {
+  if (network) return network;
+  if (allowLocalDefaults) return 'testnet';
+  throw new Error('STELLAR_NETWORK is not configured');
+}
+
+const activeStellarNetwork = resolveStellarNetwork(
+  env.STELLAR_NETWORK,
+  env.STELLAR_ALLOW_LOCAL_DEFAULTS,
+);
+
 export const stellarConfig: Readonly<StellarNetworkConfig> = Object.freeze({
-  network: env.STELLAR_NETWORK,
-  networkPassphrase: STELLAR_NETWORK_PASSPHRASES[env.STELLAR_NETWORK],
-  rpcUrl: env.STELLAR_RPC_URL ?? STELLAR_DEFAULT_RPC_URLS[env.STELLAR_NETWORK],
+  network: activeStellarNetwork,
+  networkPassphrase: STELLAR_NETWORK_PASSPHRASES[activeStellarNetwork],
+  rpcUrl: env.STELLAR_RPC_URL ?? STELLAR_DEFAULT_RPC_URLS[activeStellarNetwork],
   propertyListingContractId: env.PROPERTY_LISTING_CONTRACT_ID,
   bookingContractId: env.BOOKING_CONTRACT_ID,
   confirmation: Object.freeze({
