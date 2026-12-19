@@ -59,7 +59,9 @@ export type AdminScope =
   // Notification monitoring (added: feature 2)
   | 'admin:notifications:read'
   // Abuse reports (added: feature 4)
-  | 'admin:abuse:read';
+  | 'admin:abuse:read'
+  // Reported message evidence (issue #960): restricted to authorized reviewers
+  | 'admin:moderation:messages:evidence';
 
 // ── Scopes that require dual approval ────────────────────────────────────────
 
@@ -101,6 +103,7 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:email:read',
     'admin:notifications:read',
     'admin:abuse:read',
+    'admin:moderation:messages:evidence',
   ],
   moderator: [
     'admin:dashboard:read',
@@ -119,6 +122,7 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:audit:read',
     'admin:notifications:read',
     'admin:abuse:read',
+    'admin:moderation:messages:evidence',
   ],
   support: [
     'admin:users:read',

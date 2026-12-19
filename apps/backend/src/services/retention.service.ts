@@ -917,6 +917,62 @@ async function purgeFailedPaymentIntents(
 }
 
 /**
+ * Purge message report evidence past the retention window.
+ * Policy: closed reports (status in resolved/dismissed) older than
+ * RETENTION_MESSAGE_REPORTS_DAYS days are removed together with their
+ * separately-stored evidence.  Open reports (pending/reviewing) are never
+ * touched, and any report covered by an active legal hold is skipped.
+ */
+async function purgeMessageReports(
+  batchSize: number,
+  dryRun: boolean,
+  maxBatches: number,
+): Promise<RetentionJobResult> {
+  const label = 'message_reports';
+  try {
+    const heldIds = await getHeldIds(label);
+    const cutoff = daysAgo(windows().messageReportsDays);
+
+    const fetchIds = async (): Promise<string[]> => {
+      let q = supabase
+        .from('message_reports')
+        .select('id')
+        .in('status', ['resolved', 'dismissed'])
+        .lt('created_at', cutoff)
+        .limit(batchSize);
+      if (heldIds.size > 0) {
+        q = q.not('id', 'in', `(${buildHoldExclusion(heldIds).join(',')})`);
+      }
+      const { data, error } = await q;
+      if (error) throw new Error(error.message);
+      return (data ?? []).map((r: { id: string }) => r.id);
+    };
+
+    let countQuery = supabase
+      .from('message_reports')
+      .select('id', { count: 'exact', head: true })
+      .in('status', ['resolved', 'dismissed'])
+      .lt('created_at', cutoff);
+    if (heldIds.size > 0) {
+      countQuery = countQuery.not('id', 'in', `(${buildHoldExclusion(heldIds).join(',')})`);
+    }
+
+    const { count: eligible } = await countQuery;
+    const eligibleCount = eligible ?? 0;
+    const heldSkipped = heldIds.size;
+
+    if (eligibleCount === 0) {
+      return { class: label, deleted: 0, eligible: 0, retained: heldSkipped, held_skipped: heldSkipped, failed: false, batches: 0, has_more: false };
+    }
+
+    const { deleted, batches, has_more } = await runBatchedDelete(label, batchSize, maxBatches, dryRun, fetchIds);
+    return { class: label, deleted, eligible: eligibleCount, retained: heldSkipped, held_skipped: heldSkipped, failed: false, batches, has_more };
+  } catch (err) {
+    return { class: label, deleted: 0, eligible: 0, retained: 0, held_skipped: 0, failed: true, batches: 0, has_more: false, error: String(err) };
+  }
+}
+
+/**
  * Purge audit-log entries past the retention window.
  *
  * Audit logs are append-only and cannot be deleted through ordinary

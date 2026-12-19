@@ -1,13 +1,18 @@
 import { Router } from 'express';
 import { authenticate, requireRole } from '../middleware/auth.middleware.js';
+import { requireAdminRole, requireScope } from '../middleware/admin.middleware.js';
+import { reportRateLimiter } from '../middleware/rateLimit.middleware.js';
 import { validateBody } from '../validators/booking.validator.js';
 import {
   createReportSchema,
   resolveReportSchema,
   createExportSchema,
+  createMessageReportSchema,
 } from '../validators/report.validator.js';
 import {
   createReport,
+  createMessageReportHandler,
+  getMessageReportEvidenceHandler,
   listReportsHandler,
   resolveReportHandler,
   assignReportHandler,
@@ -30,7 +35,26 @@ import {
 const router = Router();
 
 // POST /api/v1/reports — report a listing or review
-router.post('/', authenticate, validateBody(createReportSchema), createReport);
+router.post('/', authenticate, reportRateLimiter, validateBody(createReportSchema), createReport);
+
+// POST /api/v1/reports/messages — report a booking message (rate-limited)
+router.post(
+  '/messages',
+  authenticate,
+  reportRateLimiter,
+  validateBody(createMessageReportSchema),
+  createMessageReportHandler,
+);
+
+// GET /api/v1/reports/messages/:id/evidence — retrieve reported message evidence
+// (moderator-only, requires the message-evidence scope; access is audited)
+router.get(
+  '/messages/:id/evidence',
+  authenticate,
+  requireAdminRole,
+  requireScope('admin:moderation:messages:evidence'),
+  getMessageReportEvidenceHandler,
+);
 
 // Moderator/admin role boundary for the moderation queue and workflow actions.
 const requireModerator = requireRole('admin', 'moderator');

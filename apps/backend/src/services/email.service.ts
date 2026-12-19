@@ -28,7 +28,11 @@ export type BookingEmailData = {
   totalPrice: number;
   checkInTime?: string;
   checkOutTime?: string;
-  /** Signed per-recipient URL for preference management (optional). */
+  /**
+   * Signed per-recipient URL for preference management (optional).
+   * Must point to the confirmation page (GET-safe, no state change) so
+   * email scanners that prefetch links cannot trigger preference changes.
+   */
   preferencesUrl?: string;
 };
 
@@ -78,7 +82,11 @@ export interface DetailedBookingEmailData {
   /** Public host contact note — what the host has shared about contact policy. */
   hostContactPolicy?: string;
 
-  /** Signed per-recipient preference management URL. */
+  /**
+   * Signed per-recipient preference management URL.
+   * Must point to the confirmation page (GET-safe, no state change) so
+   * email scanners that prefetch links cannot trigger preference changes.
+   */
   preferencesUrl?: string;
 }
 
@@ -190,6 +198,29 @@ async function send(
 }
 
 // ─── Shared template fragments ────────────────────────────────────────────────
+
+/**
+ * Builds the footer preference/unsubscribe link block.
+ *
+ * The link is intentionally a plain GET link to a confirmation page — the
+ * confirmation page must require an explicit user action (POST) before any
+ * preference is changed. This keeps email clients that prefetch links from
+ * unintentionally unsubscribing recipients.
+ *
+ * The token is only ever placed in the query string of the confirmation URL
+ * (never in a one-click action URL) and the URL is HTML-escaped.
+ */
+function preferencesFooterHtml(preferencesUrl?: string): string {
+  if (!preferencesUrl) return '';
+  const safeUrl = escapeHtml(preferencesUrl);
+  return `
+    <p style="margin:24px 0 0;padding-top:16px;border-top:1px solid #E5E7EB;
+              font-size:12px;color:#6B7280;line-height:1.6;">
+      You are receiving this email because of your Rentars account activity.
+      <a href="${safeUrl}" style="color:#2563EB;">Manage your email preferences</a>
+      (opens a confirmation page — no changes are made until you confirm).
+    </p>`;
+}
 
 function bookingDetailsHtml(data: BookingEmailData): string {
   return `
@@ -477,7 +508,8 @@ export const emailService = {
       ${bookingDetailsHtml(data)}
       <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">
         You'll receive another email once the host confirms your stay.
-      </p>`;
+      </p>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Received — Rentars',
@@ -497,7 +529,8 @@ export const emailService = {
         has been <strong style="color:#16A34A;">confirmed</strong> by the host!
       </p>
       ${bookingDetailsHtml(data)}
-      <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">Safe travels, and enjoy your stay.</p>`;
+      <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">Safe travels, and enjoy your stay.</p>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Confirmed — Rentars',
@@ -520,7 +553,8 @@ export const emailService = {
       <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">
         If you did not request this cancellation or have questions, please
         <a href="${escapeHtml(supportUrl)}" style="color:#2563EB;">contact support</a>.
-      </p>`;
+      </p>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Cancelled — Rentars',
@@ -574,7 +608,8 @@ export const emailService = {
           and will be released to the host at the end of your stay.
           If you have any issues, contact support before the escrow is released.
         </p>
-      </div>`;
+      </div>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Confirmed — Rentars',
@@ -609,7 +644,8 @@ export const emailService = {
           The tenant's payment of <strong>${data.totalPrice.toFixed(2)} USDC</strong>
           is held in escrow and will be released to you after the stay is completed.
         </p>
-      </div>`;
+      </div>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'New Booking — Rentars',

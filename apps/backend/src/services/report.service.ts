@@ -7,7 +7,7 @@ import { supabase } from '../config/supabase.js';
 import { createNotification, shouldSendInApp } from './notification.service.js';
 import type { ServiceResponse } from './index.js';
 
-export type ReportTargetType = 'property' | 'review';
+export type ReportTargetType = 'property' | 'review' | 'message';
 export type ReportStatus = 'pending' | 'resolved' | 'dismissed' | 'escalated';
 export type ReportSeverity = 'low' | 'medium' | 'high' | 'critical';
 export type AppealStatus = 'none' | 'pending' | 'approved' | 'denied';
@@ -531,6 +531,19 @@ async function loadReportTarget(
     return { success: true, data: { ownerId: row.owner_id } };
   }
 
+  if (targetType === 'message') {
+    const { data, error } = await supabase
+      .from('messages')
+      .select('id, sender_id, deleted_at')
+      .eq('id', targetId)
+      .maybeSingle();
+
+    if (error || !data || (data as { deleted_at: string | null }).deleted_at) {
+      return { success: false, error: 'Reported message not found', statusCode: 404 };
+    }
+    return { success: true, data: { ownerId: (data as { sender_id: string }).sender_id } };
+  }
+
   const { data, error } = await supabase
     .from('reviews')
     .select('id')
@@ -634,6 +647,9 @@ export async function submitReport(
   }
   if (targetType === 'property' && target.data?.ownerId === reporterId) {
     return { success: false, error: 'You cannot report your own listing', statusCode: 422 };
+  }
+  if (targetType === 'message' && target.data?.ownerId === reporterId) {
+    return { success: false, error: 'You cannot report your own message', statusCode: 422 };
   }
 
   // Deduplication / cooldown: one report per reporter + target per window.
@@ -1494,6 +1510,40 @@ export async function reviewAppeal(
   }
 
   return { success: true, data: result };
+}
+
+/**
+ * Fetch the reported evidence for a message report. Access is restricted to
+ * authorized reviewers and delegated to the message evidence access path, which
+ * enforces participant/reviewer policy. Every access is audited.
+ */
+export async function getMessageReportEvidence(
+  reportId: string,
+  reviewerId: string,
+): Promise<ServiceResponse<{ reportId: string; messageId: string; evidence: unknown }>> {
+  const loaded = await loadReport(reportId);
+  if (!loaded.success || !loaded.data) return loaded;
+  const report = loaded.data;
+
+  if (report.target_type !== 'message') {
+    return { success: false, error: 'This report is not a message report', statusCode: 400 };
+  }
+
+  const { getMessageEvidenceForReviewer } = await import('./message.service.js');
+  const evidence = await getMessageEvidenceForReviewer(report.target_id, reviewerId);
+  if (!evidence.success) {
+    return { success: false, error: evidence.error, statusCode: evidence.statusCode };
+  }
+
+  const { record } = await import('./auditLog.service.js');
+  await record(reviewerId, 'report.evidence.viewed', 'report', reportId, {
+    messageId: report.target_id,
+  });
+
+  return {
+    success: true,
+    data: { reportId, messageId: report.target_id, evidence: evidence.data },
+  };
 }
 
 /**
