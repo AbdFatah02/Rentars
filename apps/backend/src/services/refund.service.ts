@@ -82,6 +82,8 @@ export interface RefundSnapshot {
   policy: RefundPolicyConfig;
   /** The booking total price at the time of booking. */
   total_price: number;
+  /** Version identifier of the booking policy snapshot. */
+  policy_version?: string | null;
   /** ISO timestamp when the snapshot was created. */
   created_at: string;
 }
@@ -102,7 +104,7 @@ export interface RefundRequest {
   booking_id: string;
   tenant_id: string;
   host_id: string;
-  /** Refund amount in currency units. */
+  /** Refund amount in currency units (policy-calculated requested amount). */
   refund_amount: number;
   /** Refund tier: full | partial | none. */
   refund_tier: RefundTierId;
@@ -118,6 +120,12 @@ export interface RefundRequest {
   tx_hash: string | null;
   /** Snapshot ID the refund was computed from. */
   snapshot_id: string;
+  /** Booking policy version the adjustment is linked to. */
+  policy_version: string | null;
+  /** Captured funds available for refund at request time. */
+  captured_amount: number;
+  /** Amount actually settled/confirmed by the provider (null until verified). */
+  final_amount: number | null;
   /** Error message from the provider, if failed. */
   error_message: string | null;
   /** Number of retry attempts. */
@@ -132,6 +140,43 @@ export interface RefundRequest {
   correlation_id: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * User-facing refund lifecycle view.  Exposes the persisted request,
+ * calculation, provider transaction, current status and final amount so
+ * booking participants can trace a refund from policy decision to settlement.
+ */
+export interface RefundLifecycleView {
+  refundId: string;
+  bookingId: string;
+  status: RefundStatus;
+  /** Policy calculation (requested amount) from the booking-time snapshot. */
+  calculation: {
+    requestedAmount: number;
+    tier: RefundTierId;
+    policyPct: number;
+    snapshotId: string;
+    policyVersion: string | null;
+    capturedAmount: number;
+  };
+  /** Provider transaction reference, if submitted. */
+  providerTransaction: {
+    operationKey: string | null;
+    providerRef: string | null;
+    txHash: string | null;
+    attemptCount: number;
+  };
+  /** Final amount verified by the provider (null while pending/failed). */
+  finalAmount: number | null;
+  /** True only when the provider has verified the refund as confirmed. */
+  isComplete: boolean;
+  /** True when operations can still act on this refund (failed/manual_review). */
+  isActionable: boolean;
+  errorMessage: string | null;
+  currency: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface RefundOperationContext {
@@ -265,10 +310,11 @@ export async function createRefundSnapshot(
   }
 
   const row = {
-    booking_id:  params.bookingId,
-    policy:       policy,
-    total_price:  totalPrice,
-    created_at:   new Date().toISOString(),
+    booking_id:     params.bookingId,
+    policy:         policy,
+    total_price:    totalPrice,
+    policy_version: `v_${Date.now()}`,
+    created_at:     new Date().toISOString(),
   };
 
   const { data, error } = await supabase
@@ -423,6 +469,19 @@ export async function createRefundRequest(
     return { success: true, data: rowToRefundRequest(existing) };
   }
 
+  // 3b. Enforce refund amount <= captured funds and remaining refundable balance.
+  //     Repeated requests (with different idempotency keys) must never exceed
+  //     the remaining refundable balance for the booking.
+  const capturedAmount = await resolveCapturedAmount(params.bookingId, eligibleTotal);
+  const remaining = await computeRemainingRefundableBalance(params.bookingId, capturedAmount);
+
+  if (refund.refundAmount > remaining + 1e-9) {
+    return {
+      success: false,
+      error: `Refund amount ${refund.refundAmount} exceeds remaining refundable balance ${remaining}`,
+    };
+  }
+
   // 4. Create the refund request in 'requested' state
   const row = {
     booking_id:           params.bookingId,
@@ -437,6 +496,9 @@ export async function createRefundRequest(
     destination_escrow_id: params.destinationEscrowId ?? bookingRow.escrow_id,
     tx_hash:              null,
     snapshot_id:          refund.snapshotId,
+    policy_version:       snapshotResult.data.policy_version ?? null,
+    captured_amount:      capturedAmount,
+    final_amount:         null,
     error_message:        null,
     attempt_count:        0,
     operation_key:        operationKey,
@@ -702,7 +764,10 @@ async function reconcileRefund(input: {
   logger.info('refund.reconcile.result', { ...logCtx, providerState });
 
   if (providerState === 'confirmed') {
-    const res = await transitionRefundStatus(request.id, 'confirmed', { actorId: 'system' });
+    const res = await transitionRefundStatus(request.id, 'confirmed', {
+      actorId: 'system',
+      finalAmount: request.refund_amount,
+    });
     return res.success ? res : { success: true, data: request };
   }
   if (providerState === 'failed' || providerState === 'not_found') {
@@ -735,6 +800,8 @@ export async function transitionRefundStatus(
     txHash?: string | null;
     errorMessage?: string | null;
     actorId?: string;
+    /** Verified final amount settled by the provider (required for confirmed). */
+    finalAmount?: number | null;
   },
 ): Promise<ServiceResponse<RefundRequest>> {
   if (!refundId) return { success: false, error: 'refundId is required' };
@@ -768,6 +835,17 @@ export async function transitionRefundStatus(
   if (options?.txHash !== undefined) updatePayload.tx_hash = options.txHash;
   if (options?.errorMessage !== undefined) updatePayload.error_message = options.errorMessage;
   if (newStatus === 'submitted') updatePayload.attempt_count = (currentRequest.attempt_count ?? 0) + 1;
+  if (newStatus === 'confirmed') {
+    const finalAmount = options?.finalAmount ?? currentRequest.refund_amount;
+    if (finalAmount > currentRequest.refund_amount + 1e-9) {
+      return { success: false, error: 'Final refund amount cannot exceed requested refund amount' };
+    }
+    updatePayload.final_amount = finalAmount;
+  }
+  if (newStatus === 'failed' || newStatus === 'manual_review') {
+    // A failed refund is never reported as complete.
+    updatePayload.final_amount = null;
+  }
 
   const { data: updated, error: updateErr } = await supabase
     .from('refund_requests')
@@ -903,6 +981,106 @@ export async function completeDisputeSettlement(
 }
 
 /**
+ * Retry-safe status endpoint for booking participants.
+ *
+ * Returns the persisted refund lifecycle (request, calculation, provider
+ * transaction, current status and final amount).  Safe to call repeatedly:
+ * it never mutates state and never reports a pending/failed refund as
+ * complete.  Only a provider-verified 'confirmed' refund has `isComplete`.
+ */
+export async function getRefundStatus(
+  bookingId: string,
+  participantId?: string,
+): Promise<ServiceResponse<RefundLifecycleView | null>> {
+  if (!bookingId) return { success: false, error: 'bookingId is required' };
+
+  const result = await getRefundRequestByBooking(bookingId);
+  if (!result.success) return { success: false, error: result.error };
+  if (!result.data) return { success: true, data: null };
+
+  const request = result.data;
+
+  // Booking participants only: tenant or host (when a participant is supplied).
+  if (participantId && participantId !== request.tenant_id && participantId !== request.host_id) {
+    return { success: false, error: 'Not authorized to view this refund status' };
+  }
+
+  return { success: true, data: toRefundLifecycleView(request) };
+}
+
+/**
+ * Build the user-facing lifecycle view from a persisted refund request.
+ */
+export function toRefundLifecycleView(request: RefundRequest): RefundLifecycleView {
+  const isComplete = request.status === 'confirmed' && request.final_amount !== null;
+  return {
+    refundId: request.id,
+    bookingId: request.booking_id,
+    status: request.status,
+    calculation: {
+      requestedAmount: request.refund_amount,
+      tier: request.refund_tier,
+      policyPct: request.refund_policy_pct,
+      snapshotId: request.snapshot_id,
+      policyVersion: request.policy_version,
+      capturedAmount: request.captured_amount,
+    },
+    providerTransaction: {
+      operationKey: request.operation_key,
+      providerRef: request.provider_ref,
+      txHash: request.tx_hash,
+      attemptCount: request.attempt_count,
+    },
+    finalAmount: isComplete ? request.final_amount : null,
+    isComplete,
+    isActionable: request.status === 'failed' || request.status === 'manual_review',
+    errorMessage: request.error_message,
+    currency: request.currency,
+    createdAt: request.created_at,
+    updatedAt: request.updated_at,
+  };
+}
+
+/**
+ * Resolve the captured funds available for refund for a booking.
+ * Falls back to the eligible booking total when no ledger entry is present.
+ */
+async function resolveCapturedAmount(bookingId: string, fallback: number): Promise<number> {
+  const { data, error } = await supabase
+    .from('payment_ledger')
+    .select('amount')
+    .eq('booking_id', bookingId)
+    .eq('entry_type', 'capture')
+    .maybeSingle();
+
+  if (error || !data) return fallback;
+  const captured = Number((data as { amount?: number }).amount);
+  return Number.isFinite(captured) ? Math.min(captured, fallback) : fallback;
+}
+
+/**
+ * Compute the remaining refundable balance for a booking: captured funds minus
+ * all non-failed refund requests already recorded for the booking.
+ */
+async function computeRemainingRefundableBalance(
+  bookingId: string,
+  capturedAmount: number,
+): Promise<number> {
+  const { data, error } = await supabase
+    .from('refund_requests')
+    .select('refund_amount, status')
+    .eq('booking_id', bookingId);
+
+  if (error || !data) return capturedAmount;
+
+  const committed = (data as Array<{ refund_amount: number; status: string }>)
+    .filter((r) => r.status !== 'failed')
+    .reduce((sum, r) => sum + (Number(r.refund_amount) || 0), 0);
+
+  return Math.max(0, capturedAmount - committed);
+}
+
+/**
  * Get a refund request by ID.
  */
 export async function getRefundRequest(refundId: string): Promise<ServiceResponse<RefundRequest | null>> {
@@ -986,11 +1164,12 @@ export async function getRefundPreview(
 // biome-ignore lint/suspicious/noExplicitAny: raw Supabase row
 function rowToSnapshot(row: any): RefundSnapshot {
   return {
-    id:          row.id,
-    booking_id:  row.booking_id,
-    policy:      row.policy as RefundPolicyConfig,
-    total_price: Number(row.total_price) || 0,
-    created_at:  row.created_at,
+    id:             row.id,
+    booking_id:     row.booking_id,
+    policy:         row.policy as RefundPolicyConfig,
+    total_price:    Number(row.total_price) || 0,
+    policy_version: row.policy_version ?? null,
+    created_at:     row.created_at,
   };
 }
 
@@ -1010,6 +1189,11 @@ function rowToRefundRequest(row: any): RefundRequest {
     destination_escrow_id: row.destination_escrow_id ?? null,
     tx_hash:               row.tx_hash ?? null,
     snapshot_id:           row.snapshot_id,
+    policy_version:        row.policy_version ?? null,
+    captured_amount:       Number(row.captured_amount) || 0,
+    final_amount:          row.final_amount === null || row.final_amount === undefined
+                             ? null
+                             : Number(row.final_amount),
     error_message:         row.error_message ?? null,
     attempt_count:         Number(row.attempt_count) || 0,
     operation_key:         row.operation_key ?? null,

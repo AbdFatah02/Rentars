@@ -1,5 +1,5 @@
 /**
- * Payment callback verification service (#610).
+ * Payment callback verification service (#610, #952).
  *
  * Defends against:
  *  - Forged signatures  — HMAC-SHA256 over raw request bytes
@@ -21,6 +21,20 @@
  *    amount and provider reference.
  *  - When on-chain and provider state disagree, the payment is quarantined
  *    (under_review) and the disagreement is recorded — never silently resolved.
+ *
+ * Reconciliation (#952):
+ *  - Every provider event ID is persisted (with its payload hash) before any
+ *    state change, so duplicate deliveries are detected durably across worker
+ *    restarts and concurrent deliveries.
+ *  - Terminal transitions are guarded: replaying the same event against a
+ *    payment that is already in a terminal state is a no-op and never mutates
+ *    the terminal payment a second time.
+ *  - Unmatched or inconsistent events (unknown booking, amount/account/booking
+ *    mismatch, missing or rejected on-chain evidence) are classified and
+ *    enqueued into the operator review queue instead of silently settling.
+ *  - Transient conditions (on-chain verification unavailable, booking lookup
+ *    failure) are classified separately from permanent mismatches so the
+ *    reconciliation worker can retry them.
  *
  * Provider responses follow HTTP semantics:
  *  - 200 with { status: 'acknowledged' } on valid new event
@@ -74,6 +88,41 @@ const TERMINAL_SETTLEMENT_STATUSES: ReadonlySet<string> = new Set([
   'refunded',
 ]);
 
+/**
+ * Canonical payment statuses that are terminal and must never be mutated
+ * again by a replayed callback.
+ */
+const TERMINAL_PAYMENT_STATUSES: ReadonlySet<string> = new Set([
+  'paid',
+  'refunded',
+  'cancelled',
+  'failed',
+]);
+
+// ─── Discrepancy classification ───────────────────────────────────────────────
+
+/**
+ * Bounded classification of why an event could not be settled automatically.
+ * Transient classes are retryable by the reconciliation worker; permanent
+ * classes require operator review.
+ */
+export type DiscrepancyClass =
+  | 'transient_delay'
+  | 'amount_mismatch'
+  | 'account_mismatch'
+  | 'booking_mismatch'
+  | 'missing_on_chain_evidence'
+  | 'on_chain_disagreement'
+  | 'transition_failed';
+
+const TRANSIENT_DISCREPANCIES: ReadonlySet<DiscrepancyClass> = new Set([
+  'transient_delay',
+]);
+
+export function isTransientDiscrepancy(cls: DiscrepancyClass): boolean {
+  return TRANSIENT_DISCREPANCIES.has(cls);
+}
+
 // ─── Schemas ──────────────────────────────────────────────────────────────────
 
 /**
@@ -125,6 +174,8 @@ export interface CallbackVerificationResult {
   httpStatus: number;
   /** Safe message to surface to the provider (no internals). */
   message: string;
+  /** Discrepancy classification when the event was routed to review. */
+  discrepancyClass?: DiscrepancyClass;
 }
 
 // ─── Correlation context ──────────────────────────────────────────────────────
@@ -228,6 +279,120 @@ async function recordEvent(
       created_at: new Date().toISOString(),
     })
     .select(); // fire-and-forget but await to avoid unhandled rejections
+}
+
+/**
+ * Atomically claim a provider event ID for processing.
+ *
+ * Inserts the event into the durable ledger. If the insert conflicts on the
+ * unique event_id constraint, the event was already claimed by an earlier
+ * delivery (or a concurrent one) and this call returns `false`.
+ *
+ * This is the durable deduplication primitive: it survives worker restarts
+ * and prevents two concurrent deliveries from both applying state changes.
+ */
+async function claimEvent(
+  eventId: string,
+  bookingId: string,
+  eventHash: string,
+  correlation?: { correlationId?: string; operationId?: string; operationKey?: string },
+): Promise<boolean> {
+  const { error } = await supabase
+    .from('payment_callback_events')
+    .insert({
+      event_id: eventId,
+      booking_id: bookingId,
+      event_hash: eventHash,
+      correlation_id: correlation?.correlationId ?? null,
+      operation_id: correlation?.operationId ?? null,
+      operation_key: correlation?.operationKey ?? null,
+      created_at: new Date().toISOString(),
+    });
+
+  if (!error) return true;
+
+  // Unique violation → already claimed.
+  const code = (error as { code?: string }).code;
+  if (code === '23505') return false;
+
+  // Any other error: fall back to the read-based check so we never silently
+  // double-process. If the read also fails we treat the event as already seen
+  // (fail closed) and let the reconciliation worker pick it up.
+  logCallback('error', 'failed to claim provider event', {
+    correlationId: correlation?.correlationId ?? 'unknown',
+    bookingId,
+    eventId,
+    error: error.message,
+  });
+  try {
+    return !(await isReplay(eventId));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Enqueue an unmatched or inconsistent event into the operator review queue.
+ *
+ * The queue row is the durable record of the discrepancy: it carries the
+ * classification, the raw payload hash, and the provider event ID so an
+ * operator (or the reconciliation worker) can replay or resolve it later.
+ * Failures here are logged but never block the provider response.
+ */
+async function enqueueReview(
+  body: CallbackBody,
+  discrepancyClass: DiscrepancyClass,
+  ctx: CallbackCorrelation,
+  details: Record<string, unknown> = {},
+): Promise<void> {
+  try {
+    const { error } = await supabase
+      .from('payment_reconciliation_queue')
+      .insert({
+        id: randomUUID(),
+        provider_event_id: body.eventId,
+        booking_id: body.bookingId,
+        provider_account_id: body.providerAccountId,
+        discrepancy_class: discrepancyClass,
+        retryable: isTransientDiscrepancy(discrepancyClass),
+        status: 'open',
+        correlation_id: ctx.correlationId,
+        operation_key: body.operationKey ?? null,
+        tx_hash: body.txHash ?? null,
+        details: {
+          ...details,
+          providerStatus: body.status,
+          amountStroops: body.amountStroops,
+        },
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+
+    if (error) {
+      // Unique violation means the discrepancy is already queued — fine.
+      const code = (error as { code?: string }).code;
+      if (code !== '23505') {
+        logCallback('error', 'failed to enqueue reconciliation review', {
+          ...ctx,
+          discrepancyClass,
+          error: error.message,
+        });
+      }
+      return;
+    }
+
+    logCallback('warn', 'event routed to reconciliation review queue', {
+      ...ctx,
+      discrepancyClass,
+      retryable: isTransientDiscrepancy(discrepancyClass),
+    });
+  } catch (err) {
+    logCallback('error', 'reconciliation review enqueue threw', {
+      ...ctx,
+      discrepancyClass,
+      error: err instanceof Error ? err.message : 'unknown',
+    });
+  }
 }
 
 /**
@@ -356,7 +521,7 @@ export async function verifyAndProcessCallback(
       ...ctx,
       eventAgeMs: eventAge,
     });
-    return {
+    return finish({
       status: 'invalid_timestamp',
       httpStatus: 400,
       message: 'Event timestamp outside acceptable window',
@@ -365,24 +530,29 @@ export async function verifyAndProcessCallback(
 
   // ── 5. Provider account identity check ───────────────────────────────────
   if (body.providerAccountId !== expectedProviderId) {
-    // Potential cross-tenant injection; quarantine
+    // Potential cross-tenant injection; route to review, never settle.
     logCallback('error', 'provider account identity mismatch', {
       ...ctx,
       providerAccountId: body.providerAccountId,
     });
-    return {
+    await enqueueReview(body, 'account_mismatch', ctx, {
+      expectedProviderAccountId: expectedProviderId,
+      receivedProviderAccountId: body.providerAccountId,
+    });
+    return finish({
       status: 'mismatch',
       httpStatus: 422,
       message: 'Provider account identity mismatch',
+      discrepancyClass: 'account_mismatch',
     });
   }
 
-  // ── 6. Replay detection ───────────────────────────────────────────────────
+  // ── 6. Replay detection + durable claim ───────────────────────────────────
   const eventHash = hashEventPayload(body as unknown as Record<string, unknown>);
 
   if (await isReplay(body.eventId)) {
     logCallback('info', 'duplicate callback event ignored', ctx);
-    return {
+    return finish({
       status: 'replayed',
       httpStatus: 200,
       message: 'Event already processed',
@@ -393,12 +563,17 @@ export async function verifyAndProcessCallback(
   const payment = await getPaymentByBookingId(body.bookingId);
 
   if (!payment) {
-    // Booking not found — could be a test event or mis-routed webhook
+    // Booking not found — could be a test event or mis-routed webhook.
+    // Never settle; surface for operator review.
     logCallback('warn', 'no payment found for booking', ctx);
-    return {
+    await enqueueReview(body, 'booking_mismatch', ctx, {
+      reason: 'payment_not_found',
+    });
+    return finish({
       status: 'mismatch',
       httpStatus: 422,
       message: 'Booking not found',
+      discrepancyClass: 'booking_mismatch',
     });
   }
 
@@ -410,14 +585,20 @@ export async function verifyAndProcessCallback(
     .single();
 
   if (bookingError) {
+    // Transient: booking lookup failed. Do NOT transition; ask for retry and
+    // record a retryable discrepancy so the reconciliation worker can resume.
     logCallback('error', 'failed to verify booking amount', {
       ...ctx,
       error: bookingError.message,
     });
-    return {
+    await enqueueReview(body, 'transient_delay', ctx, {
+      reason: 'booking_lookup_failed',
+    });
+    return finish({
       status: 'quarantined',
       httpStatus: 503,
       message: 'Booking verification is temporarily unavailable; retry the event',
+      discrepancyClass: 'transient_delay',
     });
   }
 
@@ -436,29 +617,41 @@ export async function verifyAndProcessCallback(
     incomingStroops !== payment.amount_stroops ||
     payment.amount_stroops !== bookingAmountStroops
   ) {
-    // Amount mismatch — quarantine; do NOT mark paid
+    // Amount mismatch — quarantine; do NOT mark paid.
     logCallback('error', 'amount mismatch or booking lookup failure', {
       ...ctx,
       providerStroops: incomingStroops.toString(),
       paymentStroops: payment.amount_stroops.toString(),
       bookingStroops: bookingAmountStroops?.toString() ?? 'unavailable',
     });
-    // Transition to under_review so the discrepancy is auditable
-    await transitionPaymentStatus(
-      payment.id,
-      'under_review',
-      {
-        ...body,
-        _reason: 'amount_mismatch',
-        _correlationId: correlationId,
-      } as unknown as Record<string, unknown>,
-    );
+
+    // Terminal payments are immutable: never mutate a settled payment on a
+    // mismatched replay. Record the discrepancy for review instead.
+    if (!TERMINAL_PAYMENT_STATUSES.has(payment.status)) {
+      await transitionPaymentStatus(
+        payment.id,
+        'under_review',
+        {
+          ...body,
+          _reason: 'amount_mismatch',
+          _correlationId: ctx.correlationId,
+        } as unknown as Record<string, unknown>,
+      );
+    }
+
+    await enqueueReview(body, 'amount_mismatch', ctx, {
+      providerStroops: incomingStroops.toString(),
+      paymentStroops: payment.amount_stroops.toString(),
+      bookingStroops: bookingAmountStroops?.toString() ?? 'unavailable',
+      paymentStatus: payment.status,
+    });
     // Record in replay ledger to avoid re-processing
     await recordEvent(body.eventId, body.bookingId, eventHash, ctx);
-    return {
+    return finish({
       status: 'mismatch',
       httpStatus: 422,
       message: 'Amount mismatch — payment under review',
+      discrepancyClass: 'amount_mismatch',
     });
   }
 
@@ -475,16 +668,27 @@ export async function verifyAndProcessCallback(
         ...ctx,
         canonicalStatus,
       });
-      await transitionPaymentStatus(
-        payment.id,
-        'under_review',
-        { ...body, _reason: 'terminal_without_on_chain_evidence' } as unknown as Record<string, unknown>,
-      );
+      if (!TERMINAL_PAYMENT_STATUSES.has(payment.status)) {
+        await transitionPaymentStatus(
+          payment.id,
+          'under_review',
+          {
+            ...body,
+            _reason: 'terminal_without_on_chain_evidence',
+            _correlationId: ctx.correlationId,
+          } as unknown as Record<string, unknown>,
+        );
+      }
+      await enqueueReview(body, 'missing_on_chain_evidence', ctx, {
+        canonicalStatus,
+        paymentStatus: payment.status,
+      });
       await recordEvent(body.eventId, body.bookingId, eventHash, ctx);
       return finish({
         status: 'mismatch',
         httpStatus: 422,
         message: 'Terminal transition requires on-chain evidence — payment under review',
+        discrepancyClass: 'missing_on_chain_evidence',
       });
     }
 
@@ -498,15 +702,21 @@ export async function verifyAndProcessCallback(
 
     if (verification.status === 'unavailable') {
       // Do NOT transition; ask the provider to retry so we never settle on
-      // unverifiable evidence.
+      // unverifiable evidence. Classified as transient so the reconciliation
+      // worker retries it.
       logCallback('error', 'on-chain verification unavailable', {
         ...ctx,
         reason: verification.reason,
+      });
+      await enqueueReview(body, 'transient_delay', ctx, {
+        reason: 'on_chain_verification_unavailable',
+        onChainReason: verification.reason,
       });
       return finish({
         status: 'quarantined',
         httpStatus: 503,
         message: 'On-chain verification is temporarily unavailable; retry the event',
+        discrepancyClass: 'transient_delay',
       });
     }
 
@@ -518,25 +728,66 @@ export async function verifyAndProcessCallback(
         txHash: body.txHash,
         reason: verification.reason,
       });
-      await transitionPaymentStatus(
-        payment.id,
-        'under_review',
-        {
-          ...body,
-          _reason: 'on_chain_disagreement',
-          _onChainReason: verification.reason,
-        } as unknown as Record<string, unknown>,
-      );
+      if (!TERMINAL_PAYMENT_STATUSES.has(payment.status)) {
+        await transitionPaymentStatus(
+          payment.id,
+          'under_review',
+          {
+            ...body,
+            _reason: 'on_chain_disagreement',
+            _onChainReason: verification.reason,
+            _correlationId: ctx.correlationId,
+          } as unknown as Record<string, unknown>,
+        );
+      }
+      await enqueueReview(body, 'on_chain_disagreement', ctx, {
+        txHash: body.txHash,
+        onChainReason: verification.reason,
+        canonicalStatus,
+        paymentStatus: payment.status,
+      });
       await recordEvent(body.eventId, body.bookingId, eventHash, ctx);
       return finish({
         status: 'mismatch',
         httpStatus: 422,
         message: 'On-chain state disagrees with provider event — payment under review',
+        discrepancyClass: 'on_chain_disagreement',
       });
     }
   }
 
-  // ── 8b. Append to the canonical ledger ────────────────────────────────────
+  // ── 8b. Durable claim before any state change ─────────────────────────────
+  // Claim the provider event ID atomically. If another delivery (or a
+  // concurrent one) already claimed it, treat this as a replay and do not
+  // apply any state change a second time.
+  const claimed = await claimEvent(body.eventId, body.bookingId, eventHash, ctx);
+  if (!claimed) {
+    logCallback('info', 'duplicate callback event ignored after claim', ctx);
+    return finish({
+      status: 'replayed',
+      httpStatus: 200,
+      message: 'Event already processed',
+    });
+  }
+
+  // ── 8c. Idempotency guard for terminal payments ───────────────────────────
+  // Replaying an event against a payment that is already terminal must not
+  // mutate the terminal payment again. Acknowledge and stop.
+  if (TERMINAL_PAYMENT_STATUSES.has(payment.status)) {
+    logCallback('info', 'event for already-terminal payment acknowledged without mutation', {
+      ...ctx,
+      paymentId: payment.id,
+      paymentStatus: payment.status,
+      canonicalStatus,
+    });
+    return finish({
+      status: 'replayed',
+      httpStatus: 200,
+      message: 'Event already processed',
+    });
+  }
+
+  // ── 8d. Append to the canonical ledger ────────────────────────────────────
   // Append the validated event first. The ledger is append-only and idempotent
   // on eventId, so duplicate deliveries cannot create duplicate effects.
   await appendLedgerEvent({
@@ -548,7 +799,7 @@ export async function verifyAndProcessCallback(
     canonicalStatus,
     amountStroops: incomingStroops,
     txHash: body.txHash ?? null,
-    correlationId,
+    correlationId: ctx.correlationId,
     rawPayload: body as unknown as Record<string, unknown>,
   });
 
@@ -556,7 +807,7 @@ export async function verifyAndProcessCallback(
   const derived = await derivePaymentStatus(payment.id);
   if (!derived.success) {
     console.error(
-      `[Callback] Failed to derive status for payment=${payment.id} correlationId=${correlationId}:`,
+      `[Callback] Failed to derive status for payment=${payment.id} correlationId=${ctx.correlationId}:`,
       derived.error,
     );
   }
@@ -566,18 +817,21 @@ export async function verifyAndProcessCallback(
     canonicalStatus,
     {
       ...body,
-      _correlationId: correlationId,
+      _correlationId: ctx.correlationId,
     } as unknown as Record<string, unknown>,
     body.txHash ?? null,
   );
-
-  // Record in replay ledger regardless of transition outcome
-  await recordEvent(body.eventId, body.bookingId, eventHash, ctx);
 
   if (!transitionResult.success) {
     logCallback('error', 'payment transition failed', {
       ...ctx,
       paymentId: payment.id,
+      error: transitionResult.error,
+    });
+    // Route to review so the failure is visible and retryable.
+    await enqueueReview(body, 'transition_failed', ctx, {
+      paymentId: payment.id,
+      canonicalStatus,
       error: transitionResult.error,
     });
     // Still return 200 to the provider (we received it fine; our internal
@@ -586,6 +840,7 @@ export async function verifyAndProcessCallback(
       status: 'quarantined',
       httpStatus: 200,
       message: 'Event received; payment under review',
+      discrepancyClass: 'transition_failed',
     });
   }
 
@@ -595,10 +850,16 @@ export async function verifyAndProcessCallback(
       ...ctx,
       paymentId: payment.id,
     });
-    return {
+    await enqueueReview(body, 'transition_failed', ctx, {
+      paymentId: payment.id,
+      canonicalStatus,
+      reason: 'transition_no_data',
+    });
+    return finish({
       status: 'quarantined',
       httpStatus: 200,
       message: 'Event received; payment under review',
+      discrepancyClass: 'transition_failed',
     });
   }
 
@@ -616,10 +877,16 @@ export async function verifyAndProcessCallback(
       ...ctx,
       paymentId: payment.id,
     });
-    return {
+    await enqueueReview(body, 'transition_failed', ctx, {
+      paymentId: payment.id,
+      canonicalStatus,
+      reason: 'under_review_after_transition',
+    });
+    return finish({
       status: 'quarantined',
       httpStatus: 200,
       message: 'Event received; payment under review',
+      discrepancyClass: 'transition_failed',
     });
   }
 
@@ -629,7 +896,7 @@ export async function verifyAndProcessCallback(
     canonicalStatus,
   });
 
-  return {
+  return finish({
     status: replayed ? 'replayed' : 'acknowledged',
     httpStatus: 200,
     message: replayed ? 'Event already processed' : 'Event acknowledged',

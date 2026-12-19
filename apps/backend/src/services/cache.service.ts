@@ -78,6 +78,104 @@ export async function set(key: string, value: unknown, ttlSeconds: number): Prom
 }
 
 /**
+ * Freshness metadata for a cached entry.
+ */
+export interface CacheEntryMetadata<T> {
+  value: T;
+  /** Milliseconds since the entry was written, or null if unknown. */
+  ageMs: number | null;
+  /** True when the entry is within the caller-supplied freshness threshold. */
+  fresh: boolean;
+  /** True when the entry exists but is older than the freshness threshold. */
+  stale: boolean;
+}
+
+/**
+ * Retrieve a cached value together with its age and freshness status.
+ *
+ * Unlike {@link get}, this never hides the distinction between a missing entry
+ * and an entry that is present but too old to be trusted. Callers that make
+ * payment-critical decisions can therefore refuse stale data explicitly instead
+ * of silently falling back to a default.
+ *
+ * @param key - Cache key
+ * @param maxAgeMs - Maximum acceptable age in milliseconds for the entry to be
+ *   considered fresh. Entries older than this are returned with `stale: true`.
+ * @returns Metadata describing the entry, or null when the key is missing or
+ *   Redis is unavailable.
+ */
+export async function getWithMetadata<T>(
+  key: string,
+  maxAgeMs: number,
+): Promise<CacheEntryMetadata<T> | null> {
+  try {
+    await ensureConnected();
+    const raw = await redisClient.get(namespaced(key));
+    if (raw === null || raw === undefined) {
+      incCounter(cacheOperationsTotal, { result: 'miss', domain: 'cache' });
+      return null;
+    }
+
+    const parsed = JSON.parse(raw) as unknown;
+    // Entries written via setWithTimestamp carry an envelope; legacy plain
+    // values have no timestamp and are reported with an unknown age.
+    let value: T;
+    let ageMs: number | null = null;
+    if (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      '__cachedAt' in (parsed as Record<string, unknown>)
+    ) {
+      const envelope = parsed as { __cachedAt: unknown; value: unknown };
+      value = envelope.value as T;
+      if (typeof envelope.__cachedAt === 'number' && Number.isFinite(envelope.__cachedAt)) {
+        ageMs = Math.max(0, Date.now() - envelope.__cachedAt);
+      }
+    } else {
+      value = parsed as T;
+    }
+
+    const fresh = ageMs !== null && ageMs <= maxAgeMs;
+    incCounter(cacheOperationsTotal, {
+      result: fresh ? 'hit' : 'stale',
+      domain: 'cache',
+    });
+    return { value, ageMs, fresh, stale: !fresh };
+  } catch {
+    incCounter(cacheOperationsTotal, { result: 'error', domain: 'cache' });
+    return null;
+  }
+}
+
+/**
+ * Store a value in the cache wrapped with a write timestamp so that
+ * {@link getWithMetadata} can report its age.
+ *
+ * @param key - Cache key
+ * @param value - Value to cache (must be JSON-serialisable)
+ * @param ttlSeconds - Seconds until the key expires
+ */
+export async function setWithTimestamp(
+  key: string,
+  value: unknown,
+  ttlSeconds: number,
+): Promise<void> {
+  if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || !Number.isInteger(ttlSeconds)) {
+    throw new Error(
+      `cache.setWithTimestamp: ttlSeconds must be a finite positive integer, got ${ttlSeconds}`,
+    );
+  }
+  try {
+    await ensureConnected();
+    const payload = JSON.stringify({ __cachedAt: Date.now(), value });
+    assertValueSize(payload);
+    await redisClient.set(namespaced(key), payload, { EX: boundedTtl(ttlSeconds) });
+  } catch {
+    // Cache miss is non-fatal
+  }
+}
+
+/**
  * Delete a single key from the cache.
  *
  * @param key - Cache key to remove
