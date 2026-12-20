@@ -6,7 +6,9 @@
  * status workflow with compare-and-set resolution, and paginated queue bounds.
  */
 
-import { beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { supabase } from '../../src/config/supabase.js';
+
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -181,9 +183,17 @@ function builder(table: string) {
   return b;
 }
 
-mock.module('../../src/config/supabase.js', () => ({
-  supabase: { from: (table: string) => builder(table) },
-}));
+// Spy on the shared client for this file only. Bun has no per-file module
+// isolation, so a module-level mock would leak into every other suite that
+// runs in the same process.
+let fromSpy: { mockRestore: () => void } | undefined;
+beforeAll(() => {
+  fromSpy = spyOn(supabase, 'from').mockImplementation(((table: string) =>
+    builder(table)) as never);
+});
+afterAll(() => {
+  fromSpy?.mockRestore();
+});
 
 mock.module('../../src/services/notification.service.js', () => ({
   createNotification: async (userId: string, type: string, payload: Row) => {

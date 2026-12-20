@@ -7,7 +7,8 @@
  * account lifecycle cleanup that must not leave orphaned relationships.
  */
 
-import { beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import { supabase } from '../../src/config/supabase.js';
 
 type Row = Record<string, unknown>;
 
@@ -177,15 +178,17 @@ function builder(table: string) {
   return b;
 }
 
-mock.module('../../src/config/supabase.js', () => ({
-  supabase: { from: (table: string) => builder(table) },
-}));
-
-mock.module('../../src/services/cache.service.js', () => ({
-  get: async () => null,
-  set: async () => undefined,
-  del: async () => undefined,
-}));
+// Spy on the shared client for this file only. Bun has no per-file module
+// isolation, so a module-level mock would leak into every other suite that
+// runs in the same process.
+let fromSpy: { mockRestore: () => void } | undefined;
+beforeAll(() => {
+  fromSpy = spyOn(supabase, 'from').mockImplementation(((table: string) =>
+    builder(table)) as never);
+});
+afterAll(() => {
+  fromSpy?.mockRestore();
+});
 
 const {
   followHost,
