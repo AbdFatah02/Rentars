@@ -5,6 +5,7 @@ import type { ServiceResponse } from './index.js';
 import { sanitizeLongText, sanitizeResponse } from '../utils/sanitize.js';
 import type { PaginatedResult } from '../types/pagination.js';
 import { executePaginatedQuery } from '../utils/pagination.js';
+import { resolveTransaction, submitCommitmentAndResolve } from './reviewChain.js';
 
 export type ModerationStatus = 'pending' | 'approved' | 'rejected';
 
@@ -132,42 +133,7 @@ function generateReviewNonce(): string {
   return randomBytes(16).toString('hex');
 }
 
-/**
- * Submit the review commitment to the review contract.
- *
- * Returns the transaction hash on success. Any thrown error (network failure,
- * contract rejection, timeout) is surfaced to the caller so it can be recorded
- * as a failed submission without touching moderation state.
- */
-async function submitReviewCommitmentToChain(params: {
-  reviewId: string;
-  commitment: string;
-  nonce: string;
-  network: string;
-}): Promise<{ txHash: string }> {
-  const { submitReviewCommitment } = await import('./reviewClient.js');
-  const result = await submitReviewCommitment({
-    reviewId: params.reviewId,
-    commitment: params.commitment,
-    nonce: params.nonce,
-    network: params.network,
-  });
-  if (!result || !result.txHash) {
-    throw new Error('Review contract did not return a transaction hash');
-  }
-  return { txHash: result.txHash };
-}
-
-/**
- * Check whether a submitted review transaction has been confirmed on-chain.
- *
- * A transaction that is still pending must NOT be treated as verified.
- */
-async function isReviewTxConfirmed(txHash: string, network: string): Promise<boolean> {
-  const { getReviewCommitmentStatus } = await import('./reviewClient.js');
-  const status = await getReviewCommitmentStatus({ txHash, network });
-  return status === 'confirmed';
-}
+// On-chain submission and confirmation live in ./reviewChain.ts.
 
 // ─── Review eligibility ───────────────────────────────────────────────────────
 
@@ -505,61 +471,22 @@ export async function submitReview(
   const createdReview = data as Review;
 
   // ── Submit the commitment to the review contract ────────────────────────────
-  // Failure here must never roll back the off-chain review or alter its
-  // moderation state — it only marks the on-chain linkage as failed.
-  try {
-    const { txHash } = await submitReviewCommitmentToChain({
-      reviewId: createdReview.id,
-      commitment,
-      nonce,
-      network: REVIEW_ON_CHAIN_NETWORK,
-    });
-
-    const confirmed = await isReviewTxConfirmed(txHash, REVIEW_ON_CHAIN_NETWORK);
-
-    const { data: updated } = await supabase
-      .from('reviews')
-      .update(
-        confirmed
-          ? {
-              on_chain_tx_hash: txHash,
-              on_chain_status: 'confirmed',
-              on_chain_confirmed_at: new Date().toISOString(),
-              on_chain_error: null,
-              reconciliation_status: 'matched',
-            }
-          : {
-              // Submitted but not yet confirmed — stays pending, never verified.
-              on_chain_tx_hash: txHash,
-              on_chain_status: 'pending',
-              reconciliation_status: 'pending',
-            },
-      )
-      .eq('id', createdReview.id)
-      .select()
-      .single();
-
-    if (updated) {
-      Object.assign(createdReview, updated as Review);
-    }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'On-chain submission failed';
-    const { data: failed } = await supabase
-      .from('reviews')
-      .update({
-        on_chain_status: 'failed',
-        on_chain_error: message,
-        reconciliation_status: 'unmatched',
-      })
-      .eq('id', createdReview.id)
-      .select()
-      .single();
-
-    if (failed) {
-      Object.assign(createdReview, failed as Review);
-    }
-    // Moderation state is intentionally untouched: the review remains
-    // 'pending' moderation and is retry-safe via retryOnChainSubmission().
+  // Only on-chain columns change here. A failed or pending chain call never
+  // rolls back the off-chain review or alters its moderation state.
+  const chainOutcome = await submitCommitmentAndResolve({
+    reviewId: createdReview.id,
+    commitment,
+    nonce,
+    network: REVIEW_ON_CHAIN_NETWORK,
+  });
+  const { data: updated } = await supabase
+    .from('reviews')
+    .update(chainOutcome)
+    .eq('id', createdReview.id)
+    .select()
+    .single();
+  if (updated) {
+    Object.assign(createdReview, updated as Review);
   }
 
   // Recompute the canonical rating aggregate and invalidate caches so the
@@ -648,29 +575,20 @@ export async function retryOnChainSubmission(
   const network = review.on_chain_network ?? REVIEW_ON_CHAIN_NETWORK;
   const retryCount = (review.on_chain_retry_count ?? 0) + 1;
 
-  // If a transaction hash already exists, check whether it has since confirmed
-  // before submitting a new one.
+  // A recorded transaction is resolved before anything new is submitted. Only a
+  // transaction the chain reports as failed may be resubmitted. A confirmed,
+  // pending or unreadable one is never duplicated.
   if (review.on_chain_tx_hash) {
-    try {
-      const confirmed = await isReviewTxConfirmed(review.on_chain_tx_hash, network);
-      if (confirmed) {
-        const { data: confirmedRow, error: confirmError } = await supabase
-          .from('reviews')
-          .update({
-            on_chain_status: 'confirmed',
-            on_chain_confirmed_at: new Date().toISOString(),
-            on_chain_error: null,
-            reconciliation_status: 'matched',
-            on_chain_retry_count: retryCount,
-          })
-          .eq('id', reviewId)
-          .select()
-          .single();
-        if (confirmError) return { success: false, error: confirmError.message };
-        return { success: true, data: confirmedRow as Review };
-      }
-    } catch {
-      // Fall through to a fresh submission attempt.
+    const existingOutcome = await resolveTransaction(review.on_chain_tx_hash, network);
+    if (existingOutcome.on_chain_status !== 'failed') {
+      const { data: resolvedRow, error: resolveError } = await supabase
+        .from('reviews')
+        .update({ ...existingOutcome, on_chain_retry_count: retryCount })
+        .eq('id', reviewId)
+        .select()
+        .single();
+      if (resolveError) return { success: false, error: resolveError.message };
+      return { success: true, data: resolvedRow as Review };
     }
   }
 
@@ -690,55 +608,15 @@ export async function retryOnChainSubmission(
 
   if (pendingError) return { success: false, error: pendingError.message };
 
-  try {
-    const { txHash } = await submitReviewCommitmentToChain({
-      reviewId,
-      commitment,
-      nonce,
-      network,
-    });
-
-    const confirmed = await isReviewTxConfirmed(txHash, network);
-
-    const { data: updated, error: updateError } = await supabase
-      .from('reviews')
-      .update(
-        confirmed
-          ? {
-              on_chain_tx_hash: txHash,
-              on_chain_status: 'confirmed',
-              on_chain_confirmed_at: new Date().toISOString(),
-              on_chain_error: null,
-              reconciliation_status: 'matched',
-            }
-          : {
-              on_chain_tx_hash: txHash,
-              on_chain_status: 'pending',
-              reconciliation_status: 'pending',
-            },
-      )
-      .eq('id', reviewId)
-      .select()
-      .single();
-
-    if (updateError) return { success: false, error: updateError.message };
-    return { success: true, data: updated as Review };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'On-chain submission failed';
-    const { data: failed, error: failError } = await supabase
-      .from('reviews')
-      .update({
-        on_chain_status: 'failed',
-        on_chain_error: message,
-        reconciliation_status: 'unmatched',
-      })
-      .eq('id', reviewId)
-      .select()
-      .single();
-
-    if (failError) return { success: false, error: failError.message };
-    return { success: true, data: failed as Review };
-  }
+  const outcome = await submitCommitmentAndResolve({ reviewId, commitment, nonce, network });
+  const { data: row, error: rowError } = await supabase
+    .from('reviews')
+    .update({ ...outcome, on_chain_retry_count: retryCount })
+    .eq('id', reviewId)
+    .select()
+    .single();
+  if (rowError) return { success: false, error: rowError.message };
+  return { success: true, data: row as Review };
 }
 
 export async function getReviewsForProperty(propertyId: string, page = 1, pageSize = 20): Promise<ServiceResponse<PaginatedResult<Review>>> {

@@ -100,3 +100,5 @@ function normalizeIp(value: string | undefined): string | undefined {
 
   return ip;
 }
+/** Backwards-compatible alias: the validated client IP for a request. */
+export const getClientIp = resolveClientIp;

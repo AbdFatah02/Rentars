@@ -409,23 +409,24 @@ export interface ActiveLegalHold {
  * while hold status is unknown.
  */
 export async function getActiveLegalHolds(userId: string): Promise<ActiveLegalHold[]> {
-  const now = new Date().toISOString();
+  // Evidence belongs to a report; the account whose data it holds is the reporter.
+  // Schema: moderation_evidence (migration 00061) with legal_hold_active / legal_hold_id.
   const { data, error } = await supabase
     .from('moderation_evidence')
-    .select('id, report_id, hold_reason, hold_expires_at')
-    .eq('subject_user_id', userId)
-    .eq('legal_hold', true)
-    .or(`hold_expires_at.is.null,hold_expires_at.gt.${now}`);
+    .select('id, report_id, legal_hold_id, reports!inner(reporter_id)')
+    .eq('reports.reporter_id', userId)
+    .eq('legal_hold_active', true);
 
   if (error) {
     throw new Error(`Failed to check legal holds: ${error.message}`);
   }
 
-  return (data ?? []).map((row) => ({
+  // Holds are released explicitly (legal_holds); the schema has no fixed hold expiry.
+  return (data ?? []).map((row: any) => ({
     evidence_id: row.id,
     report_id: row.report_id,
-    hold_reason: row.hold_reason,
-    expires_at: row.hold_expires_at ?? null,
+    hold_reason: row.legal_hold_id ? `legal_hold:${row.legal_hold_id}` : 'legal_hold',
+    expires_at: null,
   }));
 }
 
@@ -651,13 +652,15 @@ export async function cleanupExpiredModerationEvidence(
   now: Date = new Date(),
   batchSize = 100
 ): Promise<EvidenceCleanupSummary> {
-  const cutoff = new Date(now.getTime() - MODERATION_EVIDENCE_RETENTION_MS).toISOString();
   const nowIso = now.toISOString();
 
+  // Evidence is due when its retention expiry (set when the reference was created)
+  // has passed and it has not already been purged.
   const { data, error } = await supabase
     .from('moderation_evidence')
-    .select('id, report_id, subject_user_id, legal_hold, hold_expires_at')
-    .lt('created_at', cutoff)
+    .select('id, report_id, legal_hold_active, expires_at')
+    .lt('expires_at', nowIso)
+    .is('purged_at', null)
     .limit(batchSize);
 
   if (error) throw new Error(`Failed to load expired evidence: ${error.message}`);
@@ -671,11 +674,8 @@ export async function cleanupExpiredModerationEvidence(
 
   for (const row of data ?? []) {
     summary.processed += 1;
-    const holdActive =
-      row.legal_hold === true &&
-      (row.hold_expires_at === null || new Date(row.hold_expires_at) > now);
 
-    if (holdActive) {
+    if (row.legal_hold_active === true) {
       summary.retainedOnHold += 1;
       await auditLogger.log({
         actorId: 'system',
@@ -683,7 +683,7 @@ export async function cleanupExpiredModerationEvidence(
         resourceType: 'moderation_evidence',
         resourceId: row.id,
         ip: 'worker',
-        meta: { report_id: row.report_id, hold_expires_at: row.hold_expires_at ?? null },
+        meta: { report_id: row.report_id, expires_at: row.expires_at ?? null },
       });
       continue;
     }
@@ -692,7 +692,8 @@ export async function cleanupExpiredModerationEvidence(
       const { error: deleteError } = await supabase
         .from('moderation_evidence')
         .delete()
-        .eq('id', row.id);
+        .eq('id', row.id)
+        .eq('legal_hold_active', false);
       if (deleteError) throw new Error(deleteError.message);
 
       summary.purged += 1;
@@ -702,7 +703,7 @@ export async function cleanupExpiredModerationEvidence(
         resourceType: 'moderation_evidence',
         resourceId: row.id,
         ip: 'worker',
-        meta: { report_id: row.report_id, cutoff, purged_at: nowIso },
+        meta: { report_id: row.report_id, expires_at: row.expires_at ?? null, purged_at: nowIso },
       });
     } catch (err) {
       summary.failed += 1;
