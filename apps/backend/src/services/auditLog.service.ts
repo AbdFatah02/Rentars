@@ -7,6 +7,7 @@
 
 import { supabase } from '../config/supabase.js';
 import type { ServiceResponse } from './index.js';
+import { redactAuditMetadata } from './auditRedaction.js';
 
 export interface AuditLogEntry {
   id: string;
@@ -42,47 +43,6 @@ export interface AuditLogPage {
 export const MAX_PAGE_SIZE = 100;
 const DEFAULT_PAGE_SIZE = 50;
 
-/** Keys whose values are always redacted before persistence. */
-const SENSITIVE_KEY_PATTERN =
-  /(pass(word)?|secret|token|api[_-]?key|authorization|auth|cookie|session|credential|private[_-]?key|refresh[_-]?token|access[_-]?token)/i;
-
-/** Keys whose values contain personal data and are redacted at write time. */
-const PII_KEY_PATTERN = /(email|phone|address|ssn|social[_-]?security|dob|birth|ip([_-]?address)?|full[_-]?name)/i;
-
-/**
- * Keys whose values may contain full message/report content. Moderation
- * evidence audit entries must reference evidence by id instead of duplicating
- * the underlying content, so these are always redacted.
- */
-const EVIDENCE_CONTENT_KEY_PATTERN =
-  /(content|message[_-]?body|body|text|snippet|excerpt|raw[_-]?payload|attachment[_-]?data|evidence[_-]?content)/i;
-
-const REDACTED = '[REDACTED]';
-
-function redactValue(value: unknown, depth: number): unknown {
-  if (depth > 8) return REDACTED;
-  if (value === null || value === undefined) return value;
-  if (Array.isArray(value)) return value.map((v) => redactValue(v, depth + 1));
-  if (typeof value === 'object') return redactObject(value as Record<string, unknown>, depth + 1);
-  return value;
-}
-
-function redactObject(input: Record<string, unknown>, depth = 0): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (
-      SENSITIVE_KEY_PATTERN.test(key) ||
-      PII_KEY_PATTERN.test(key) ||
-      EVIDENCE_CONTENT_KEY_PATTERN.test(key)
-    ) {
-      out[key] = REDACTED;
-    } else {
-      out[key] = redactValue(value, depth);
-    }
-  }
-  return out;
-}
-
 /**
  * Strip secrets and personal data from audit metadata before it is persisted.
  * Exported for testing; `record` always applies it.
@@ -90,8 +50,7 @@ function redactObject(input: Record<string, unknown>, depth = 0): Record<string,
 export function redactMetadata(
   metadata: Record<string, unknown> | undefined | null,
 ): Record<string, unknown> {
-  if (!metadata) return {};
-  return redactObject(metadata);
+  return redactAuditMetadata(metadata) ?? {};
 }
 
 /**
@@ -130,35 +89,41 @@ function isValidTimestamp(value: string | undefined): value is string {
   return typeof value === 'string' && value.length > 0 && !Number.isNaN(Date.parse(value));
 }
 
+/** Clamp a requested page size into 1..MAX_PAGE_SIZE, defaulting when absent or invalid. */
+export function clampPageSize(requested: number | undefined): number {
+  if (requested === undefined || !Number.isFinite(requested)) return DEFAULT_PAGE_SIZE;
+  return Math.min(Math.max(Math.floor(requested), 1), MAX_PAGE_SIZE);
+}
+
 /**
- * List/filter audit log entries with cursor pagination. Admin-only — enforced
- * at the route layer. Requires a time range or an actor/action filter so the
- * query can use an index instead of scanning the whole table.
+ * List/filter audit log entries, newest first, with cursor pagination.
+ *
+ * Every request is bounded: at most MAX_PAGE_SIZE rows per page, so the table
+ * is never returned whole. Filters (actor, action, target, time range) map to
+ * the indexes created by migrations 00030 and 00059. Admin-only; the route
+ * enforces the `admin:audit:read` scope.
+ *
+ * Invalid input returns statusCode 400; database failures return 500.
  */
 export async function listAuditLogs(
   filters?: AuditLogFilters,
 ): Promise<ServiceResponse<AuditLogPage>> {
-  const hasTimeRange = isValidTimestamp(filters?.since) || isValidTimestamp(filters?.until);
-  const hasNarrowFilter = Boolean(filters?.actorId || filters?.action);
+  const invalid = (error: string) => ({ success: false, error, statusCode: 400 });
 
-  if (!hasTimeRange && !hasNarrowFilter) {
-    return {
-      success: false,
-      error: 'A time range (since/until) or an actor/action filter is required',
-    };
+  if (filters?.since !== undefined && !isValidTimestamp(filters.since)) {
+    return invalid('Invalid "since" timestamp');
   }
-
-  if (filters?.since && !isValidTimestamp(filters.since)) {
-    return { success: false, error: 'Invalid "since" timestamp' };
+  if (filters?.until !== undefined && !isValidTimestamp(filters.until)) {
+    return invalid('Invalid "until" timestamp');
   }
-  if (filters?.until && !isValidTimestamp(filters.until)) {
-    return { success: false, error: 'Invalid "until" timestamp' };
+  if (filters?.since && filters?.until && Date.parse(filters.since) > Date.parse(filters.until)) {
+    return invalid('"since" must not be after "until"');
   }
-  if (filters?.cursor && !isValidTimestamp(filters.cursor)) {
-    return { success: false, error: 'Invalid cursor' };
+  if (filters?.cursor !== undefined && !isValidTimestamp(filters.cursor)) {
+    return invalid('Invalid cursor');
   }
 
-  const limit = Math.min(Math.max(filters?.limit ?? DEFAULT_PAGE_SIZE, 1), MAX_PAGE_SIZE);
+  const limit = clampPageSize(filters?.limit);
 
   let query = supabase.from('audit_logs').select('*');
 
@@ -175,7 +140,7 @@ export async function listAuditLogs(
     .order('created_at', { ascending: false })
     .limit(limit + 1);
 
-  if (error) return { success: false, error: error.message };
+  if (error) return { success: false, error: error.message, statusCode: 500 };
 
   const rows = (data ?? []) as AuditLogEntry[];
   const hasMore = rows.length > limit;
@@ -317,4 +282,92 @@ export async function recordEvidenceLegalHoldEvent(
     legal_hold_id: context.legalHoldId ?? null,
     reason: context.reason ?? null,
   });
+}
+
+// ─── Retention ────────────────────────────────────────────────────────────────
+
+/** Used when no retention policy row applies (matches the default row in migration 00059). */
+export const FALLBACK_RETENTION_DAYS = 365;
+
+export interface AuditRetentionPolicy {
+  /** Resource type the policy covers, or null for any. */
+  resource_type: string | null;
+  /** Action the policy covers, or null for any. */
+  action: string | null;
+  retention_days: number;
+  is_default: boolean;
+}
+
+/**
+ * Resolve how many days an entry must be kept. The most specific matching
+ * policy wins: resource and action (3), then action (2), then resource (1).
+ * Otherwise the default policy applies, then FALLBACK_RETENTION_DAYS.
+ *
+ * Pure function: callers pass the policy rows they loaded.
+ */
+export function resolveRetentionDays(
+  policies: AuditRetentionPolicy[],
+  entry: { targetType: string; action: string },
+): number {
+  let best: { score: number; days: number } | null = null;
+  let defaultDays: number | null = null;
+
+  for (const policy of policies) {
+    if (!Number.isInteger(policy.retention_days) || policy.retention_days < 1) continue;
+
+    if (policy.is_default) {
+      defaultDays = policy.retention_days;
+      continue;
+    }
+
+    const resourceMatches = policy.resource_type === null || policy.resource_type === entry.targetType;
+    const actionMatches = policy.action === null || policy.action === entry.action;
+    if (!resourceMatches || !actionMatches) continue;
+
+    const score = (policy.resource_type !== null ? 1 : 0) + (policy.action !== null ? 2 : 0);
+    if (score > 0 && (!best || score > best.score)) {
+      best = { score, days: policy.retention_days };
+    }
+  }
+
+  return best?.days ?? defaultDays ?? FALLBACK_RETENTION_DAYS;
+}
+
+/** True when an entry has outlived its retention window at `now`. */
+export function isAuditEntryExpired(
+  entry: { created_at: string; target_type: string; action: string },
+  policies: AuditRetentionPolicy[],
+  now: Date = new Date(),
+): boolean {
+  const createdAt = Date.parse(entry.created_at);
+  if (Number.isNaN(createdAt)) return false;
+  const days = resolveRetentionDays(policies, { targetType: entry.target_type, action: entry.action });
+  return createdAt + days * 24 * 60 * 60 * 1000 < now.getTime();
+}
+
+/** Load the retention policy rows. Read-only; purging is handled separately. */
+export async function getRetentionPolicies(): Promise<ServiceResponse<AuditRetentionPolicy[]>> {
+  const { data, error } = await supabase
+    .from('audit_log_retention_policies')
+    .select('resource_type, action, retention_days, is_default');
+
+  if (error) return { success: false, error: error.message, statusCode: 500 };
+  return { success: true, data: (data ?? []) as AuditRetentionPolicy[] };
+}
+
+/** Object-style entry used by message moderation and other callers. */
+export interface WriteAuditLogInput {
+  actor_id: string;
+  action: string;
+  target_type: string;
+  target_id?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Append an audit entry from an object-shaped input. Thin wrapper over `record`,
+ * so it shares its redaction and never throws.
+ */
+export async function writeAuditLog(input: WriteAuditLogInput): Promise<ServiceResponse<AuditLogEntry>> {
+  return record(input.actor_id, input.action, input.target_type, input.target_id ?? null, input.metadata);
 }
