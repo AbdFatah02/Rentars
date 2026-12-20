@@ -7,14 +7,18 @@
  * service-boundary filtering and projection that protect private listing data.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
 // ── In-memory database ───────────────────────────────────────────────────────
 
 type Row = Record<string, any>;
 const db: { properties: Row[]; wishlists: Row[] } = { properties: [], wishlists: [] };
 
-type Result = { data: any; error: { code?: string; message: string } | null; count?: number | null };
+type Result = {
+  data: any;
+  error: { code?: string; message: string } | null;
+  count?: number | null;
+};
 
 class FakeBuilder implements PromiseLike<Result> {
   private filters: Array<[string, unknown]> = [];
@@ -57,7 +61,7 @@ class FakeBuilder implements PromiseLike<Result> {
   // Supabase builders are awaited directly for insert/delete, and via range() for paged reads.
   then<TR1 = Result, TR2 = never>(
     onfulfilled?: ((value: Result) => TR1 | PromiseLike<TR1>) | null,
-    onrejected?: ((reason: unknown) => TR2 | PromiseLike<TR2>) | null,
+    onrejected?: ((reason: unknown) => TR2 | PromiseLike<TR2>) | null
   ): PromiseLike<TR1 | TR2> {
     return this.exec().then(onfulfilled, onrejected);
   }
@@ -71,9 +75,15 @@ class FakeBuilder implements PromiseLike<Result> {
 
     if (this.op === 'insert') {
       const p = this.payload as Row;
-      const dup = db.wishlists.find((w) => w.user_id === p.user_id && w.property_id === p.property_id);
+      const dup = db.wishlists.find(
+        (w) => w.user_id === p.user_id && w.property_id === p.property_id
+      );
       if (dup) return { data: null, error: { code: '23505', message: 'duplicate key' } };
-      db.wishlists.push({ id: `wl-${db.wishlists.length + 1}`, created_at: '2026-01-01T00:00:00Z', ...p });
+      db.wishlists.push({
+        id: `wl-${db.wishlists.length + 1}`,
+        created_at: '2026-01-01T00:00:00Z',
+        ...p,
+      });
       return { data: null, error: null };
     }
 
@@ -234,7 +244,7 @@ describe('removeFromWishlist', () => {
     expect(retry.success).toBe(true);
   });
 
-  it('only removes the caller\'s own entry', async () => {
+  it("only removes the caller's own entry", async () => {
     await addToWishlist('u1', 'p1');
     await addToWishlist('u2', 'p1');
     await removeFromWishlist('u1', 'p1');
@@ -263,7 +273,7 @@ describe('getWishlist: availability and retention', () => {
   it('keeps a removed (soft-deleted) entry but exposes no listing details', async () => {
     await addToWishlist('u1', 'p1');
     db.properties[0].deleted_at = '2026-02-01';
-    const [item] = (((await getWishlist('u1')).data as any).data);
+    const [item] = ((await getWishlist('u1')).data as any).data;
     expect(item.availability).toBe('removed');
     expect(item.property).toBeNull();
   });
@@ -271,7 +281,7 @@ describe('getWishlist: availability and retention', () => {
   it('keeps a paused entry as temporarily unavailable with no details', async () => {
     await addToWishlist('u1', 'p1');
     db.properties[0].status = 'paused';
-    const [item] = (((await getWishlist('u1')).data as any).data);
+    const [item] = ((await getWishlist('u1')).data as any).data;
     expect(item.availability).toBe('temporarily_unavailable');
     expect(item.property).toBeNull();
   });
@@ -279,7 +289,7 @@ describe('getWishlist: availability and retention', () => {
   it('hides a private listing from the wishlist until it is public again', async () => {
     await addToWishlist('u1', 'p1');
     db.properties[0].is_private = true;
-    const hidden = (((await getWishlist('u1')).data as any).data)[0];
+    const hidden = ((await getWishlist('u1')).data as any).data[0];
     expect(hidden.availability).toBe('temporarily_unavailable');
     expect(hidden.property).toBeNull();
   });
@@ -288,7 +298,7 @@ describe('getWishlist: availability and retention', () => {
     await addToWishlist('u1', 'p1');
     db.properties[0].status = 'paused';
     db.properties[0].status = 'active';
-    const [item] = (((await getWishlist('u1')).data as any).data);
+    const [item] = ((await getWishlist('u1')).data as any).data;
     expect(item.availability).toBe('available');
     expect(item.property.title).toBe('Beach House');
     expect(db.wishlists).toHaveLength(1);
@@ -298,7 +308,7 @@ describe('getWishlist: availability and retention', () => {
     await addToWishlist('u1', 'p1');
     db.properties[0].deleted_at = '2026-02-01';
     db.properties[0].deleted_at = null;
-    const [item] = (((await getWishlist('u1')).data as any).data);
+    const [item] = ((await getWishlist('u1')).data as any).data;
     expect(item.availability).toBe('available');
   });
 
@@ -311,7 +321,7 @@ describe('getWishlist: availability and retention', () => {
     expect(db.wishlists).toHaveLength(1);
   });
 
-  it('never returns another user\'s entries', async () => {
+  it("never returns another user's entries", async () => {
     await addToWishlist('u1', 'p1');
     await addToWishlist('u2', 'p2');
     const result = await getWishlist('u1');

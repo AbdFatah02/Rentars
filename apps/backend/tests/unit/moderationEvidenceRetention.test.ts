@@ -7,7 +7,7 @@
  * does not allow assigning to ES module namespace exports.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
 // ── In-memory tables ─────────────────────────────────────────────────────────
 
@@ -26,7 +26,7 @@ function getPath(row: Row, path: string): unknown {
 class FakeEvidenceQuery implements PromiseLike<{ data: any; error: { message: string } | null }> {
   private filters: Array<(row: Row) => boolean> = [];
   private op: 'select' | 'delete' = 'select';
-  private limitN = Infinity;
+  private limitN = Number.POSITIVE_INFINITY;
 
   constructor(private table: keyof typeof db) {}
 
@@ -55,7 +55,7 @@ class FakeEvidenceQuery implements PromiseLike<{ data: any; error: { message: st
   }
   then<TR1 = unknown, TR2 = never>(
     onfulfilled?: ((value: any) => TR1 | PromiseLike<TR1>) | null,
-    onrejected?: ((reason: unknown) => TR2 | PromiseLike<TR2>) | null,
+    onrejected?: ((reason: unknown) => TR2 | PromiseLike<TR2>) | null
   ): PromiseLike<TR1 | TR2> {
     return this.exec().then(onfulfilled, onrejected);
   }
@@ -75,7 +75,8 @@ class FakeEvidenceQuery implements PromiseLike<{ data: any; error: { message: st
 
     if (this.op === 'delete') {
       const target = matched[0];
-      if (target && failDeleteFor === target.id) return { data: null, error: { message: 'delete blocked' } };
+      if (target && failDeleteFor === target.id)
+        return { data: null, error: { message: 'delete blocked' } };
       for (const row of matched) {
         const idx = db[this.table].findIndex((r) => r.id === row.id);
         if (idx >= 0) db[this.table].splice(idx, 1);
@@ -139,7 +140,9 @@ describe('cleanupExpiredModerationEvidence', () => {
 
     expect(summary).toEqual({ processed: 1, purged: 1, retainedOnHold: 0, failed: 0 });
     expect(db.moderation_evidence).toHaveLength(0);
-    expect(auditEntries.map((a) => a.action)).toEqual(['privacy.moderation_evidence_expired_purged']);
+    expect(auditEntries.map((a) => a.action)).toEqual([
+      'privacy.moderation_evidence_expired_purged',
+    ]);
     expect(auditEntries[0].resourceId).toBe('e1');
   });
 
@@ -151,7 +154,9 @@ describe('cleanupExpiredModerationEvidence', () => {
     expect(summary.retainedOnHold).toBe(1);
     expect(summary.purged).toBe(0);
     expect(db.moderation_evidence).toHaveLength(1);
-    expect(auditEntries.map((a) => a.action)).toEqual(['privacy.moderation_evidence_retained_legal_hold']);
+    expect(auditEntries.map((a) => a.action)).toEqual([
+      'privacy.moderation_evidence_retained_legal_hold',
+    ]);
   });
 
   it('leaves evidence that has not yet reached its retention expiry untouched', async () => {
@@ -179,7 +184,9 @@ describe('cleanupExpiredModerationEvidence', () => {
     const summary = await cleanupExpiredModerationEvidence(NOW);
 
     expect(summary).toEqual({ processed: 2, purged: 1, retainedOnHold: 0, failed: 1 });
-    expect(auditEntries.map((a) => a.action)).toContain('privacy.moderation_evidence_cleanup_failed');
+    expect(auditEntries.map((a) => a.action)).toContain(
+      'privacy.moderation_evidence_cleanup_failed'
+    );
     expect(db.moderation_evidence.map((r) => r.id)).toEqual(['bad']);
   });
 
@@ -187,7 +194,9 @@ describe('cleanupExpiredModerationEvidence', () => {
     db.moderation_evidence = [evidence('e5')];
     failSelect = true;
 
-    await expect(cleanupExpiredModerationEvidence(NOW)).rejects.toThrow('Failed to load expired evidence');
+    await expect(cleanupExpiredModerationEvidence(NOW)).rejects.toThrow(
+      'Failed to load expired evidence'
+    );
     expect(db.moderation_evidence).toHaveLength(1);
   });
 });
@@ -195,7 +204,7 @@ describe('cleanupExpiredModerationEvidence', () => {
 // ── Legal holds and account deletion ─────────────────────────────────────────
 
 describe('getActiveLegalHolds', () => {
-  it('returns only active holds on evidence belonging to the user\'s reports', async () => {
+  it("returns only active holds on evidence belonging to the user's reports", async () => {
     db.reports = [
       { id: 'report-a', reporter_id: 'user-1' },
       { id: 'report-b', reporter_id: 'user-2' },
@@ -209,7 +218,11 @@ describe('getActiveLegalHolds', () => {
     const holds = await getActiveLegalHolds('user-1');
 
     expect(holds).toHaveLength(1);
-    expect(holds[0]).toMatchObject({ evidence_id: 'a', report_id: 'report-a', hold_reason: 'legal_hold:h1' });
+    expect(holds[0]).toMatchObject({
+      evidence_id: 'a',
+      report_id: 'report-a',
+      hold_reason: 'legal_hold:h1',
+    });
   });
 
   it('returns an empty list when the user has no held evidence', async () => {

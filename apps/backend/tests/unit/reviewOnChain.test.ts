@@ -8,7 +8,7 @@
  * - a failed chain transaction is retry-safe.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
 // Env validation requires well-formed Stellar contract IDs (C + 55 base32 chars).
 const CONTRACT_ID = `C${'A'.repeat(55)}`;
@@ -40,7 +40,7 @@ class FakeReviewsQuery implements PromiseLike<{ data: any; error: { message: str
   }
   then<TR1 = unknown, TR2 = never>(
     onfulfilled?: ((value: any) => TR1 | PromiseLike<TR1>) | null,
-    onrejected?: ((reason: unknown) => TR2 | PromiseLike<TR2>) | null,
+    onrejected?: ((reason: unknown) => TR2 | PromiseLike<TR2>) | null
   ): PromiseLike<TR1 | TR2> {
     return this.exec().then(onfulfilled, onrejected);
   }
@@ -71,7 +71,9 @@ const { retryOnChainSubmission } = await import('../../src/services/review.servi
 
 type Status = 'pending' | 'confirmed' | 'failed' | 'unknown' | 'throw';
 
-function scriptedAdapter(opts: { submit?: 'ok' | 'reject'; status?: Status; txHash?: string } = {}) {
+function scriptedAdapter(
+  opts: { submit?: 'ok' | 'reject'; status?: Status; txHash?: string } = {}
+) {
   const calls = { submit: 0, status: 0 };
   const txHash = opts.txHash ?? `tx-${Math.random().toString(36).slice(2, 10)}`;
   return {
@@ -142,7 +144,11 @@ describe('outcomeForStatus', () => {
 
   it('records a chain FAILED transaction as failed and unmatched', () => {
     const update = outcomeForStatus('tx-4', 'failed');
-    expect(update).toMatchObject({ on_chain_status: 'failed', reconciliation_status: 'unmatched', on_chain_tx_hash: 'tx-4' });
+    expect(update).toMatchObject({
+      on_chain_status: 'failed',
+      reconciliation_status: 'unmatched',
+      on_chain_tx_hash: 'tx-4',
+    });
   });
 });
 
@@ -151,7 +157,7 @@ describe('submitCommitmentAndResolve', () => {
     const { adapter } = scriptedAdapter({ submit: 'reject' });
     const update = await submitCommitmentAndResolve(
       { reviewId: 'r', commitment: 'c', nonce: 'n', network: 'testnet' },
-      adapter,
+      adapter
     );
     expect(update.on_chain_status).toBe('failed');
     expect(update.on_chain_tx_hash).toBeUndefined();
@@ -159,7 +165,12 @@ describe('submitCommitmentAndResolve', () => {
   });
 
   it('fails closed when no adapter is configured', async () => {
-    const update = await submitCommitmentAndResolve({ reviewId: 'r', commitment: 'c', nonce: 'n', network: 'testnet' });
+    const update = await submitCommitmentAndResolve({
+      reviewId: 'r',
+      commitment: 'c',
+      nonce: 'n',
+      network: 'testnet',
+    });
     expect(update.on_chain_status).toBe('failed');
     expect(update.on_chain_error).toContain('not configured');
   });
@@ -195,7 +206,12 @@ describe('retryOnChainSubmission', () => {
     const result = await retryOnChainSubmission('rev-1');
 
     expect(calls.submit).toBe(1);
-    expect(result.data).toMatchObject({ on_chain_status: 'confirmed', on_chain_tx_hash: 'tx-new', moderation_status: 'approved', visibility: 'visible' });
+    expect(result.data).toMatchObject({
+      on_chain_status: 'confirmed',
+      on_chain_tx_hash: 'tx-new',
+      moderation_status: 'approved',
+      visibility: 'visible',
+    });
   });
 
   it('does not resubmit while a recorded transaction is still pending (delayed confirmation)', async () => {
@@ -268,6 +284,9 @@ describe('retryOnChainSubmission', () => {
     setReviewChainAdapter(recovering.adapter);
     const second = await retryOnChainSubmission('rev-1');
     expect(recovering.calls.submit).toBe(1);
-    expect(second.data).toMatchObject({ on_chain_status: 'confirmed', moderation_status: 'pending' });
+    expect(second.data).toMatchObject({
+      on_chain_status: 'confirmed',
+      moderation_status: 'pending',
+    });
   });
 });

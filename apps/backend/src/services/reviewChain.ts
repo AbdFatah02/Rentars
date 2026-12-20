@@ -87,7 +87,11 @@ function failedUpdate(message: string, txHash?: string): OnChainRecordUpdate {
  * Map a transaction's chain status to the on-chain columns. Anything other than a
  * confirmed SUCCESS is kept as pending or failed, never verified.
  */
-export function outcomeForStatus(txHash: string, status: ReviewChainStatus, now: Date = new Date()): OnChainRecordUpdate {
+export function outcomeForStatus(
+  txHash: string,
+  status: ReviewChainStatus,
+  now: Date = new Date()
+): OnChainRecordUpdate {
   switch (status) {
     case 'confirmed':
       return {
@@ -99,9 +103,8 @@ export function outcomeForStatus(txHash: string, status: ReviewChainStatus, now:
       };
     case 'failed':
       return failedUpdate('Review transaction failed on-chain', txHash);
-    case 'pending':
-    case 'unknown':
     default:
+      // 'pending' and 'unknown' both stay pending, never verified.
       return {
         on_chain_status: 'pending',
         on_chain_tx_hash: txHash,
@@ -118,7 +121,7 @@ export function outcomeForStatus(txHash: string, status: ReviewChainStatus, now:
 export async function resolveTransaction(
   txHash: string,
   network: string,
-  adapter: ReviewChainAdapter = activeAdapter,
+  adapter: ReviewChainAdapter = activeAdapter
 ): Promise<OnChainRecordUpdate> {
   let status: ReviewChainStatus;
   try {
@@ -135,7 +138,7 @@ export async function resolveTransaction(
  */
 export async function submitCommitmentAndResolve(
   submission: ReviewCommitmentSubmission,
-  adapter: ReviewChainAdapter = activeAdapter,
+  adapter: ReviewChainAdapter = activeAdapter
 ): Promise<OnChainRecordUpdate> {
   let txHash: string;
   try {

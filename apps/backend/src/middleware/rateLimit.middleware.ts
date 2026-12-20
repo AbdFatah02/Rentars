@@ -24,14 +24,15 @@ export { reportRateLimiter } from './rateLimiter.js';
 export const reviewCreateRateLimit = createRateLimiter(
   'review',
   undefined,
-  'Too many reviews submitted. Please try again later.',
+  'Too many reviews submitted. Please try again later.'
 );
 
 /** Review submission: one account may review the same target a bounded number of times per hour. */
 export const reviewCreateTargetRateLimit = createTargetRateLimiter(
   'review',
-  (req: AuthRequest) => (req.body as { targetId?: unknown } | undefined)?.targetId as string | undefined,
-  'You have reached the review limit for this property. Please try again later.',
+  (req: AuthRequest) =>
+    (req.body as { targetId?: unknown } | undefined)?.targetId as string | undefined,
+  'You have reached the review limit for this property. Please try again later.'
 );
 
 // ─── Flags / reports on reviews ───────────────────────────────────────────────
@@ -39,13 +40,13 @@ export const reviewCreateTargetRateLimit = createTargetRateLimiter(
 export const reviewFlagRateLimit = createRateLimiter(
   'flag',
   undefined,
-  'Too many reports submitted. Please try again later.',
+  'Too many reports submitted. Please try again later.'
 );
 
 export const reviewFlagTargetRateLimit = createTargetRateLimiter(
   'flag',
   (req: AuthRequest) => req.params?.id,
-  'You have already reported this review too many times. Please try again later.',
+  'You have already reported this review too many times. Please try again later.'
 );
 
 // ─── Host responses to reviews ────────────────────────────────────────────────
@@ -53,13 +54,13 @@ export const reviewFlagTargetRateLimit = createTargetRateLimiter(
 export const reviewResponseRateLimit = createRateLimiter(
   'response',
   undefined,
-  'Too many review responses submitted. Please try again later.',
+  'Too many review responses submitted. Please try again later.'
 );
 
 export const reviewResponseTargetRateLimit = createTargetRateLimiter(
   'response',
   (req: AuthRequest) => req.params?.id,
-  'Too many changes to this review response. Please try again later.',
+  'Too many changes to this review response. Please try again later.'
 );
 
 // ─── Follows ──────────────────────────────────────────────────────────────────
@@ -67,11 +68,11 @@ export const reviewResponseTargetRateLimit = createTargetRateLimiter(
 export const followRateLimit = createRateLimiter(
   'follow',
   undefined,
-  'Too many follow changes. Please try again later.',
+  'Too many follow changes. Please try again later.'
 );
 
 export const followTargetRateLimit = createTargetRateLimiter(
   'follow',
   (req: AuthRequest) => req.params?.hostId,
-  'Too many follow changes for this host. Please try again later.',
+  'Too many follow changes for this host. Please try again later.'
 );

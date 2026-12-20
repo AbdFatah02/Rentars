@@ -1,8 +1,8 @@
 import { supabase } from '../config/supabase.js';
-import * as cache from './cache.service.js';
-import type { ServiceResponse } from './index.js';
 import type { PaginatedResult } from '../types/pagination.js';
 import { executePaginatedQuery } from '../utils/pagination.js';
+import * as cache from './cache.service.js';
+import type { ServiceResponse } from './index.js';
 
 /**
  * Availability state of a saved wishlist entry.
@@ -45,7 +45,12 @@ export const WISHLIST_PUBLIC_PROPERTY_FIELDS = [
 ] as const;
 
 /** Fields needed to classify availability; used server-side only and never returned. */
-const CLASSIFICATION_FIELDS = ['deleted_at', 'moderation_state', 'draft_status', 'is_private'] as const;
+const CLASSIFICATION_FIELDS = [
+  'deleted_at',
+  'moderation_state',
+  'draft_status',
+  'is_private',
+] as const;
 
 const PROPERTY_SELECT = [...WISHLIST_PUBLIC_PROPERTY_FIELDS, ...CLASSIFICATION_FIELDS].join(', ');
 
@@ -154,7 +159,10 @@ async function findSavedEntry(userId: string, propertyId: string): Promise<boole
  * Statuses: 404 for an unknown listing, 409 when a new save targets a listing
  * that is currently unavailable or removed.
  */
-export async function addToWishlist(userId: string, propertyId: string): Promise<WishlistResult<void>> {
+export async function addToWishlist(
+  userId: string,
+  propertyId: string
+): Promise<WishlistResult<void>> {
   // Trim first, then reject blank IDs so an invalid request never reaches the DB.
   const cleanUserId = userId?.trim();
   const cleanPropertyId = propertyId?.trim();
@@ -194,11 +202,11 @@ export async function addToWishlist(userId: string, propertyId: string): Promise
 
 /** Whether a listing may be newly saved. Soft-deleted, hidden, paused, drafted or private listings cannot be saved. */
 async function isPropertyAccessible(
-  propertyId: string,
+  propertyId: string
 ): Promise<{ accessible: boolean; error: string; statusCode: number }> {
   const { data, error } = await supabase
     .from('properties')
-    .select(CLASSIFICATION_FIELDS.join(', ') + ', status')
+    .select(`${CLASSIFICATION_FIELDS.join(', ')}, status`)
     .eq('id', propertyId)
     .maybeSingle();
 
@@ -216,7 +224,10 @@ async function isPropertyAccessible(
  * Remove a listing from a user's wishlist. Idempotent: removing an absent entry
  * succeeds. Only the caller's own rows are ever touched.
  */
-export async function removeFromWishlist(userId: string, propertyId: string): Promise<WishlistResult<void>> {
+export async function removeFromWishlist(
+  userId: string,
+  propertyId: string
+): Promise<WishlistResult<void>> {
   const cleanUserId = userId?.trim();
   const cleanPropertyId = propertyId?.trim();
   if (!cleanUserId || !cleanPropertyId) {
@@ -244,7 +255,7 @@ export async function removeFromWishlist(userId: string, propertyId: string): Pr
 export async function getWishlist(
   userId: string,
   page = 1,
-  pageSize = 20,
+  pageSize = 20
 ): Promise<ServiceResponse<PaginatedResult<WishlistItem>>> {
   const cleanUserId = userId?.trim();
   if (!cleanUserId) {

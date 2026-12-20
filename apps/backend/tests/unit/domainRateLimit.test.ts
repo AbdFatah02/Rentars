@@ -5,7 +5,7 @@
  * because the limiter stores are module-level singletons.
  */
 
-import { describe, it, expect, mock } from 'bun:test';
+import { describe, expect, it, mock } from 'bun:test';
 import type { NextFunction, Response } from 'express';
 
 process.env.REDIS_URL = '';
@@ -72,7 +72,7 @@ function makeReq(overrides: Record<string, unknown> = {}): any {
 /** Runs a limiter middleware and resolves with whether it passed through to next(). */
 function run(
   middleware: (req: any, res: Response, next: NextFunction) => void,
-  req: any,
+  req: any
 ): Promise<{ passed: boolean; res: ReturnType<typeof makeRes> }> {
   const res = makeRes();
   return new Promise((resolve) => {
@@ -113,9 +113,15 @@ describe('domain rate limits: per-target review budget', () => {
     const limit = DEFAULT_TARGET_POLICIES.review.points;
 
     for (let i = 0; i < limit; i++) {
-      await run(reviewCreateTargetRateLimit, makeReq({ userId, body: { targetId: freshId('prop') } }));
+      await run(
+        reviewCreateTargetRateLimit,
+        makeReq({ userId, body: { targetId: freshId('prop') } })
+      );
     }
-    const other = await run(reviewCreateTargetRateLimit, makeReq({ userId, body: { targetId: freshId('prop') } }));
+    const other = await run(
+      reviewCreateTargetRateLimit,
+      makeReq({ userId, body: { targetId: freshId('prop') } })
+    );
     expect(other.passed).toBe(true);
   });
 
@@ -126,7 +132,10 @@ describe('domain rate limits: per-target review budget', () => {
     for (let i = 0; i < limit; i++) {
       await run(reviewCreateTargetRateLimit, makeReq({ userId: freshId('u'), body: { targetId } }));
     }
-    const fresh = await run(reviewCreateTargetRateLimit, makeReq({ userId: freshId('u'), body: { targetId } }));
+    const fresh = await run(
+      reviewCreateTargetRateLimit,
+      makeReq({ userId: freshId('u'), body: { targetId } })
+    );
     expect(fresh.passed).toBe(true);
   });
 
@@ -138,19 +147,22 @@ describe('domain rate limits: per-target review budget', () => {
     for (let i = 0; i < limit; i++) {
       await run(
         reviewCreateTargetRateLimit,
-        makeReq({ userId, ip: `198.51.100.${i + 1}`, body: { targetId } }),
+        makeReq({ userId, ip: `198.51.100.${i + 1}`, body: { targetId } })
       );
     }
     const fromNewIp = await run(
       reviewCreateTargetRateLimit,
-      makeReq({ userId, ip: '198.51.100.250', body: { targetId } }),
+      makeReq({ userId, ip: '198.51.100.250', body: { targetId } })
     );
     expect(fromNewIp.passed).toBe(false);
     expect(fromNewIp.res.statusCode).toBe(429);
   });
 
   it('passes requests with no target id through to validation', async () => {
-    const r = await run(reviewCreateTargetRateLimit, makeReq({ userId: freshId('user'), body: {} }));
+    const r = await run(
+      reviewCreateTargetRateLimit,
+      makeReq({ userId: freshId('user'), body: {} })
+    );
     expect(r.passed).toBe(true);
   });
 });
@@ -165,7 +177,10 @@ describe('domain rate limits: flags', () => {
       const r = await run(reviewFlagTargetRateLimit, makeReq({ userId, params: { id: reviewId } }));
       expect(r.passed).toBe(true);
     }
-    const blocked = await run(reviewFlagTargetRateLimit, makeReq({ userId, params: { id: reviewId } }));
+    const blocked = await run(
+      reviewFlagTargetRateLimit,
+      makeReq({ userId, params: { id: reviewId } })
+    );
     expect(blocked.passed).toBe(false);
     expect(blocked.res.statusCode).toBe(429);
   });
@@ -191,7 +206,10 @@ describe('domain rate limits: follows', () => {
     // Per-user follow budget is 30/min; exhaust it across distinct hosts.
     let passedCount = 0;
     for (let i = 0; i < 35; i++) {
-      const r = await run(followRateLimit, makeReq({ userId, params: { hostId: freshId('host') } }));
+      const r = await run(
+        followRateLimit,
+        makeReq({ userId, params: { hostId: freshId('host') } })
+      );
       if (r.passed) passedCount++;
     }
     expect(passedCount).toBe(30);
