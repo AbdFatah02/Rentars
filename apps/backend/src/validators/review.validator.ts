@@ -93,6 +93,29 @@ export const retryOnChainSubmissionSchema = z.object({
 });
 
 /** Repair task resolution. */
+/** Must stay in sync with MAX_HOST_RESPONSE_LENGTH in review.service.ts. */
+export const HOST_RESPONSE_MAX_LENGTH = 1000;
+
+/** POST /reviews/:id/response — host posts the first response to a review. */
+export const hostResponseSchema = z.object({
+  response: z
+    .string({ required_error: 'response is required' })
+    .trim()
+    .min(1, 'response is required')
+    .max(HOST_RESPONSE_MAX_LENGTH, `response must be at most ${HOST_RESPONSE_MAX_LENGTH} characters`),
+});
+
+/** PATCH /reviews/:id/response — host edits an existing response. */
+export const hostResponseEditSchema = hostResponseSchema;
+
+/** PATCH /reviews/:id/response/moderate — moderator decision on a host response. */
+export const hostResponseModerationSchema = z.object({
+  status: z.enum(['approved', 'rejected', 'removed'], {
+    errorMap: () => ({ message: 'status must be one of: approved, rejected, removed' }),
+  }),
+  note: z.string().trim().max(2000, 'note must be at most 2000 characters').optional(),
+});
+
 export const resolveRepairTaskSchema = z.object({
   resolutionNote: z
     .string({ required_error: 'resolutionNote is required' })
