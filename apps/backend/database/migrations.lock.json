@@ -102,5 +102,6 @@
   "00069_push_subscriptions_endpoint_ownership.sql": "8bce9ee17169b594a0c227b2356f2a4ca078b935b11d86c38d510c40f8986083",
   "00070_booking_modification_expiry.sql": "451a72e004ac8a4bf0be9734a9e8fde872204cb4e338d8972b477e93fffd7db6",
   "00071_wallet_link_policy.sql": "7de121cf2d8823b56899f67097d867f9776dafb9192e58f5a4d4c30b2e539256",
-  "007_create_reconciliation_cases.sql": "5c2582b68f59154a4a2ec7fe401a345bc81397108309a32cc7cb578caee17065"
+  "007_create_reconciliation_cases.sql": "5c2582b68f59154a4a2ec7fe401a345bc81397108309a32cc7cb578caee17065",
+  "00101_reports_drop_permanent_pair_unique.sql": "a01ebc68736142eb55b838d05bdbdd9affcc7b828b2fc60d71240356310fab76"
 }

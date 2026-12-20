@@ -147,7 +147,8 @@ export async function listFollowedHostsHandler(req: AuthRequest, res: Response):
   }
 
   const { limit, offset } = parsePagination(req.query as Record<string, unknown>);
-  const result = await getFollowedHosts(followerId, { limit, offset });
+  // Owner-only list: the caller is both the subject and the requester.
+  const result = await getFollowedHosts(followerId, followerId, { limit, offset });
 
   if (!result.success) {
     res.status(400).json({ error: result.error });
@@ -185,7 +186,8 @@ export async function listFollowersHandler(req: AuthRequest, res: Response): Pro
   }
 
   const { limit, offset } = parsePagination(req.query as Record<string, unknown>);
-  const result = await getHostFollowers(hostId, { limit, offset });
+  // Owner-only list: the caller is both the subject and the requester.
+  const result = await getHostFollowers(hostId, hostId, { limit, offset });
 
   if (!result.success) {
     res.status(400).json({ error: result.error });

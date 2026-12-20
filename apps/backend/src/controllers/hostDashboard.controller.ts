@@ -5,43 +5,33 @@ import {
   getHostProperties,
   updatePropertyStatus,
 } from '@/services/hostDashboard.service.js';
-import {
-  parseDateRange,
-  resolveTimezone,
-  resolveCurrency,
-  type MetricWindow,
-} from '@/lib/metrics.js';
+import { parseDateRange } from '@/services/analytics/date-range.service.js';
+
+/** Currencies the ledger and host metrics support. Amounts are never converted implicitly. */
+const METRIC_CURRENCIES = ['USDC'] as const;
 
 /**
- * Parses and validates the shared metric window query params
- * (`from`, `to`, `timezone`, `currency`) used by host analytics endpoints.
- * Returns either a resolved window or an error message for a 422 response.
+ * Parses the shared metric window query (`from`, `to`, `timezone`, `currency`)
+ * used by host analytics endpoints. Returns either the period and currency, or
+ * an error message for a 422 response.
  */
 function resolveMetricWindow(query: Record<string, unknown>):
-  | { ok: true; window: MetricWindow }
+  | { ok: true; period: { from: string; to: string; timezone: string }; currency: string }
   | { ok: false; error: string } {
-  const range = parseDateRange(query.from, query.to);
+  const range = parseDateRange({ from: query.from, to: query.to, timezone: query.timezone });
   if (!range.success) {
     return { ok: false, error: range.error };
   }
 
-  const timezone = resolveTimezone(query.timezone);
-  if (!timezone.success) {
-    return { ok: false, error: timezone.error };
-  }
-
-  const currency = resolveCurrency(query.currency);
-  if (!currency.success) {
-    return { ok: false, error: currency.error };
+  const requested = query.currency === undefined ? 'USDC' : String(query.currency);
+  if (!(METRIC_CURRENCIES as readonly string[]).includes(requested)) {
+    return { ok: false, error: `currency must be one of: ${METRIC_CURRENCIES.join(', ')}` };
   }
 
   return {
     ok: true,
-    window: {
-      ...range.data,
-      timezone: timezone.data,
-      currency: currency.data,
-    },
+    period: { from: range.data.meta.from, to: range.data.meta.to, timezone: range.data.meta.timezone },
+    currency: requested,
   };
 }
 
@@ -64,7 +54,7 @@ export async function getHostDashboard(req: AuthRequest, res: Response): Promise
     return;
   }
 
-  const result = await getHostDashboardSummary(hostId, window.window);
+  const result = await getHostDashboardSummary(hostId, window.period, window.currency);
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;

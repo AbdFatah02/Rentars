@@ -29,7 +29,6 @@ import {
   DUAL_APPROVAL_REQUIRED,
   roleHasScope,
 } from '@/config/adminScopes.js';
-import { getOperationPolicy } from '@/config/adminPolicy.js';
 import { getJwtSecret } from '@/config/jwtSecret.js';
 import { auditLogger } from '@/services/auditLogger.service.js';
 
@@ -107,53 +106,36 @@ export function requireScope(scope: AdminScope) {
     req.requestId = requestId;
 
     // ── Centralized permission check ───────────────────────────────────────
-    // Look up the operation policy and verify the actor's role is explicitly
-    // allowed. Deny before any sensitive data access so resource existence is
-    // never leaked to unauthorized actors.
-    const policy = getOperationPolicy(scope);
-    const allowed = policy
-      ? policy.allowedRoles.includes(role as (typeof policy.allowedRoles)[number])
-      : roleHasScope(role, scope);
-
-    if (!allowed) {
+    // The role must explicitly hold the scope (no wildcard fallback). Deny
+    // before any sensitive data access so resource existence is never leaked.
+    // Allowed requests are not written here: mutating handlers audit their own
+    // successful changes, which keeps the audit trail focused (#1171).
+    if (!roleHasScope(role, scope)) {
       await auditLogger.log({
-        actorId,
-        action: 'admin.user_suspend', // closest available action for scope denial logging
+        actorId: actorId || undefined,
+        actorRole: role || undefined,
+        action: 'admin.permission_denied',
         resourceType: 'admin',
+        resourceId: scope,
         ip: req.ip,
+        requestId,
+        success: false,
+        error: 'scope_denied',
         meta: {
-          request_id: requestId,
           scope,
-          reason: 'scope_denied',
-          role,
           endpoint: `${req.method} ${req.baseUrl ?? ''}${req.path ?? ''}`,
-          outcome: 'denied',
+          resource_id: req.params.id ?? null,
         },
       });
       res.status(403).json({
         error: {
           code: 'SCOPE_DENIED',
           message: `Your role (${role}) does not have the required scope: ${scope}.`,
+          request_id: requestId,
         },
       });
       return;
     }
-
-    // Record the successful privileged authorization decision.
-    await auditLogger.log({
-      actorId,
-      action: 'admin.user_activate', // best available "authorized" marker
-      resourceType: 'admin',
-      ip: req.ip,
-      meta: {
-        request_id: requestId,
-        scope,
-        role,
-        endpoint: `${req.method} ${req.baseUrl ?? ''}${req.path ?? ''}`,
-        outcome: 'allowed',
-        resource_id: req.params.id ?? null,
-      },
-    });
 
     // ── Dual-approval check (HIGH-RISK actions) ────────────────────────────
     if (DUAL_APPROVAL_REQUIRED.has(scope)) {
@@ -188,13 +170,14 @@ export function requireScope(scope: AdminScope) {
       // Record dual-approval evidence in the audit log before the action proceeds
       await auditLogger.log({
         actorId,
-        action: 'admin.user_activate', // best available "approved" marker
+        actorRole: role,
+        action: 'admin.dual_approval',
         resourceType: 'admin',
+        resourceId: scope,
         ip: req.ip,
+        requestId,
         meta: {
-          request_id: requestId,
           scope,
-          role,
           approval_actor: approvalActorId,
           dual_approval: true,
           resource_id: req.params.id ?? null,

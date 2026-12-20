@@ -51,6 +51,7 @@ import {
   type BookingActor,
 } from './bookingAuthorization.service.js';
 import { auditLogger } from './auditLogger.service.js';
+import { isUserSuspended as isAccountSuspended } from './userModeration.service.js';
 
 // ─── Guest-count validation ───────────────────────────────────────────────────
 
@@ -400,15 +401,6 @@ export interface DisputeEvidence {
   created_at: string;
 }
 
-/** Combined, party-safe view of a dispute's decision and timeline. */
-export interface DisputeTimeline {
-  booking_id: string;
-  decision: DisputeDecisionRecord | null;
-  transitions: DisputeStatusTransition[];
-  /** Privacy-safe summary suitable for showing to either party. */
-  summary: string;
-}
-
 /** Roles permitted to read dispute evidence and resolve disputes. */
 const DISPUTE_ADMIN_ROLES = ['admin', 'moderator'] as const;
 
@@ -532,18 +524,12 @@ const SUSPENDED_BOOKING_REVIEW_REASON =
 const ACTIVE_BOOKING_STATUSES = ['Pending', 'Confirmed', 'Disputed'] as const;
 
 /**
- * Returns true when the given user is currently suspended. A missing profile or
- * a lookup failure is treated as "not suspended" so a transient DB error cannot
- * silently block every booking; the authorization layer remains authoritative.
+ * Returns true when the given user is currently suspended. Reads the same
+ * account state as login (users.status / suspended_at). It fails closed: if the
+ * state cannot be read, booking is refused rather than allowed.
  */
 async function isUserSuspended(userId: string): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('account_status')
-    .eq('id', userId)
-    .maybeSingle();
-  if (error) return false;
-  return (data as { account_status?: string } | null)?.account_status === 'suspended';
+  return isAccountSuspended(userId);
 }
 
 /**
@@ -2329,6 +2315,17 @@ export class BookingService {
     );
     if (!transitionResult.success) return transitionResult;
 
+    // Record the opening of the dispute on its auditable timeline (#1175). The
+    // booking state is the source of truth, so a timeline failure is logged
+    // by recordDisputeStatusTransition and does not fail the dispute.
+    await this.recordDisputeStatusTransition(bookingId, {
+      fromStatus: booking.status ?? 'Confirmed',
+      status: 'Disputed',
+      actorId: userId,
+      actorRole: booking.tenant_id === userId ? 'tenant' : 'host',
+      reason: reason ?? null,
+    });
+
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'booking_disputed', { booking_id: bookingId }).catch(
         () => {},
@@ -2809,55 +2806,6 @@ export class BookingService {
     }
 
     return { success: true, data: data as DisputeDecisionRecord };
-  }
-
-  /**
-   * Fetch the auditable timeline for a dispute: the recorded decision (if any)
-   * plus every status transition. Accessible to the booking's parties and to
-   * administrators; the returned summary is privacy-safe for either party.
-   */
-  async getDisputeTimeline(
-    bookingId: string,
-    actor: BookingActor,
-  ): Promise<ServiceResponse<DisputeTimeline>> {
-    if (!bookingId) {
-      return { success: false, error: 'Booking ID is required' };
-    }
-
-    const decision = await bookingAuthorizationService.authorize('read', bookingId, actor);
-    if (!decision.allowed) {
-      return { success: false, error: decision.reason, statusCode: decision.status };
-    }
-
-    const [decisionResult, transitionsResult] = await Promise.all([
-      supabase.from('dispute_decisions').select('*').eq('booking_id', bookingId).maybeSingle(),
-      supabase
-        .from('dispute_status_history')
-        .select('*')
-        .eq('booking_id', bookingId)
-        .order('created_at', { ascending: true }),
-    ]);
-
-    if (decisionResult.error) {
-      return { success: false, error: decisionResult.error.message };
-    }
-    if (transitionsResult.error) {
-      return { success: false, error: transitionsResult.error.message };
-    }
-
-    const decisionRecord = (decisionResult.data as DisputeDecisionRecord | null) ?? null;
-    const transitions = (transitionsResult.data ?? []) as DisputeStatusTransition[];
-
-    // Parties see a privacy-safe summary; administrators see the same summary
-    // here and can fetch full evidence via getDisputeEvidence.
-    const summary = decisionRecord
-      ? buildDisputePartySummary(decisionRecord.decision, decisionRecord.settlement_status)
-      : 'This dispute is still under review.';
-
-    return {
-      success: true,
-      data: { booking_id: bookingId, decision: decisionRecord, transitions, summary },
-    };
   }
 
   /**

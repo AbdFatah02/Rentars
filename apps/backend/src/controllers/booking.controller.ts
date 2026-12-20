@@ -895,7 +895,7 @@ export async function getDisputeTimeline(req: Request, res: Response): Promise<v
     return;
   }
 
-  const result = await bookingService.getDisputeTimelineForActor(req.params.id, actor);
+  const result = await bookingService.getDisputeTimeline(req.params.id, actor);
 
   if (!result.success) {
     res.status(result.statusCode ?? 404).json({ error: result.error });

@@ -239,6 +239,14 @@ for (const abi of abiFiles) {
   }
 }
 
+// Upgradeability is informational (see apps/backend/src/blockchain/contractRegistry.ts
+// and docs/CONTRACT_UPGRADE_STRATEGY.md) and is not read by this script. It is recorded
+// empty rather than guessed, so a reader can tell it was not captured.
+const contractUpgradeability: Record<string, boolean> = {};
+// Compatibility is produced by scripts/check-contract-compatibility.ts, which this script does
+// not run. It is recorded as null, not as a pass, so the manifest never claims a check ran.
+const compatibilityCheck: { status: 'not_run' } = { status: 'not_run' };
+
 // ── Migration checksum / validation results ──────────────────────────────────
 // These are produced by the migration tooling and written to a well-known
 // results file (or supplied via env) so the manifest can link version,

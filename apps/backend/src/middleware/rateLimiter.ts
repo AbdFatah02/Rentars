@@ -278,13 +278,6 @@ async function handleRejection(
   });
 }
 
-/**
- * Factory that creates a rate-limiter middleware for a given endpoint class.
- *
- * The identity class is resolved per request: authenticated callers are keyed
- * by user id, anonymous callers by the validated client IP. Each endpoint
- * class has its own independent budget (see `DEFAULT_POLICIES`).
- */
 export function createRateLimiter(
   endpoint: EndpointClass,
   overrides?: Partial<Record<IdentityClass, Partial<RateLimitPolicy>>>,

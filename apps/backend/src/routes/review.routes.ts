@@ -6,6 +6,8 @@ import {
   getUserReviews,
   getUserAverageRating,
   respondToReview,
+  editReviewResponse,
+  deleteReviewResponse,
   reportReview,
   reportReviewStructured,
   startModerationHandler,
@@ -115,7 +117,7 @@ router.patch(
   requireRole('host', 'admin'),
   reviewResponseTargetRateLimit,
   validateBody(hostResponseEditSchema),
-  respondToReview,
+  editReviewResponse,
 );
 
 // DELETE /api/v1/reviews/:id/response — host removes their own response
@@ -123,7 +125,7 @@ router.delete(
   '/:id/response',
   authenticate,
   requireRole('host', 'admin'),
-  respondToReview,
+  deleteReviewResponse,
 );
 
 // GET /api/v1/reviews/:id/response/history — full edit history (admin/moderator)

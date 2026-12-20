@@ -564,9 +564,9 @@ async function hasRecentReport(
   reporterId: string,
   targetType: ReportTargetType,
   targetId: string,
-): Promise<boolean> {
+): Promise<ServiceResponse<boolean>> {
   const since = new Date(Date.now() - REPORT_DEDUP_WINDOW_MS).toISOString();
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('reports')
     .select('id')
     .eq('reporter_id', reporterId)
@@ -575,7 +575,10 @@ async function hasRecentReport(
     .gte('created_at', since)
     .limit(1);
 
-  return Array.isArray(data) && data.length > 0;
+  // Fail closed: if the cooldown lookup itself fails we cannot prove the
+  // reporter is not a duplicate, so the submission must not be persisted.
+  if (error) return { success: false, error: error.message, statusCode: 503 };
+  return { success: true, data: Array.isArray(data) && data.length > 0 };
 }
 
 /**
@@ -653,7 +656,11 @@ export async function submitReport(
   }
 
   // Deduplication / cooldown: one report per reporter + target per window.
-  if (await hasRecentReport(reporterId, targetType, targetId)) {
+  const recent = await hasRecentReport(reporterId, targetType, targetId);
+  if (!recent.success) {
+    return { success: false, error: 'Could not verify report cooldown; please retry', statusCode: 503 };
+  }
+  if (recent.data) {
     return {
       success: false,
       error: 'You have already reported this item recently',

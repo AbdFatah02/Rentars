@@ -75,7 +75,7 @@ router.get('/dashboard', requireScope('admin:dashboard:read'), getDashboard);
 // ── User management ───────────────────────────────────────────────────────────
 // Scope: admin:users:read      → admin, moderator, support
 // Scope: admin:users:suspend   → admin only (HIGH-RISK — dual approval required)
-// Scope: admin:users:activate  → admin, moderator
+// Scope: admin:users:activate  → admin only (restoration mirrors suspension, #1173)
 router.get('/users', requireScope('admin:users:read'), listUsers);
 router.get('/users/:id', requireScope('admin:users:read'), getUserDetail);
 router.post('/users/:id/suspend', requireScope('admin:users:suspend'), suspendUser);
@@ -96,12 +96,12 @@ router.get(
   requireScope('admin:properties:read'),
   listPropertyModerationQueue,
 );
-// POST /api/v1/admin/properties/bulk-moderate — version-guarded bulk status changes (#979)
+// POST /api/v1/admin/properties/bulk-moderate — version-guarded bulk status changes (#979, #1174)
 // Requires explicit selection, per-item expected versions, a reason, and per-item results.
-// Scope: admin:properties:suspend (HIGH-RISK — dual approval required)
+// Scope: admin:properties:bulk_moderate → admin, moderator
 router.post(
   '/properties/bulk-moderate',
-  requireScope('admin:properties:suspend'),
+  requireScope('admin:properties:bulk_moderate'),
   bulkModerateProperties,
 );
 router.post('/properties/:id/suspend', requireScope('admin:properties:suspend'), suspendProperty);
@@ -129,7 +129,7 @@ router.get(
 // Scope: admin:disputes:resolve → admin, moderator (HIGH-RISK — dual approval required)
 router.get('/disputes', requireScope('admin:disputes:read'), listDisputes);
 // Evidence access is restricted to authorized administrators (#980).
-router.get('/disputes/:id/evidence', requireScope('admin:disputes:read'), getDisputeEvidence);
+router.get('/disputes/:id/evidence', requireScope('admin:disputes:evidence'), getDisputeEvidence);
 // Auditable decision/status timeline for a dispute (#980).
 router.get('/disputes/:id/timeline', requireScope('admin:disputes:read'), getDisputeTimeline);
 // Resolution uses the explicit decision payload (evidence, reviewer, decision, payment consequence).
