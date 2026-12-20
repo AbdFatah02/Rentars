@@ -18,6 +18,8 @@ export interface HostFollow {
   follower_id: string;
   host_id: string;
   created_at: string;
+  /** True when the follow already existed (idempotent repeat). */
+  alreadyFollowing?: boolean;
 }
 
 /** Minimal host profile returned when listing followed hosts. */
@@ -96,7 +98,19 @@ async function isHostActive(hostId: string): Promise<ServiceResponse<boolean>> {
   const row = data as Record<string, unknown>;
   const disabled = row.is_disabled === true;
   const deleted = row.deleted_at != null;
-  return { success: true, data: !disabled && !deleted };
+  if (disabled || deleted) return { success: true, data: false };
+
+  // Admin suspension and account deletion are recorded on the users row. A
+  // suspended or deleted host must not accept follows or receive fan-out.
+  const { data: account, error: accountError } = await supabase
+    .from('users')
+    .select('status')
+    .eq('id', hostId)
+    .maybeSingle();
+
+  if (accountError) return { success: false, error: accountError.message };
+  const status = (account as { status?: string } | null)?.status;
+  return { success: true, data: status !== 'suspended' && status !== 'deleted' };
 }
 
 // ─── Follow / Unfollow ────────────────────────────────────────────────────────
@@ -157,7 +171,7 @@ export async function followHost(
         .maybeSingle();
 
       if (fetchErr) return { success: false, error: fetchErr.message };
-      if (existing) return { success: true, data: existing as HostFollow };
+      if (existing) return { success: true, data: { ...(existing as HostFollow), alreadyFollowing: true } };
     }
     return { success: false, error: error.message };
   }
@@ -174,7 +188,7 @@ export async function followHost(
 
     if (fetchErr) return { success: false, error: fetchErr.message };
     if (!existing) return { success: false, error: 'Follow relationship not found' };
-    return { success: true, data: existing as HostFollow };
+    return { success: true, data: { ...(existing as HostFollow), alreadyFollowing: true } };
   }
 
   return { success: true, data: data as HostFollow };

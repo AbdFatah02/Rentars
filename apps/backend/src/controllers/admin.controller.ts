@@ -3,6 +3,7 @@ import { rateLimitStore } from '@/services/rateLimitStore.service.js';
 import { setFeatured, clearFeatured, FEATURED_CAP } from '@/services/property.service.js';
 import { getTopQueries, getZeroResultQueries, getDailySearchVolume } from '@/services/searchAnalytics.service.js';
 import { auditLogger } from '@/services/auditLogger.service.js';
+import { removeAllFollowsForUser } from '@/services/follow.service.js';
 import { BookingService } from '@/services/booking.service.js';
 import { supabase } from '@/config/supabase.js';
 import type { AdminRequest } from '@/middleware/admin.middleware.js';
@@ -665,6 +666,13 @@ export async function suspendUser(req: AdminRequest, res: Response): Promise<voi
   if (error) {
     res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
     return;
+  }
+
+  // A suspended account must not keep follow relationships in either direction:
+  // its followers would be unreachable and its counts would drift.
+  const followCleanup = await removeAllFollowsForUser(id);
+  if (!followCleanup.success) {
+    console.error('[admin.suspendUser] follow cleanup failed for user', id, followCleanup.error);
   }
 
   await auditLogger.log({

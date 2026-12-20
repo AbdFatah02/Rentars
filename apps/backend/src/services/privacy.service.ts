@@ -3,6 +3,7 @@ import { supabase } from '@/config/supabase.js';
 import jwt from 'jsonwebtoken';
 import { v4 as uuid } from 'uuid';
 import { auditLogger } from './auditLogger.service.js';
+import { removeAllFollowsForUser } from './follow.service.js';
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -551,6 +552,13 @@ export async function executeAccountDeletion(
     if (evidenceDeleteError) {
       throw new Error(`Failed to purge moderation evidence: ${evidenceDeleteError.message}`);
     }
+  }
+
+  // Follow relationships in either direction are personal data: remove them so
+  // no orphaned, inaccessible rows survive the account.
+  const followCleanup = await removeAllFollowsForUser(userId);
+  if (!followCleanup.success) {
+    throw new Error(`Failed to remove follow relationships: ${followCleanup.error}`);
   }
 
   const { error: completeError } = await supabase
