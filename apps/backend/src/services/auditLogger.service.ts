@@ -32,6 +32,7 @@
 
 import { supabase } from '@/config/supabase.js';
 import { getJwtSecret } from '@/config/jwtSecret.js';
+import { redactAuditMetadata } from './auditRedaction.js';
 import crypto from 'crypto';
 
 export type AuditAction =
@@ -118,7 +119,8 @@ export type AuditAction =
   | 'admin.role_revoke'
   | 'admin.permission_denied'
   | 'admin.dual_approval'
-  | 'admin.property_moderate';
+  | 'admin.property_moderate'
+  | 'admin.analytics_read';
 
 export type ResourceType =
   | 'user'
@@ -148,37 +150,12 @@ export interface AuditLogEntry {
 }
 
 /**
- * Keys whose values must never be persisted. Matches credentials, key material,
- * raw provider or message payloads, and free-text bodies.
- */
-const SENSITIVE_META_KEYS =
-  /token|secret|password|passwd|seed|mnemonic|key|pin|card|ssn|cvv|signature|private|cookie|authorization|payload|raw|body|content|header/i;
-
-/**
- * Sanitize metadata to prevent logging of sensitive data.
- * Exported for tests; production code reaches it through AuditLogger.log.
+ * Sanitize metadata before it reaches stdout or the database. Sensitive keys
+ * are redacted by whole word (see auditRedaction.ts). Exported for tests;
+ * production code reaches it through AuditLogger.log.
  */
 export function sanitizeAuditMeta(meta?: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (!meta) return undefined;
-  return sanitizeValue(meta) as Record<string, unknown>;
-}
-
-function sanitizeValue(value: unknown): unknown {
-  if (typeof value === 'string') {
-    return value.length > 255 ? `${value.slice(0, 255)}...[TRUNCATED]` : value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValue(item));
-  }
-  if (typeof value === 'object' && value !== null) {
-    const sanitized: Record<string, unknown> = {};
-    for (const [key, nested] of Object.entries(value)) {
-      // Log that the field was present, but do not store its value
-      sanitized[key] = SENSITIVE_META_KEYS.test(key) ? '[REDACTED]' : sanitizeValue(nested);
-    }
-    return sanitized;
-  }
-  return value;
+  return redactAuditMetadata(meta);
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

@@ -3,6 +3,7 @@ import { rateLimitStore } from '@/services/rateLimitStore.service.js';
 import { setFeatured, clearFeatured, FEATURED_CAP } from '@/services/property.service.js';
 import { getTopQueries, getZeroResultQueries, getDailySearchVolume } from '@/services/searchAnalytics.service.js';
 import { auditLogger } from '@/services/auditLogger.service.js';
+import { listAuditLogs } from '@/services/auditLog.service.js';
 import { BookingService } from '@/services/booking.service.js';
 import { supabase } from '@/config/supabase.js';
 import type { AdminRequest } from '@/middleware/admin.middleware.js';
@@ -47,7 +48,7 @@ async function enforceOperation(
   await auditLogger.log({
     actorId: req.adminId,
     action: 'admin.permission_denied',
-    resourceType: 'admin_operation',
+    resourceType: 'admin',
     resourceId: operation,
     ip: req.ip,
     meta: { operation, role: role ?? null, request_id: requestId ?? null },
@@ -75,7 +76,7 @@ const userModerationBodySchema = z
     reason: moderationReasonSchema,
     /** Operator confirmed the documented consequences in the UI. */
     confirmed: z.literal(true, {
-      errorMap: () => ({ message: 'confirmed must be true to apply a moderation action' }),
+      message: 'confirmed must be true to apply a moderation action',
     }),
   })
   .strict();
@@ -278,8 +279,8 @@ async function auditAnalyticsRead(
   try {
     await auditLogger.log({
       actorId: req.adminId,
-      action: 'admin.analytics.read',
-      resourceType: 'analytics',
+      action: 'admin.analytics_read',
+      resourceType: 'admin',
       resourceId: view,
       ip: req.ip,
       meta: { view, ...meta },
@@ -1038,7 +1039,7 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     id,
     fromStatus,
     toStatus,
-    req.adminId,
+    req.adminId ?? '',
     resolution_note,
     { dispute_status: 'resolved' },
   );
@@ -1086,8 +1087,8 @@ export async function getDashboard(req: AdminRequest, res: Response): Promise<vo
         .eq('status', 'disputed'),
       supabase
         .from('audit_logs')
-        .select('id, timestamp, actor_id, action, resource_type, resource_id, ip')
-        .order('timestamp', { ascending: false })
+        .select('id, created_at, actor_id, action, target_type, target_id, outcome')
+        .order('created_at', { ascending: false })
         .limit(10),
     ]);
 
@@ -1102,46 +1103,70 @@ export async function getDashboard(req: AdminRequest, res: Response): Promise<vo
   });
 }
 
-// ─── Audit log handler ────────────────────────────────────────────────────────
+// ─── Audit log handler (#1172) ────────────────────────────────────────────────
 
-import { listAuditLogs } from '@/services/auditLog.service.js';
+const MAX_AUDIT_PAGE_SIZE = 100;
+
+const auditQuerySchema = z.object({
+  actorId: z.string().uuid('actorId must be a valid UUID').optional(),
+  action: z.string().min(1).max(100).optional(),
+  targetType: z.string().min(1).max(50).optional(),
+  targetId: z.string().uuid('targetId must be a valid UUID').optional(),
+  since: z.string().min(1).optional(),
+  until: z.string().min(1).optional(),
+  cursor: z.string().min(1).optional(),
+});
 
 /**
  * GET /api/v1/admin/audit-logs
  *
- * Returns paginated audit log entries. Supports optional filters:
- *   actorId, action, targetType, targetId, limit (default 50, max 200)
+ * Newest-first, paginated audit entries. Filters: actorId, action, targetType,
+ * targetId, since, until (ISO timestamps), limit (1–100, default 50) and cursor
+ * (the `next_cursor` from the previous page). Every request is bounded.
  *
- * Scope required: admin:audit:read
+ * Scope required: admin:audit:read (admin only)
  */
 export async function getAuditLogsHandler(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'audit:read'))) return;
 
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50)));
-
-  const actorId = typeof req.query.actorId === 'string' ? req.query.actorId : undefined;
-  if (actorId !== undefined && !z.string().uuid().safeParse(actorId).success) {
+  const parsed = auditQuerySchema.safeParse({
+    actorId: req.query.actorId,
+    action: req.query.action,
+    targetType: req.query.targetType,
+    targetId: req.query.targetId,
+    since: req.query.since,
+    until: req.query.until,
+    cursor: req.query.cursor,
+  });
+  if (!parsed.success) {
     res.status(400).json({
-      error: { code: 'VALIDATION_ERROR', details: { actorId: ['actorId must be a valid UUID'] } },
+      error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors },
     });
     return;
   }
 
-  const filters = {
-    actorId,
-    action: typeof req.query.action === 'string' ? req.query.action : undefined,
-    targetType: typeof req.query.targetType === 'string' ? req.query.targetType : undefined,
-    targetId: typeof req.query.targetId === 'string' ? req.query.targetId : undefined,
-    limit,
-  };
+  const requestedLimit = Number(req.query.limit);
+  const limit = Math.min(
+    MAX_AUDIT_PAGE_SIZE,
+    Number.isFinite(requestedLimit) ? Math.max(1, Math.floor(requestedLimit)) : 50,
+  );
 
-  const result = await listAuditLogs(filters);
-  if (!result.success) {
-    res.status(500).json({ error: { code: 'DB_ERROR', message: result.error } });
+  const result = await listAuditLogs({ ...parsed.data, limit });
+  if (!result.success || !result.data) {
+    const status = result.statusCode === 400 ? 400 : 500;
+    res.status(status).json({
+      error: {
+        code: status === 400 ? 'VALIDATION_ERROR' : 'DB_ERROR',
+        message: result.error ?? 'Audit log query failed.',
+      },
+    });
     return;
   }
 
-  res.json({ data: result.data, meta: { limit } });
+  res.json({
+    data: result.data.entries,
+    meta: { limit, next_cursor: result.data.nextCursor },
+  });
 }
 
 // ─── Refund approval ─────────────────────────────────────────────────────────
