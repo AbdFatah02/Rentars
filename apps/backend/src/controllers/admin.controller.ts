@@ -10,21 +10,16 @@ import { changeUserRole } from '@/services/roleAssignment.service.js';
 import { ASSIGNABLE_ROLES } from '@/config/roleTransitions.js';
 import type { RequestWithId } from '@/middleware/logging.middleware.js';
 import {
-  listModerationQueue as listModerationQueueService,
-  bulkModerateProperties as bulkModeratePropertiesService,
-  MODERATION_ACTIONS,
-  MODERATION_STATES,
-} from '@/services/propertyModeration.service.js';
-import {
   recordDisputeDecision,
   getDisputeDecision,
+  outcomeToDecision,
+  decisionToBookingStatus,
+  buildPartyOutcomeSummary,
   DisputeDecisionError,
+  type DisputeDecision,
 } from '@/services/disputeDecision.service.js';
 import { z } from 'zod';
-import {
-  canPerform,
-  type AdminOperation,
-} from '@/config/adminPermissions.js';
+import { canPerform, type AdminOperation } from '@/config/adminPermissions.js';
 
 function getRouteId(value: string | string[] | undefined): string | null {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -970,10 +965,15 @@ export async function getEscrowReconciliationHandler(req: AdminRequest, res: Res
 
 // ─── Dispute management ───────────────────────────────────────────────────────
 
-const resolveDisputeSchema = z.object({
-  resolution_note: z.string().min(1, 'resolution_note is required').max(2000),
-  outcome: z.enum(['refund_tenant', 'release_to_host', 'split']).optional(),
-});
+const resolveDisputeSchema = z
+  .object({
+    resolution_note: z.string().trim().min(1, 'resolution_note is required').max(2000),
+    outcome: z.enum(['refund_tenant', 'release_to_host'], {
+      errorMap: () => ({ message: 'outcome must be refund_tenant or release_to_host' }),
+    }),
+    evidence_refs: z.array(z.string().min(1).max(256)).max(50).optional(),
+  })
+  .strict();
 
 /**
  * GET /api/v1/admin/disputes
@@ -1003,7 +1003,11 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
 
 /**
  * POST /api/v1/admin/disputes/:id/resolve
- * Resolve a dispute with a resolution note.
+ *
+ * Records the reviewer's decision and moves the booking to the status that
+ * decision implies. The decision does NOT move money: the response reports
+ * `settlement_status: 'pending'` until the payment layer verifies the refund
+ * or release (see recordSettlementResult in disputeDecision.service).
  */
 export async function resolveDispute(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
@@ -1020,7 +1024,8 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     return;
   }
 
-  const { resolution_note, outcome } = parsed.data;
+  const { resolution_note, outcome, evidence_refs } = parsed.data;
+  const decision: DisputeDecision = outcomeToDecision(outcome);
 
   const { data: booking, error: loadError } = await supabase
     .from('bookings')
@@ -1037,15 +1042,33 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
   }
 
   const currentStatus = String((booking as { status?: string }).status ?? '');
-  const fromStatus = currentStatus.toLowerCase() === 'disputed' ? 'Disputed' : currentStatus;
-  const toStatus = outcome === 'release_to_host' ? 'Completed' : 'Cancelled';
+  if (currentStatus.toLowerCase() !== 'disputed') {
+    res.status(409).json({ error: { code: 'NOT_DISPUTED', message: 'Booking is not in a disputed state' } });
+    return;
+  }
 
-  // Route through the state machine: the status change and its history entry
-  // are committed together, and invalid transitions write no history.
+  let record: Awaited<ReturnType<typeof recordDisputeDecision>>;
+  try {
+    record = await recordDisputeDecision(
+      id,
+      { id: req.adminId as string, role: req.adminRole },
+      { decision, reasoning: resolution_note, evidenceRefs: evidence_refs },
+    );
+  } catch (err) {
+    if (err instanceof DisputeDecisionError) {
+      res.status(err.statusCode).json({ error: { code: err.code, message: err.message } });
+      return;
+    }
+    throw err;
+  }
+
+  // Route the status change through the state machine so the history entry is
+  // committed with it and invalid transitions write nothing.
+  const bookingStatus = decisionToBookingStatus(decision);
   const transition = await new BookingService().transitionStatus(
     id,
-    fromStatus,
-    toStatus,
+    'Disputed',
+    bookingStatus,
     req.adminId,
     resolution_note,
     { dispute_status: 'resolved' },
@@ -1063,10 +1086,98 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     resourceType: 'dispute',
     resourceId: id,
     ip: req.ip,
-    meta: { resolution_note, outcome },
+    meta: { decision, evidence_count: evidence_refs?.length ?? 0, booking_status: bookingStatus },
   });
 
-  res.json({ message: 'Dispute resolved.', resolution_note, outcome });
+  res.json({
+    message: 'Decision recorded. Funds move only after settlement is verified.',
+    resolution_note,
+    outcome,
+    decision,
+    booking_status: bookingStatus,
+    settlement_status: record.settlement_status,
+  });
+}
+
+/**
+ * GET /api/v1/admin/disputes/:id/timeline
+ *
+ * Auditable decision and status timeline. The summary is the same
+ * privacy-safe text parties see.
+ */
+export async function getDisputeTimeline(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:read'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  let decision: Awaited<ReturnType<typeof getDisputeDecision>>;
+  try {
+    decision = await getDisputeDecision(id);
+  } catch (err) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: (err as Error).message } });
+    return;
+  }
+
+  const { data: transitions, error } = await supabase
+    .from('dispute_status_history')
+    .select('*')
+    .eq('booking_id', id)
+    .order('created_at', { ascending: true });
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  res.json({
+    booking_id: id,
+    decision,
+    transitions: transitions ?? [],
+    summary: decision
+      ? buildPartyOutcomeSummary(decision.decision, decision.settlement_status)
+      : 'This dispute is still under review.',
+  });
+}
+
+/**
+ * GET /api/v1/admin/disputes/:id/evidence
+ *
+ * Raw evidence references. Requires the dedicated evidence scope and is
+ * audited on every read. Parties never reach this endpoint.
+ */
+export async function getDisputeEvidence(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:evidence'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const { data, error } = await supabase
+    .from('dispute_evidence')
+    .select('id, booking_id, submitted_by, description, content_ref, created_at')
+    .eq('booking_id', id)
+    .order('created_at', { ascending: true });
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  await auditLogger.log({
+    actorId: req.adminId,
+    action: 'dispute.evidence_accessed',
+    resourceType: 'booking',
+    resourceId: id,
+    ip: req.ip,
+    success: true,
+    meta: { admin_role: req.adminRole ?? null, item_count: data?.length ?? 0 },
+  });
+
+  res.json({ booking_id: id, evidence: data ?? [] });
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────

@@ -114,7 +114,9 @@ export type AuditAction =
   | 'admin.session_revoke'
   | 'admin.settings_change'
   | 'admin.role_grant'
-  | 'admin.role_revoke';
+  | 'admin.role_revoke'
+  | 'admin.permission_denied'
+  | 'admin.analytics.read';
 
 export type ResourceType =
   | 'user'
@@ -124,6 +126,8 @@ export type ResourceType =
   | 'dispute'
   | 'auth'
   | 'admin'
+  | 'admin_operation'
+  | 'analytics'
   | 'account'
   | 'session'
   | 'export';
