@@ -88,7 +88,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { RateLimiterMemory, RateLimiterRedis, RateLimiterRes } from 'rate-limiter-flexible';
 import { structuredLog } from './logging.middleware.js';
 import { hashIdentity } from './rateLimiter.js';
-import { getClientIp } from './trustProxy.js';
+import { getClientIp } from '@/utils/trustProxy.js';
 
 export interface Limiter {
   consume(key: string): Promise<RateLimiterRes>;

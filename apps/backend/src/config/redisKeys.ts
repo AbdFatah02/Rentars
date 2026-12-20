@@ -115,3 +115,39 @@ export function assertValueSize(serialized: string): void {
     throw new Error(`redis: value size ${size}B exceeds limit ${REDIS_MAX_VALUE_BYTES}B`);
   }
 }
+
+/**
+ * Named key builders used by the rate-limit stack (rateLimiter, rateLimitStore,
+ * rateLimitMetrics). Every builder delegates to `redisKey()` so all keys share
+ * the `<env>:<service>:ratelimit:` namespace and the same sanitization rules.
+ */
+const RATE_LIMIT_NAMESPACE = `${REDIS_KEY_PREFIX}:ratelimit`;
+
+export const redisKeys = {
+  /** Per-policy limiter prefix, e.g. `…:ratelimit:review:user`. */
+  rateLimit: (endpoint: string, identity: string): string => redisKey('ratelimit', endpoint, identity),
+  /** Custom limiter prefix (per-report-target, per-booking etc.). */
+  rateLimitCustom: (name: string): string => redisKey('ratelimit', 'custom', name),
+  /** Rejection counter key: `…:ratelimit:reject:<scope>:<method>:<route>`. */
+  rateLimitReject: (scope: string, method: string, route: string): string =>
+    redisKey('ratelimit', 'reject', scope, method, route),
+  rateLimitRejectPattern: (): string => `${RATE_LIMIT_NAMESPACE}:reject:*`,
+  /** Inverse of `rateLimitReject`; returns null for keys outside the namespace. */
+  parseRateLimitRejectKey: (key: string): { scope: string; method: string; route: string } | null => {
+    const prefix = `${RATE_LIMIT_NAMESPACE}:reject:`;
+    if (!key.startsWith(prefix)) return null;
+    const [scope, method, ...rest] = key.slice(prefix.length).split(':');
+    if (!scope || !method || rest.length === 0) return null;
+    return { scope, method, route: rest.join(':') };
+  },
+  /** Domain action counter (per action, dimension, hashed identity). */
+  rateLimitDomainCounter: (action: string, dimension: string, hashedIdentity: string): string =>
+    redisKey('ratelimit', 'domain', action, dimension, hashedIdentity),
+  /** Rejection metric record for a scope + identity class + hashed identity. */
+  rateLimitMetric: (scope: string, identityClass: string, hashedIdentity: string): string =>
+    redisKey('ratelimit', 'metric', scope, identityClass, hashedIdentity),
+  rateLimitMetricPattern: (scope: string, identityClass?: string): string =>
+    identityClass
+      ? `${RATE_LIMIT_NAMESPACE}:metric:${sanitize(scope)}:${sanitize(identityClass)}:*`
+      : `${RATE_LIMIT_NAMESPACE}:metric:${sanitize(scope)}:*`,
+};

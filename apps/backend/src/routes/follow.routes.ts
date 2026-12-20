@@ -6,7 +6,7 @@
 
 import { Router } from 'express';
 import { authenticate } from '@/middleware/auth.middleware.js';
-import { followRateLimit } from '@/middleware/rateLimit.middleware.js';
+import { followRateLimit, followTargetRateLimit } from '@/middleware/rateLimit.middleware.js';
 import {
   followHostHandler,
   unfollowHostHandler,
@@ -159,7 +159,7 @@ router.get('/hosts/:hostId/status', followStatusHandler);
  *       401:
  *         description: Unauthorized
  */
-router.post('/hosts/:hostId', followRateLimit, followHostHandler);
+router.post('/hosts/:hostId', followRateLimit, followTargetRateLimit, followHostHandler);
 
 /**
  * @openapi
@@ -181,6 +181,6 @@ router.post('/hosts/:hostId', followRateLimit, followHostHandler);
  *       401:
  *         description: Unauthorized
  */
-router.delete('/hosts/:hostId', followRateLimit, unfollowHostHandler);
+router.delete('/hosts/:hostId', followRateLimit, followTargetRateLimit, unfollowHostHandler);
 
 export default router;
