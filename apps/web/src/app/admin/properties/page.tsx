@@ -11,6 +11,8 @@ interface AdminProperty {
   title: string;
   status: string;
   moderation_state?: string;
+  /** Optimistic-concurrency token; bulk changes must echo the version they reviewed. */
+  version?: number;
   updated_at?: string;
   owner_id: string;
   price_per_night: number;
@@ -28,13 +30,18 @@ interface BulkResultItem {
   id: string;
   success: boolean;
   error?: string;
+  code?: string;
 }
 
 interface BulkResponse {
-  results?: BulkResultItem[];
+  data?: BulkResultItem[];
 }
 
-const MODERATION_STATES = ['pending', 'approved', 'rejected'] as const;
+/** Values of properties.moderation_state (see the moderation queue filter). */
+const MODERATION_STATES = [
+  { value: 'visible', label: 'Visible' },
+  { value: 'hidden', label: 'Hidden' },
+] as const;
 
 export default function AdminPropertiesPage() {
   const [properties, setProperties] = useState<AdminProperty[]>([]);
@@ -46,7 +53,7 @@ export default function AdminPropertiesPage() {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [moderationFilter, setModerationFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<Record<string, string | undefined>>({});
+  const [selected, setSelected] = useState<Record<string, number | undefined>>({});
   const [reason, setReason] = useState('');
   const [bulkLoading, setBulkLoading] = useState(false);
   const [bulkResults, setBulkResults] = useState<BulkResultItem[] | null>(null);
@@ -57,7 +64,8 @@ export default function AdminPropertiesPage() {
   const fetchProperties = (status?: string, moderationState?: string, searchTerm?: string) => {
     setLoading(true);
     setError(null);
-    const url = new URL(`${API_URL}/api/v1/admin/properties`);
+    // The moderation queue returns moderation_state and version for every row.
+    const url = new URL(`${API_URL}/api/v1/admin/properties/moderation-queue`);
     if (status && status !== 'all') url.searchParams.set('status', status);
     if (moderationState && moderationState !== 'all') {
       url.searchParams.set('moderation_state', moderationState);
@@ -87,7 +95,7 @@ export default function AdminPropertiesPage() {
       if (next[p.id]) {
         delete next[p.id];
       } else {
-        next[p.id] = p.updated_at;
+        next[p.id] = p.version;
       }
       return next;
     });
@@ -101,8 +109,8 @@ export default function AdminPropertiesPage() {
       setSelected({});
       return;
     }
-    const next: Record<string, string | undefined> = {};
-    properties.forEach((p) => { next[p.id] = p.updated_at; });
+    const next: Record<string, number | undefined> = {};
+    properties.forEach((p) => { next[p.id] = p.version; });
     setSelected(next);
   };
 
@@ -119,24 +127,27 @@ export default function AdminPropertiesPage() {
     }
     setBulkLoading(true);
     try {
-      const res = await fetch(`${API_URL}/api/v1/admin/properties/bulk`, {
+      const res = await fetch(`${API_URL}/api/v1/admin/properties/bulk-moderate`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          action,
-          reason: reason.trim(),
-          items: selectedIds.map((id) => ({ id, expected_updated_at: selected[id] })),
+          items: selectedIds.map((id) => ({
+            id,
+            expectedVersion: selected[id],
+            action,
+            reason: reason.trim(),
+          })),
         }),
       });
+      const json: BulkResponse & { error?: { message?: string } } = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setBulkError('Bulk action failed. Please retry.');
+        setBulkError(json.error?.message ?? 'Bulk action failed. Please retry.');
         return;
       }
-      const json: BulkResponse = await res.json();
-      setBulkResults(json.results ?? []);
+      setBulkResults(json.data ?? []);
       setReason('');
       fetchProperties(statusFilter, moderationFilter, search);
     } catch {
@@ -205,7 +216,7 @@ export default function AdminPropertiesPage() {
             >
               <option value="all">All</option>
               {MODERATION_STATES.map((m) => (
-                <option key={m} value={m}>{m.charAt(0).toUpperCase() + m.slice(1)}</option>
+                <option key={m.value} value={m.value}>{m.label}</option>
               ))}
             </select>
           </div>
@@ -267,6 +278,7 @@ export default function AdminPropertiesPage() {
                 <li key={r.id} className={r.success ? 'text-green-700' : 'text-red-600'}>
                   {r.success ? 'Applied' : 'Not applied'} — {r.id}
                   {r.error ? `: ${r.error}` : ''}
+                  {!r.success && r.code === 'STALE_VERSION' ? ' (listing changed since it was loaded; reload and retry)' : ''}
                 </li>
               ))}
             </ul>
