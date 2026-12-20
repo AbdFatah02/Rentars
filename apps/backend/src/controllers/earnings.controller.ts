@@ -31,7 +31,6 @@ function validateDateParams(
   const parsed = parseDateRange({ from, to, timezone });
   return parsed.success ? parsed.data : null;
 }
-======
 
 function parseCurrency(value: unknown): LedgerCurrency | null {
   if (value === undefined) return 'USDC';
@@ -86,7 +85,6 @@ export async function getHostEarnings(req: AuthRequest, res: Response): Promise<
     },
   });
 }
-======
 
 /**
  * GET /api/v1/host/ledger?from=&to=&currency=USDC&page=1&limit=50
@@ -142,7 +140,6 @@ export async function getLedgerEntries(req: AuthRequest, res: Response): Promise
     },
   });
 }
-======
 
 /**
  * GET /api/v1/host/ledger/balance?from=&to=&currency=USDC
@@ -195,7 +192,6 @@ export async function getLedgerBalance(req: AuthRequest, res: Response): Promise
     },
   });
 }
-======
 
 /**
  * GET /api/v1/host/ledger/reconcile?from=&to=&currency=USDC
@@ -247,7 +243,6 @@ export async function getReconciliationReport(req: AuthRequest, res: Response): 
     },
   });
 }
-======
 
 /**
  * POST /api/v1/admin/host/:hostId/ledger/adjustment

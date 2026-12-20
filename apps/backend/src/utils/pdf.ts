@@ -133,7 +133,6 @@ export function redactSensitive(text: string | null | undefined): string {
     // Email addresses
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED]');
 }
-=======
 
 /**
  * Approximate character width for Helvetica at size 1.
@@ -360,7 +359,6 @@ export class PdfBuilder {
     const safeX = Number.isFinite(x) ? x : 0;
     const safeY = Number.isFinite(yFromTop) ? yFromTop : 0;
     if (safeContent.length === 0) return this;
-=======
 
     // Font selection: F1=Helvetica, F2=Helvetica-Bold, F3=Helvetica-Oblique, F4=Helvetica-BoldOblique
     let fontRef = 'F1';

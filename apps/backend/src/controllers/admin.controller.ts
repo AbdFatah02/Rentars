@@ -1262,7 +1262,11 @@ export async function approveRefundHandler(req: AdminRequest, res: Response): Pr
 // ─── Role assignment (#916) ───────────────────────────────────────────────────
 
 const changeRoleBodySchema = z
-  .object({ role: z.enum(ASSIGNABLE_ROLES) })
+  .object({
+    role: z.enum(ASSIGNABLE_ROLES),
+    // Required justification; changeUserRole validates length and audits it.
+    reason: z.string(),
+  })
   .strict();
 
 /**
@@ -1289,3 +1293,23 @@ export async function changeUserRoleHandler(req: AdminRequest, res: Response): P
   const parsed = changeRoleBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(422).json({
+      error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors },
+    });
+    return;
+  }
+
+  const result = await changeUserRole({
+    actorId: req.adminId,
+    targetId: id,
+    toRole: parsed.data.role,
+    reason: parsed.data.reason,
+    requestId: (req as RequestWithId).requestId,
+    ip: req.ip,
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ error: { code: result.code, message: result.message } });
+    return;
+  }
+
+  res.json({ user_id: result.userId, old_role: result.oldRole, new_role: result.newRole });
+}
