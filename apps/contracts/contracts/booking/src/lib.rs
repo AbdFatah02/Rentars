@@ -64,8 +64,19 @@
 //! - `BookingCount` — extended on every write.
 //! - `PropertyBookings(property_id)` — extended on every read and write.
 //! - `Initialized`, `Admin`, `PropertyListingContractId`, `TokenAddress` —
-//!   stored in **instance** storage, which is extended automatically with the
-//!   contract instance; no manual TTL calls are required for these keys.
+//!   stored in **instance** storage. Instance entries share one TTL and are NOT
+//!   extended by the network automatically, so every public entry point calls
+//!   `bump_instance` (Issue 1203) to extend them with the same threshold/target.
+//!
+//! ### Dormant-contract policy (Issue 1203)
+//!
+//! Each read or write resets the TTL to `LEDGER_TARGET` (~1 year) when it has
+//! fallen below `LEDGER_THRESHOLD` (~7 days). A record that receives no
+//! interaction for about `LEDGER_TARGET - LEDGER_THRESHOLD` ledgers (~358 days)
+//! will be archived. Operators must run a keeper that calls `booking_count` or
+//! `get_booking` on each live booking at least once per year, or restore archived
+//! entries with a Stellar restore transaction. Storage cost scales with the
+//! number of bookings; see `apps/backend/docs/RETENTION_MATRIX.md`.
 //!
 //! ### Archival note
 //!
@@ -76,6 +87,9 @@
 //! entries proactively to avoid archival entirely.
 
 #![no_std]
+
+#[cfg(test)]
+extern crate std;
 
 use soroban_sdk::{contract, contractimpl, contracttype, token, vec, Address, Env, String, Vec};
 
@@ -96,6 +110,40 @@ const LEDGER_THRESHOLD: u32 = 120_960;
 /// Approximately 1 year — matches expected platform activity and exceeds
 /// any realistic single rental period.
 const LEDGER_TARGET: u32 = 6_307_200;
+
+// Compile-time guards (Issue 1203): an extension must push the TTL past the
+// trigger, and the trigger must cover at least one week of ledgers.
+const _: () = assert!(LEDGER_TARGET > LEDGER_THRESHOLD);
+const _: () = assert!(LEDGER_THRESHOLD >= 17_280 * 7);
+
+/// Extend the contract instance entry (Initialized, Admin, PropertyListingContractId,
+/// TokenAddress). Instance storage shares one TTL for the whole contract, so
+/// every entry point bumps it; otherwise a dormant booking contract whose only
+/// activity is reads would let its configuration expire.
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(LEDGER_THRESHOLD, LEDGER_TARGET);
+}
+
+/// Booking lifecycle transition matrix (Issue 1201).
+///
+/// The only accepted transitions are:
+/// `Pending → Confirmed`, `Pending → Cancelled`, `Confirmed → Completed`,
+/// `Confirmed → Cancelled`. Everything else — including repeated states,
+/// anything out of `Cancelled` / `Completed`, and any transition into
+/// `Disputed` — is rejected. Disputes go through `dispute_booking` and
+/// `resolve_dispute`.
+pub(crate) fn is_valid_booking_transition(from: &BookingStatus, to: &BookingStatus) -> bool {
+    use BookingStatus::{Cancelled, Completed, Confirmed, Pending};
+    matches!(
+        (from, to),
+        (Pending, Confirmed)
+            | (Pending, Cancelled)
+            | (Confirmed, Completed)
+            | (Confirmed, Cancelled)
+    )
+}
 
 // ─── Data Types ──────────────────────────────────────────────────────────────
 
@@ -159,6 +207,7 @@ impl BookingContract {
 
     /// Initialize the booking contract. Must be called exactly once.
     pub fn initialize(env: Env, admin: Address, property_listing_contract_id: Address) {
+        bump_instance(&env);
         admin.require_auth();
 
         assert!(
@@ -168,15 +217,17 @@ impl BookingContract {
 
         env.storage().instance().set(&DataKey::Initialized, &true);
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&DataKey::PropertyListingContractId, &property_listing_contract_id);
+        env.storage().instance().set(
+            &DataKey::PropertyListingContractId,
+            &property_listing_contract_id,
+        );
     }
 
     // ── Token Management ─────────────────────────────────────────────────────
 
     /// Set the USDC token contract address. Admin only.
     pub fn set_token_address(env: Env, caller: Address, token_addr: Address) {
+        bump_instance(&env);
         caller.require_auth();
         let admin: Address = env
             .storage()
@@ -184,11 +235,14 @@ impl BookingContract {
             .get(&DataKey::Admin)
             .expect("Contract not initialized");
         assert!(caller == admin, "Unauthorized");
-        env.storage().instance().set(&DataKey::TokenAddress, &token_addr);
+        env.storage()
+            .instance()
+            .set(&DataKey::TokenAddress, &token_addr);
     }
 
     /// Return the configured USDC token contract address.
     pub fn get_token_address(env: Env) -> Address {
+        bump_instance(&env);
         env.storage()
             .instance()
             .get(&DataKey::TokenAddress)
@@ -217,6 +271,7 @@ impl BookingContract {
         check_out: u64,
         total_price: i128,
     ) -> u64 {
+        bump_instance(&env);
         tenant.require_auth();
 
         assert!(check_in < check_out, "check_in must be before check_out");
@@ -250,9 +305,11 @@ impl BookingContract {
 
         // Extend TTL on the index after reading.
         if env.storage().persistent().has(&property_bookings_key) {
-            env.storage()
-                .persistent()
-                .extend_ttl(&property_bookings_key, LEDGER_THRESHOLD, LEDGER_TARGET);
+            env.storage().persistent().extend_ttl(
+                &property_bookings_key,
+                LEDGER_THRESHOLD,
+                LEDGER_TARGET,
+            );
         }
 
         // Reject if any non-cancelled booking overlaps the requested dates.
@@ -262,11 +319,7 @@ impl BookingContract {
         for i in 0..property_bookings.len() {
             let bid = property_bookings.get(i).unwrap();
             let existing_key = DataKey::Booking(bid);
-            let existing: Booking = env
-                .storage()
-                .persistent()
-                .get(&existing_key)
-                .unwrap();
+            let existing: Booking = env.storage().persistent().get(&existing_key).unwrap();
 
             // Extend TTL on each booking record accessed during the scan.
             env.storage()
@@ -283,11 +336,7 @@ impl BookingContract {
 
         // Assign the next booking ID.
         let count_key = DataKey::BookingCount;
-        let count: u64 = env
-            .storage()
-            .persistent()
-            .get(&count_key)
-            .unwrap_or(0);
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
         let id = count + 1;
 
         let booking = Booking {
@@ -322,9 +371,11 @@ impl BookingContract {
         env.storage()
             .persistent()
             .set(&property_bookings_key, &bookings);
-        env.storage()
-            .persistent()
-            .extend_ttl(&property_bookings_key, LEDGER_THRESHOLD, LEDGER_TARGET);
+        env.storage().persistent().extend_ttl(
+            &property_bookings_key,
+            LEDGER_THRESHOLD,
+            LEDGER_TARGET,
+        );
 
         // NOTE (Issue 112): We intentionally do NOT call listing_client.set_rented()
         // here. Marking the property as Rented after the first booking would block
@@ -338,6 +389,7 @@ impl BookingContract {
 
     /// Fund the escrow for a booking by transferring tokens from tenant to contract.
     pub fn fund_escrow(env: Env, caller: Address, booking_id: u64) {
+        bump_instance(&env);
         caller.require_auth();
 
         let booking_key = DataKey::Booking(booking_id);
@@ -372,7 +424,11 @@ impl BookingContract {
             .expect("Token address not set");
 
         let token = token::Client::new(&env, &token_addr);
-        token.transfer(&caller, &env.current_contract_address(), &booking.total_price);
+        token.transfer(
+            &caller,
+            env.current_contract_address(),
+            &booking.total_price,
+        );
 
         booking.escrow_status = EscrowStatus::Funded;
         env.storage().persistent().set(&booking_key, &booking);
@@ -385,6 +441,7 @@ impl BookingContract {
     ///
     /// If the escrow is funded, the full amount is refunded to the tenant.
     pub fn cancel_booking(env: Env, caller: Address, booking_id: u64) {
+        bump_instance(&env);
         caller.require_auth();
 
         let booking_key = DataKey::Booking(booking_id);
@@ -405,10 +462,7 @@ impl BookingContract {
             .get(&DataKey::Admin)
             .expect("Contract not initialized");
 
-        assert!(
-            booking.tenant == caller || caller == admin,
-            "Unauthorized"
-        );
+        assert!(booking.tenant == caller || caller == admin, "Unauthorized");
         assert!(
             booking.status != BookingStatus::Cancelled,
             "Booking already cancelled"
@@ -420,6 +474,12 @@ impl BookingContract {
         assert!(
             booking.status != BookingStatus::Disputed,
             "Cannot cancel a disputed booking"
+        );
+        // Issue 1201: released escrow means the owner already received the funds;
+        // cancelling would leave the booking Cancelled with nothing to refund.
+        assert!(
+            booking.escrow_status != EscrowStatus::Released,
+            "Cannot cancel a booking whose escrow was released"
         );
 
         if booking.escrow_status == EscrowStatus::Funded {
@@ -455,12 +515,8 @@ impl BookingContract {
     ///
     /// On `Confirmed`: if escrow is `Funded`, releases tokens to property owner.
     /// On `Cancelled`: if escrow is `Funded`, refunds tokens to tenant.
-    pub fn update_status(
-        env: Env,
-        caller: Address,
-        booking_id: u64,
-        new_status: BookingStatus,
-    ) {
+    pub fn update_status(env: Env, caller: Address, booking_id: u64, new_status: BookingStatus) {
+        bump_instance(&env);
         caller.require_auth();
 
         let admin: Address = env
@@ -482,18 +538,19 @@ impl BookingContract {
             .persistent()
             .extend_ttl(&booking_key, LEDGER_THRESHOLD, LEDGER_TARGET);
 
-        let valid = match (&booking.status, &new_status) {
-            (BookingStatus::Pending, BookingStatus::Confirmed) => true,
-            (BookingStatus::Pending, BookingStatus::Cancelled) => true,
-            (BookingStatus::Confirmed, BookingStatus::Completed) => true,
-            (BookingStatus::Confirmed, BookingStatus::Cancelled) => true,
-            _ => false,
-        };
-        assert!(valid, "Invalid status transition");
+        assert!(
+            is_valid_booking_transition(&booking.status, &new_status),
+            "Invalid status transition"
+        );
+        // Issue 1201: once escrow has been released to the owner, a confirmed
+        // booking can no longer be cancelled without stranding the funds.
+        assert!(
+            !(new_status == BookingStatus::Cancelled
+                && booking.escrow_status == EscrowStatus::Released),
+            "Cannot cancel a booking whose escrow was released"
+        );
 
-        if new_status == BookingStatus::Confirmed
-            && booking.escrow_status == EscrowStatus::Funded
-        {
+        if new_status == BookingStatus::Confirmed && booking.escrow_status == EscrowStatus::Funded {
             let token_addr: Address = env
                 .storage()
                 .instance()
@@ -508,9 +565,7 @@ impl BookingContract {
             booking.escrow_status = EscrowStatus::Released;
         }
 
-        if new_status == BookingStatus::Cancelled
-            && booking.escrow_status == EscrowStatus::Funded
-        {
+        if new_status == BookingStatus::Cancelled && booking.escrow_status == EscrowStatus::Funded {
             let token_addr: Address = env
                 .storage()
                 .instance()
@@ -536,6 +591,7 @@ impl BookingContract {
     ///
     /// Only `Pending` or `Confirmed` bookings with `Funded` escrow can be disputed.
     pub fn dispute_booking(env: Env, caller: Address, booking_id: u64) {
+        bump_instance(&env);
         caller.require_auth();
 
         let booking_key = DataKey::Booking(booking_id);
@@ -559,8 +615,7 @@ impl BookingContract {
             "Only funded bookings can be disputed"
         );
         assert!(
-            booking.status == BookingStatus::Pending
-                || booking.status == BookingStatus::Confirmed,
+            booking.status == BookingStatus::Pending || booking.status == BookingStatus::Confirmed,
             "Booking must be Pending or Confirmed to dispute"
         );
 
@@ -575,12 +630,8 @@ impl BookingContract {
     ///
     /// - `release_to_owner = true`: releases escrow to property owner, status → Completed.
     /// - `release_to_owner = false`: refunds tenant, status → Cancelled.
-    pub fn resolve_dispute(
-        env: Env,
-        caller: Address,
-        booking_id: u64,
-        release_to_owner: bool,
-    ) {
+    pub fn resolve_dispute(env: Env, caller: Address, booking_id: u64, release_to_owner: bool) {
+        bump_instance(&env);
         caller.require_auth();
 
         let admin: Address = env
@@ -640,6 +691,7 @@ impl BookingContract {
 
     /// Attach an off-chain escrow reference to a booking (admin only).
     pub fn set_escrow_id(env: Env, caller: Address, booking_id: u64, escrow_id: String) {
+        bump_instance(&env);
         caller.require_auth();
 
         let admin: Address = env
@@ -672,6 +724,7 @@ impl BookingContract {
 
     /// Retrieve a booking by its on-chain ID.
     pub fn get_booking(env: Env, id: u64) -> Booking {
+        bump_instance(&env);
         let booking_key = DataKey::Booking(id);
         let booking: Booking = env
             .storage()
@@ -689,12 +742,9 @@ impl BookingContract {
 
     /// Return all booking IDs for a given property.
     pub fn get_property_bookings(env: Env, property_id: u64) -> Vec<u64> {
+        bump_instance(&env);
         let key = DataKey::PropertyBookings(property_id);
-        let bookings: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(vec![&env]);
+        let bookings: Vec<u64> = env.storage().persistent().get(&key).unwrap_or(vec![&env]);
 
         // Extend TTL on read if the entry exists.
         if env.storage().persistent().has(&key) {
@@ -707,18 +757,26 @@ impl BookingContract {
     }
 
     /// Check whether a date range is available for a property.
-    pub fn check_availability(
-        env: Env,
-        property_id: u64,
-        check_in: u64,
-        check_out: u64,
-    ) -> bool {
-        let key = DataKey::PropertyBookings(property_id);
-        let property_bookings: Vec<u64> = env
+    pub fn check_availability(env: Env, property_id: u64, check_in: u64, check_out: u64) -> bool {
+        bump_instance(&env);
+        // Issue 1202: availability requires an Active listing, matching create_booking.
+        if check_in >= check_out {
+            return false;
+        }
+        let listing_contract_id: Address = env
             .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(vec![&env]);
+            .instance()
+            .get(&DataKey::PropertyListingContractId)
+            .expect("Contract not initialized");
+        let listing_client = PropertyListingContractClient::new(&env, &listing_contract_id);
+        match listing_client.try_get_listing(&property_id) {
+            Ok(Ok(listing)) if listing.status == ListingStatus::Active => {}
+            _ => return false,
+        }
+
+        let key = DataKey::PropertyBookings(property_id);
+        let property_bookings: Vec<u64> =
+            env.storage().persistent().get(&key).unwrap_or(vec![&env]);
 
         // Extend TTL on read if the entry exists.
         if env.storage().persistent().has(&key) {
@@ -730,11 +788,7 @@ impl BookingContract {
         for i in 0..property_bookings.len() {
             let bid = property_bookings.get(i).unwrap();
             let booking_key = DataKey::Booking(bid);
-            let existing: Booking = env
-                .storage()
-                .persistent()
-                .get(&booking_key)
-                .unwrap();
+            let existing: Booking = env.storage().persistent().get(&booking_key).unwrap();
 
             // Extend TTL on each booking accessed during the scan.
             env.storage()
@@ -755,12 +809,9 @@ impl BookingContract {
 
     /// Return the total number of bookings ever created.
     pub fn booking_count(env: Env) -> u64 {
+        bump_instance(&env);
         let key = DataKey::BookingCount;
-        let count: u64 = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(0);
+        let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
 
         // Extend TTL on read if the counter entry exists.
         if env.storage().persistent().has(&key) {

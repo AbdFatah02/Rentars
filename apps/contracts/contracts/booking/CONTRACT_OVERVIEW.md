@@ -118,7 +118,7 @@ Creates a new booking for a property.
 1. Persists `Booking(id)` with `status = Pending` and empty `escrow_id`
 2. Increments `BookingCount`
 3. Appends `id` to `PropertyBookings(property_id)`
-4. Cross-contract call: `set_rented(property_id)` on the property-listing contract
+4. No write to the property-listing contract (Issue 1202): the listing stays `Active`
 
 **Overlap detection algorithm:**
 ```
@@ -423,11 +423,10 @@ The booking contract imports `property_listing::PropertyListingContractClient` a
 let listing = listing_client.get_listing(&property_id);
 assert!(listing.status == ListingStatus::Active, "Property is not available for booking");
 
-// 2. Atomically mark it as Rented
-listing_client.set_rented(&property_id);
+// 2. Overlap with an existing non-cancelled booking is checked by date range
 ```
 
-Both calls happen within the same Soroban transaction, ensuring atomicity. If `set_rented` panics (e.g., the property was already rented by a concurrent transaction), the entire `create_booking` call rolls back.
+Both steps run in the same Soroban transaction. Any panic rolls back the whole `create_booking` call, so a rejected overlap leaves no partial state.
 
 The property-listing contract address is stored in instance storage under `PropertyListingContractId` and set during `initialize`.
 
