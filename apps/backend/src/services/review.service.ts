@@ -1850,34 +1850,66 @@ export async function computePropertyRatingAggregate(
  * the result to `property_rating_summaries` (upsert). Records a checkpoint so
  * drift can be detected and repaired. Invalidates the property cache.
  */
+/** Upper bound on write-then-verify rounds when moderation races a recalculation. */
+const MAX_RATING_WRITE_ATTEMPTS = 3;
+
+function sameAggregate(a: PropertyRatingAggregate, b: PropertyRatingAggregate): boolean {
+  return a.review_count === b.review_count && a.average_rating === b.average_rating;
+}
+
 export async function recalculatePropertyRating(
   propertyId: string,
 ): Promise<ServiceResponse<PropertyRatingAggregate>> {
-  const aggregate = await computePropertyRatingAggregate(propertyId);
-  if (!aggregate.success || !aggregate.data) {
-    return { success: false, error: aggregate.error ?? 'Failed to compute rating aggregate' };
+  const initial = await computePropertyRatingAggregate(propertyId);
+  if (!initial.success || !initial.data) {
+    return { success: false, error: initial.error ?? 'Failed to compute rating aggregate' };
   }
 
-  const now = new Date().toISOString();
-  const { error } = await supabase
-    .from('property_rating_summaries')
-    .upsert(
-      {
-        property_id: propertyId,
-        review_count: aggregate.data.review_count,
-        average_rating: aggregate.data.average_rating,
-        recalculated_at: now,
-        checkpoint: now,
-      },
-      { onConflict: 'property_id' },
-    );
+  // Write-then-verify: a moderation change that lands between the read and the
+  // upsert would otherwise leave a stale summary behind. Re-read the canonical
+  // aggregate after each write and rewrite until the stored values match what
+  // the eligible-review set currently is (bounded; reconciliation repairs any
+  // remainder).
+  let candidate: PropertyRatingAggregate = initial.data;
+  for (let attempt = 1; attempt <= MAX_RATING_WRITE_ATTEMPTS; attempt += 1) {
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('property_rating_summaries')
+      .upsert(
+        {
+          property_id: propertyId,
+          review_count: candidate.review_count,
+          average_rating: candidate.average_rating,
+          recalculated_at: now,
+          checkpoint: now,
+        },
+        { onConflict: 'property_id' },
+      );
 
-  if (error) return { success: false, error: error.message };
+    if (error) return { success: false, error: error.message };
 
+    const verified = await computePropertyRatingAggregate(propertyId);
+    if (!verified.success || !verified.data) {
+      return { success: false, error: verified.error ?? 'Failed to verify rating aggregate' };
+    }
+
+    if (sameAggregate(verified.data, candidate)) {
+      await cache.del(`property:${propertyId}`);
+      await cache.del(`property_rating:${propertyId}`);
+      return { success: true, data: verified.data };
+    }
+
+    candidate = verified.data;
+  }
+
+  // Still changing after the bounded retries: invalidate so readers never keep
+  // a pre-race value, and report so the caller/reconciler knows to repair.
   await cache.del(`property:${propertyId}`);
   await cache.del(`property_rating:${propertyId}`);
-
-  return { success: true, data: aggregate.data };
+  return {
+    success: false,
+    error: 'Rating aggregate did not converge; reconciliation required',
+  };
 }
 
 /**
@@ -1893,9 +1925,13 @@ export async function reconcileAllPropertyRatings(): Promise<
 
   if (error) return { success: false, error: error.message };
 
-  const { data: stored } = await supabase
+  const { data: stored, error: storedError } = await supabase
     .from('property_rating_summaries')
     .select('property_id, review_count, average_rating');
+
+  // Without the stored snapshot every property would look drifted and be
+  // rewritten, so a failed read must abort the run instead of "repairing" everything.
+  if (storedError) return { success: false, error: storedError.message };
 
   const storedMap = new Map<string, { review_count: number; average_rating: number }>();
   for (const row of (stored ?? []) as Array<{
@@ -1946,7 +1982,15 @@ export async function reconcileAllPropertyRatings(): Promise<
 async function recalculateAggregate(review: Review): Promise<void> {
   if (review.property_id) {
     // Recompute and persist the canonical aggregate, then invalidate caches.
-    await recalculatePropertyRating(review.property_id);
+    // The moderation decision is already committed at this point, so a failed
+    // recalculation cannot be rolled back; log it so drift is visible and the
+    // reconciliation job repairs it.
+    const result = await recalculatePropertyRating(review.property_id);
+    if (!result.success) {
+      console.error(
+        `[review.service] rating recalculation failed for property ${review.property_id}: ${result.error}`,
+      );
+    }
     await cache.del(`property:${review.property_id}`);
   }
 
