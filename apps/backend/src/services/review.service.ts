@@ -879,6 +879,30 @@ export async function addHostResponse(
   hostId: string,
   response: string,
 ): Promise<ServiceResponse<Review>> {
+  return writeHostResponse(reviewId, hostId, response, 'create');
+}
+
+/**
+ * Edit the visible host response to a review (PATCH).
+ *
+ * Requires an existing visible response; otherwise nothing is changed. Shares
+ * every rule with `addHostResponse` (ownership, edit window, moderation reset,
+ * history append) and never overwrites the prior response on failure.
+ */
+export async function editHostResponse(
+  reviewId: string,
+  hostId: string,
+  response: string,
+): Promise<ServiceResponse<Review>> {
+  return writeHostResponse(reviewId, hostId, response, 'edit');
+}
+
+async function writeHostResponse(
+  reviewId: string,
+  hostId: string,
+  response: string,
+  mode: 'create' | 'edit',
+): Promise<ServiceResponse<Review>> {
   // ── Validate & sanitize at the API boundary ─────────────────────────────────
   if (typeof response !== 'string' || response.trim().length === 0) {
     return { success: false, error: 'Response text is required' };
@@ -931,6 +955,19 @@ export async function addHostResponse(
 
   const isFirstResponse = !r.host_response;
   const now = new Date();
+
+  // ── Create vs edit: exactly one visible response per review ─────────────────
+  // POST must never silently overwrite an existing response (use PATCH), and
+  // PATCH must never create one. Both checks run before any write.
+  if (mode === 'create' && !isFirstResponse) {
+    return {
+      success: false,
+      error: 'A response already exists for this review; edit it instead',
+    };
+  }
+  if (mode === 'edit' && isFirstResponse) {
+    return { success: false, error: 'No response to edit' };
+  }
 
   // ── Removed response guard ───────────────────────────────────────────────────
   // A removed response cannot be re-submitted. The host must contact support
@@ -1056,11 +1093,14 @@ export async function deleteHostResponse(
     return { success: false, error: 'No response to delete' };
   }
 
+  // Self-retraction is NOT a moderator removal: clear the visible text and reset
+  // moderation to 'pending' so the host may post a new response later. Using
+  // 'removed' here would permanently block resubmission (see writeHostResponse).
   const { data, error } = await supabase
     .from('reviews')
     .update({
       host_response: null,
-      host_response_mod_status: 'removed',
+      host_response_mod_status: 'pending',
     })
     .eq('id', reviewId)
     .select()
