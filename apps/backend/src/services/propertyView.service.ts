@@ -22,8 +22,8 @@ import {
   parseDateRange,
   resolveTimezone,
   calendarDateInTz,
-  type DateRangeMeta,
-} from './analytics/dateRange.js';
+  type DateRangeMetadata as DateRangeMeta,
+} from './analytics/date-range.service.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
