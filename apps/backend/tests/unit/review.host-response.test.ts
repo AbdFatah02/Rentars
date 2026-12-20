@@ -9,7 +9,7 @@
  * observable and assertable.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
 type Row = Record<string, unknown>;
 type Db = {
@@ -76,7 +76,9 @@ function resolve(ctx: Ctx): { data: unknown; error: { message: string } | null }
   if (ctx.table === 'reviews') {
     const row = id ? db.reviews.get(id) : undefined;
     if (ctx.op === 'select') {
-      return row ? { data: { ...row }, error: null } : { data: null, error: { message: 'not found' } };
+      return row
+        ? { data: { ...row }, error: null }
+        : { data: null, error: { message: 'not found' } };
     }
     if (ctx.op === 'update') {
       if (db.failReviewUpdate) return { data: null, error: { message: 'simulated write failure' } };
@@ -149,7 +151,9 @@ function builder(table: string) {
     single: () => run(),
     maybeSingle: () => run(),
     catch: (fn: (e: unknown) => unknown) => run().catch(fn),
-    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) => run().then(onOk, onErr),
+    // biome-ignore lint/suspicious/noThenProperty: the fake must be awaitable like the real Supabase builder
+    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) =>
+      run().then(onOk, onErr),
   };
   return b;
 }
@@ -162,12 +166,8 @@ mock.module('../../src/services/notification.service.js', () => ({
   createNotification: async () => ({ success: true }),
 }));
 
-const {
-  addHostResponse,
-  editHostResponse,
-  deleteHostResponse,
-  moderateHostResponse,
-} = await import('../../src/services/review.service.js');
+const { addHostResponse, editHostResponse, deleteHostResponse, moderateHostResponse } =
+  await import('../../src/services/review.service.js');
 
 const reviewRow = () => db.reviews.get(REVIEW_ID) as Row;
 
@@ -288,7 +288,7 @@ describe('host response: content validation', () => {
     const result = await addHostResponse(
       REVIEW_ID,
       OWNER_ID,
-      'Thanks! <script>alert("x")</script>See you soon',
+      'Thanks! <script>alert("x")</script>See you soon'
     );
     expect(result.success).toBe(true);
     expect(String(reviewRow().host_response)).not.toMatch(/<script/i);

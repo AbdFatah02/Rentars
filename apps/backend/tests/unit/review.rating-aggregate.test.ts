@@ -8,7 +8,7 @@
  * repairs drift, and that a failed stored-summary read never triggers rewrites.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
 type Row = Record<string, unknown>;
 
@@ -19,7 +19,13 @@ let failSummaryRead = false;
 let onAfterSummaryUpsert: ((propertyId: string) => void) | null = null;
 let upsertCount = 0;
 
-function review(id: string, propertyId: string, rating: number, moderation: string, visibility: string) {
+function review(
+  id: string,
+  propertyId: string,
+  rating: number,
+  moderation: string,
+  visibility: string
+) {
   reviews.push({
     id,
     property_id: propertyId,
@@ -95,7 +101,9 @@ function builder(table: string) {
     order: () => b,
     single: () => run(),
     maybeSingle: () => run(),
-    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) => run().then(onOk, onErr),
+    // biome-ignore lint/suspicious/noThenProperty: the fake must be awaitable like the real Supabase builder
+    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) =>
+      run().then(onOk, onErr),
   };
   return b;
 }
@@ -110,11 +118,8 @@ mock.module('../../src/services/cache.service.js', () => ({
   del: async () => undefined,
 }));
 
-const {
-  computePropertyRatingAggregate,
-  recalculatePropertyRating,
-  reconcileAllPropertyRatings,
-} = await import('../../src/services/review.service.js');
+const { computePropertyRatingAggregate, recalculatePropertyRating, reconcileAllPropertyRatings } =
+  await import('../../src/services/review.service.js');
 
 const P1 = 'property-1';
 const P2 = 'property-2';

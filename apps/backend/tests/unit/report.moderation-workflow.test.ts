@@ -6,7 +6,7 @@
  * status workflow with compare-and-set resolution, and paginated queue bounds.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -30,9 +30,24 @@ function resetState(): void {
   failCooldownLookup = false;
   simulateUniqueViolation = false;
   statusChangeBeforeUpdate = null;
-  properties.set('listing-1', { id: 'listing-1', owner_id: 'host-1', deleted_at: null, moderation_state: 'visible' });
-  properties.set('listing-hidden', { id: 'listing-hidden', owner_id: 'host-1', deleted_at: null, moderation_state: 'hidden' });
-  properties.set('listing-deleted', { id: 'listing-deleted', owner_id: 'host-1', deleted_at: '2026-01-01', moderation_state: 'visible' });
+  properties.set('listing-1', {
+    id: 'listing-1',
+    owner_id: 'host-1',
+    deleted_at: null,
+    moderation_state: 'visible',
+  });
+  properties.set('listing-hidden', {
+    id: 'listing-hidden',
+    owner_id: 'host-1',
+    deleted_at: null,
+    moderation_state: 'hidden',
+  });
+  properties.set('listing-deleted', {
+    id: 'listing-deleted',
+    owner_id: 'host-1',
+    deleted_at: '2026-01-01',
+    moderation_state: 'visible',
+  });
   users.push({ id: 'admin-1', role: 'admin' });
 }
 
@@ -55,7 +70,11 @@ function matches(row: Row, filters: Filter[]): boolean {
   });
 }
 
-function resolve(ctx: Ctx): { data: unknown; error: { message: string; code?: string } | null; count?: number } {
+function resolve(ctx: Ctx): {
+  data: unknown;
+  error: { message: string; code?: string } | null;
+  count?: number;
+} {
   if (ctx.table === 'reports') {
     if (ctx.op === 'insert') {
       if (simulateUniqueViolation) {
@@ -78,7 +97,7 @@ function resolve(ctx: Ctx): { data: unknown; error: { message: string; code?: st
         statusChangeBeforeUpdate = null;
       }
       const hit = reports.filter((r) => matches(r, ctx.filters));
-      hit.forEach((r) => Object.assign(r, ctx.payload));
+      for (const r of hit) Object.assign(r, ctx.payload);
       return { data: hit.length ? { ...hit[0] } : null, error: null };
     }
 
@@ -106,7 +125,14 @@ function resolve(ctx: Ctx): { data: unknown; error: { message: string; code?: st
 }
 
 function builder(table: string) {
-  const ctx: Ctx = { table, op: 'select', payload: null, filters: [], range: null, countExact: false };
+  const ctx: Ctx = {
+    table,
+    op: 'select',
+    payload: null,
+    filters: [],
+    range: null,
+    countExact: false,
+  };
   const run = () => Promise.resolve(resolve(ctx));
   const single = async (fn: (r: { data: unknown; error: unknown }) => unknown) => {
     const r = resolve(ctx);
@@ -148,7 +174,9 @@ function builder(table: string) {
     },
     single: () => single((r) => r),
     maybeSingle: () => single((r) => r),
-    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) => run().then(onOk, onErr),
+    // biome-ignore lint/suspicious/noThenProperty: the fake must be awaitable like the real Supabase builder
+    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) =>
+      run().then(onOk, onErr),
   };
   return b;
 }
@@ -165,13 +193,8 @@ mock.module('../../src/services/notification.service.js', () => ({
   shouldSendInApp: async () => true,
 }));
 
-const {
-  submitReport,
-  resolveReport,
-  getReportQueue,
-  toReporterReport,
-  canTransitionReportStatus,
-} = await import('../../src/services/report.service.js');
+const { submitReport, resolveReport, getReportQueue, toReporterReport, canTransitionReportStatus } =
+  await import('../../src/services/report.service.js');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -225,8 +248,11 @@ describe('report submission: deduplication window', () => {
 
   it('keeps the database free of a permanent reporter/target uniqueness rule', () => {
     const sql = readFileSync(
-      join(import.meta.dir, '../../database/migrations/00101_reports_drop_permanent_pair_unique.sql'),
-      'utf8',
+      join(
+        import.meta.dir,
+        '../../database/migrations/00101_reports_drop_permanent_pair_unique.sql'
+      ),
+      'utf8'
     );
     expect(sql).toMatch(/DROP CONSTRAINT IF EXISTS reports_reporter_id_target_type_target_id_key/);
   });

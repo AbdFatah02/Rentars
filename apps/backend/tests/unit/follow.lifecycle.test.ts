@@ -7,7 +7,7 @@
  * account lifecycle cleanup that must not leave orphaned relationships.
  */
 
-import { describe, it, expect, beforeEach, mock } from 'bun:test';
+import { beforeEach, describe, expect, it, mock } from 'bun:test';
 
 type Row = Record<string, unknown>;
 
@@ -37,7 +37,12 @@ function seedAccount(id: string, status = 'active', opts: { disabled?: boolean }
 }
 
 function seedFollow(follower: string, host: string, createdAt = new Date().toISOString()): void {
-  follows.push({ id: `f-${nextId++}`, follower_id: follower, host_id: host, created_at: createdAt });
+  follows.push({
+    id: `f-${nextId++}`,
+    follower_id: follower,
+    host_id: host,
+    created_at: createdAt,
+  });
 }
 
 type Filter = { key: string; value: unknown };
@@ -55,7 +60,11 @@ function hostFollowRows(ctx: Ctx): Row[] {
   return follows.filter((r) => ctx.filters.every((f) => r[f.key] === f.value));
 }
 
-function resolve(ctx: Ctx): { data: unknown; error: { message: string; code?: string } | null; count?: number } {
+function resolve(ctx: Ctx): {
+  data: unknown;
+  error: { message: string; code?: string } | null;
+  count?: number;
+} {
   if (ctx.table === 'profiles' && ctx.op === 'select') {
     const row = profiles.get(String(ctx.filters[0]?.value));
     return { data: row ? { ...row } : null, error: null };
@@ -71,7 +80,9 @@ function resolve(ctx: Ctx): { data: unknown; error: { message: string; code?: st
         return { data: null, error: { message: 'duplicate', code: '23505' } };
       }
       const p = ctx.payload as Row;
-      const exists = follows.find((r) => r.follower_id === p.follower_id && r.host_id === p.host_id);
+      const exists = follows.find(
+        (r) => r.follower_id === p.follower_id && r.host_id === p.host_id
+      );
       if (exists) return { data: null, error: null }; // ignoreDuplicates
       const row = { id: `f-${nextId++}`, created_at: new Date().toISOString(), ...p };
       follows.push(row);
@@ -82,17 +93,19 @@ function resolve(ctx: Ctx): { data: unknown; error: { message: string; code?: st
       if (ctx.orFilter) {
         const parts = ctx.orFilter.split(',').map((p) => p.split('.eq.'));
         const hit = follows.filter((r) => parts.some(([k, v]) => r[k] === v));
-        hit.forEach((r) => follows.splice(follows.indexOf(r), 1));
+        for (const r of hit) follows.splice(follows.indexOf(r), 1);
         return { data: hit.map((r) => ({ id: r.id })), error: null };
       }
       const hit = hostFollowRows(ctx);
-      hit.forEach((r) => follows.splice(follows.indexOf(r), 1));
+      for (const r of hit) follows.splice(follows.indexOf(r), 1);
       return { data: hit.map((r) => ({ id: r.id })), error: null };
     }
 
     // select
-    const hit = hostFollowRows(ctx).sort((a, b) =>
-      String(b.created_at).localeCompare(String(a.created_at)) || String(b.id).localeCompare(String(a.id)),
+    const hit = hostFollowRows(ctx).sort(
+      (a, b) =>
+        String(b.created_at).localeCompare(String(a.created_at)) ||
+        String(b.id).localeCompare(String(a.id))
     );
     const sliced = ctx.range ? hit.slice(ctx.range[0], ctx.range[1] + 1) : hit;
     return {
@@ -150,7 +163,9 @@ function builder(table: string) {
     },
     maybeSingle: () => first(),
     single: () => first(),
-    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) => run().then(onOk, onErr),
+    // biome-ignore lint/suspicious/noThenProperty: the fake must be awaitable like the real Supabase builder
+    then: (onOk: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) =>
+      run().then(onOk, onErr),
   };
   // `.upsert(...).select().maybeSingle()` and `.delete().eq().eq()` are awaited
   // directly, so `select` after a mutation must keep the mutation's semantics.
@@ -346,7 +361,7 @@ describe('follow: pagination', () => {
     await listFollowedHostsHandler(
       { userId: TENANT, query: { limit: '2', offset: '2' } } as never,
       res as never,
-      () => {},
+      () => {}
     );
     expect(res.statusCode).toBe(200);
     const body = res.body as { data: { items: unknown[]; total: number }; pagination: unknown };
