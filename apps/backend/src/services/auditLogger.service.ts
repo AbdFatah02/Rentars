@@ -130,6 +130,8 @@ export type ResourceType =
   | 'dispute'
   | 'auth'
   | 'admin'
+  | 'admin_operation'
+  | 'analytics'
   | 'account'
   | 'session'
   | 'export';

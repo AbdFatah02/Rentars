@@ -129,7 +129,7 @@ router.get(
 // Scope: admin:disputes:resolve → admin, moderator (HIGH-RISK — dual approval required)
 router.get('/disputes', requireScope('admin:disputes:read'), listDisputes);
 // Evidence access is restricted to authorized administrators (#980).
-router.get('/disputes/:id/evidence', requireScope('admin:disputes:read'), getDisputeEvidence);
+router.get('/disputes/:id/evidence', requireScope('admin:disputes:evidence'), getDisputeEvidence);
 // Auditable decision/status timeline for a dispute (#980).
 router.get('/disputes/:id/timeline', requireScope('admin:disputes:read'), getDisputeTimeline);
 // Resolution uses the explicit decision payload (evidence, reviewer, decision, payment consequence).

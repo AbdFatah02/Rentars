@@ -38,7 +38,6 @@ export const QUOTE_TTL_MS = 15 * 60 * 1000;
 export const PRICING_VERSION = 'pv2';
 /** Largest amount, in minor units, a single quote may total (guards against overflow). */
 export const MAX_QUOTE_MINOR_UNITS = 1_000_000_000_000; // 10^12 minor units
-=======
 
 export interface SeasonalPricing {
   id: string;

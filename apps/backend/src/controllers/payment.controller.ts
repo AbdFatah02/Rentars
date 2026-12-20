@@ -492,7 +492,6 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
     correlationId: ctx.correlationId,
     operationId: ctx.operationId,
   });
->>>> End of Search
 
   // ── 4. Submit signed XDR to Stellar ─────────────────────────────────────────
   let txHash: string;

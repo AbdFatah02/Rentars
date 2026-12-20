@@ -225,47 +225,8 @@ export async function clearFeaturedHandler(req: Request, res: Response): Promise
 // documented elevated process (see docs/admin-runbooks.md — "Analytics Raw
 // Data Access"), which requires a separate scope and dual approval.
 
-/** Minimum cohort size before an aggregate bucket is reported. */
-export const MIN_AGGREGATION_COHORT = 10;
-
-/** Maximum span of an analytics time window, in days. */
-export const MAX_ANALYTICS_WINDOW_DAYS = 90;
-
-/** Allowlisted query parameter keys for analytics endpoints. */
-const ANALYTICS_ALLOWED_KEYS = new Set(['start_date', 'end_date', 'limit']);
-
-/**
- * Reject any query parameter that is not on the analytics allowlist.
- * This prevents arbitrary filtering (e.g. by user, IP, or exact query string).
- */
-function findDisallowedAnalyticsKeys(query: Request['query']): string[] {
-  return Object.keys(query).filter((key) => !ANALYTICS_ALLOWED_KEYS.has(key));
-}
-
-/**
- * Validate that the requested window is within the approved bounds and that
- * end_date is strictly after start_date.
- * Returns an error message string, or null when the window is valid.
- */
-function validateAnalyticsWindow(startDate: string, endDate: string): string | null {
-  const start = new Date(startDate).getTime();
-  const end = new Date(endDate).getTime();
-
-  if (!Number.isFinite(start) || !Number.isFinite(end)) {
-    return 'start_date and end_date must be valid ISO 8601 datetimes';
-  }
-  if (end <= start) {
-    return 'end_date must be after start_date';
-  }
-
-  const windowMs = end - start;
-  const maxMs = MAX_ANALYTICS_WINDOW_DAYS * 24 * 60 * 60 * 1000;
-  if (windowMs > maxMs) {
-    return `Time window exceeds the maximum of ${MAX_ANALYTICS_WINDOW_DAYS} days`;
-  }
-
-  return null;
-}
+/** Re-exported for callers that reference the policy by name. The effective threshold is getMinCohortSize(). */
+export { MIN_COHORT_FLOOR as MIN_AGGREGATION_COHORT, MAX_ANALYTICS_WINDOW_DAYS } from '@/services/analytics/privacy.js';
 
 /**
  * Emit an audit log entry for an analytics read. Failures to write the audit
@@ -316,7 +277,7 @@ const analyticsVolumeQuerySchema = z
  * Scope required: admin:analytics:read
  */
 export async function getTopQueriesHandler(req: AdminRequest, res: Response): Promise<void> {
-  const disallowed = findDisallowedAnalyticsKeys(req.query);
+  const disallowed = findDisallowedKeys(req.query, AGGREGATE_QUERY_KEYS);
   if (disallowed.length > 0) {
     res.status(400).json({
       error: {
@@ -356,7 +317,7 @@ export async function getTopQueriesHandler(req: AdminRequest, res: Response): Pr
       end_date,
       limit,
       aggregation: {
-        min_cohort: MIN_AGGREGATION_COHORT,
+        min_cohort: getMinCohortSize(),
         suppressed_below_threshold: true,
       },
     },
@@ -373,7 +334,7 @@ export async function getTopQueriesHandler(req: AdminRequest, res: Response): Pr
  * Scope required: admin:analytics:read
  */
 export async function getZeroResultQueriesHandler(req: AdminRequest, res: Response): Promise<void> {
-  const disallowed = findDisallowedAnalyticsKeys(req.query);
+  const disallowed = findDisallowedKeys(req.query, AGGREGATE_QUERY_KEYS);
   if (disallowed.length > 0) {
     res.status(400).json({
       error: {
@@ -413,7 +374,7 @@ export async function getZeroResultQueriesHandler(req: AdminRequest, res: Respon
       end_date,
       limit,
       aggregation: {
-        min_cohort: MIN_AGGREGATION_COHORT,
+        min_cohort: getMinCohortSize(),
         suppressed_below_threshold: true,
       },
     },
@@ -430,7 +391,7 @@ export async function getZeroResultQueriesHandler(req: AdminRequest, res: Respon
  * Scope required: admin:analytics:read
  */
 export async function getSearchVolumeHandler(req: AdminRequest, res: Response): Promise<void> {
-  const disallowed = findDisallowedAnalyticsKeys(req.query);
+  const disallowed = findDisallowedKeys(req.query, AGGREGATE_QUERY_KEYS);
   if (disallowed.length > 0) {
     res.status(400).json({
       error: {
@@ -469,9 +430,73 @@ export async function getSearchVolumeHandler(req: AdminRequest, res: Response): 
       start_date,
       end_date,
       aggregation: {
-        min_cohort: MIN_AGGREGATION_COHORT,
+        min_cohort: getMinCohortSize(),
         suppressed_below_threshold: true,
       },
+    },
+  });
+}
+
+/**
+ * GET /api/v1/admin/analytics/raw
+ *
+ * ELEVATED, documented process. Raw funnel events for an approved access
+ * request. Requires the admin:analytics:raw scope, a stated purpose, and a
+ * ticket reference. The window is at most 7 days and the response at most
+ * RAW_MAX_ROWS rows. IP addresses, coordinates, user agents, query text, and
+ * user identifiers are removed from each row.
+ *
+ * The audit entry is written before the query runs and is not swallowed. A read
+ * that cannot be recorded does not happen.
+ */
+export async function getRawAnalyticsHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'analytics:raw'))) return;
+
+  const parsed = validateRawRequest(req.query as Record<string, unknown>);
+  if (!parsed.ok) {
+    res.status(400).json({ error: { code: 'INVALID_REQUEST', message: parsed.error } });
+    return;
+  }
+
+  await auditLogger.log({
+    actorId: req.adminId,
+    action: 'admin.analytics.read',
+    resourceType: 'analytics',
+    resourceId: 'raw',
+    ip: req.ip,
+    meta: {
+      view: 'raw',
+      ticket: parsed.ticket,
+      purpose: parsed.purpose,
+      start: parsed.start,
+      end: parsed.end,
+      limit: parsed.limit,
+    },
+  });
+
+  // Only the columns needed for the approved analysis are selected. user_id is
+  // never selected.
+  const { data, error } = await supabase
+    .from('funnel_events')
+    .select('event, session_id, properties, created_at')
+    .gte('created_at', parsed.start)
+    .lt('created_at', parsed.end)
+    .order('created_at', { ascending: true })
+    .limit(parsed.limit);
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  res.json({
+    data: ((data ?? []) as Array<Record<string, unknown>>).map(projectRawEvent),
+    meta: {
+      start: parsed.start,
+      end: parsed.end,
+      limit: parsed.limit,
+      max_rows: RAW_MAX_ROWS,
+      elevated: true,
+      removed_fields: ['ip', 'coordinates', 'user_agent', 'query_text', 'user_id'],
     },
   });
 }
@@ -833,10 +858,15 @@ export async function getEscrowReconciliationHandler(req: AdminRequest, res: Res
 
 // ─── Dispute management ───────────────────────────────────────────────────────
 
-const resolveDisputeSchema = z.object({
-  resolution_note: z.string().min(1, 'resolution_note is required').max(2000),
-  outcome: z.enum(['refund_tenant', 'release_to_host', 'split']).optional(),
-});
+const resolveDisputeSchema = z
+  .object({
+    resolution_note: z.string().trim().min(1, 'resolution_note is required').max(2000),
+    outcome: z.enum(['refund_tenant', 'release_to_host'], {
+      error: 'outcome must be refund_tenant or release_to_host',
+    }),
+    evidence_refs: z.array(z.string().min(1).max(256)).max(50).optional(),
+  })
+  .strict();
 
 /**
  * GET /api/v1/admin/disputes
@@ -866,10 +896,18 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
 
 /**
  * POST /api/v1/admin/disputes/:id/resolve
- * Resolve a dispute with a resolution note.
+ *
+ * Records the reviewer's decision and moves the booking to the status that
+ * decision implies. The decision does NOT move money: the response reports
+ * `settlement_status: 'pending'` until the payment layer verifies the refund
+ * or release (see recordSettlementResult in disputeDecision.service).
  */
 export async function resolveDispute(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
+  if (!req.adminId) {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+    return;
+  }
 
   const id = getRouteId(req.params.id);
   if (!id) {
@@ -883,7 +921,8 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     return;
   }
 
-  const { resolution_note, outcome } = parsed.data;
+  const { resolution_note, outcome, evidence_refs } = parsed.data;
+  const decision: DisputeDecision = outcomeToDecision(outcome);
 
   const { data: booking, error: loadError } = await supabase
     .from('bookings')
@@ -900,11 +939,29 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
   }
 
   const currentStatus = String((booking as { status?: string }).status ?? '');
-  const fromStatus = currentStatus.toLowerCase() === 'disputed' ? 'Disputed' : currentStatus;
-  const toStatus = outcome === 'release_to_host' ? 'Completed' : 'Cancelled';
+  if (currentStatus.toLowerCase() !== 'disputed') {
+    res.status(409).json({ error: { code: 'NOT_DISPUTED', message: 'Booking is not in a disputed state' } });
+    return;
+  }
 
-  // Route through the state machine: the status change and its history entry
-  // are committed together, and invalid transitions write no history.
+  let record: Awaited<ReturnType<typeof recordDisputeDecision>>;
+  try {
+    record = await recordDisputeDecision(
+      id,
+      { id: req.adminId, role: req.adminRole },
+      { decision, reasoning: resolution_note, evidenceRefs: evidence_refs },
+    );
+  } catch (err) {
+    if (err instanceof DisputeDecisionError) {
+      res.status(err.statusCode).json({ error: { code: err.code, message: err.message } });
+      return;
+    }
+    throw err;
+  }
+
+  // Route the status change through the state machine so the history entry is
+  // committed with it and invalid transitions write nothing.
+  const bookingStatus = decisionToBookingStatus(decision);
   const transition = await new BookingService().transitionStatus(
     id,
     fromStatus,
@@ -926,10 +983,98 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     resourceType: 'dispute',
     resourceId: id,
     ip: req.ip,
-    meta: { resolution_note, outcome },
+    meta: { decision, evidence_count: evidence_refs?.length ?? 0, booking_status: bookingStatus },
   });
 
-  res.json({ message: 'Dispute resolved.', resolution_note, outcome });
+  res.json({
+    message: 'Decision recorded. Funds move only after settlement is verified.',
+    resolution_note,
+    outcome,
+    decision,
+    booking_status: bookingStatus,
+    settlement_status: record.settlement_status,
+  });
+}
+
+/**
+ * GET /api/v1/admin/disputes/:id/timeline
+ *
+ * Auditable decision and status timeline. The summary is the same
+ * privacy-safe text parties see.
+ */
+export async function getDisputeTimeline(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:read'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  let decision: Awaited<ReturnType<typeof getDisputeDecision>>;
+  try {
+    decision = await getDisputeDecision(id);
+  } catch (err) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: (err as Error).message } });
+    return;
+  }
+
+  const { data: transitions, error } = await supabase
+    .from('dispute_status_history')
+    .select('*')
+    .eq('booking_id', id)
+    .order('created_at', { ascending: true });
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  res.json({
+    booking_id: id,
+    decision,
+    transitions: transitions ?? [],
+    summary: decision
+      ? buildPartyOutcomeSummary(decision.decision, decision.settlement_status)
+      : 'This dispute is still under review.',
+  });
+}
+
+/**
+ * GET /api/v1/admin/disputes/:id/evidence
+ *
+ * Raw evidence references. Requires the dedicated evidence scope and is
+ * audited on every read. Parties never reach this endpoint.
+ */
+export async function getDisputeEvidence(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:evidence'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const { data, error } = await supabase
+    .from('dispute_evidence')
+    .select('id, booking_id, submitted_by, description, content_ref, created_at')
+    .eq('booking_id', id)
+    .order('created_at', { ascending: true });
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  await auditLogger.log({
+    actorId: req.adminId,
+    action: 'dispute.evidence_accessed',
+    resourceType: 'booking',
+    resourceId: id,
+    ip: req.ip,
+    success: true,
+    meta: { admin_role: req.adminRole ?? null, item_count: data?.length ?? 0 },
+  });
+
+  res.json({ booking_id: id, evidence: data ?? [] });
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────

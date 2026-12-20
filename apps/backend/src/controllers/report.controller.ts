@@ -361,7 +361,7 @@ export async function downloadExportHandler(req: AuthRequest, res: Response): Pr
     return;
   }
 
-  const token = req.params.token;
+  const token = typeof req.params.token === 'string' ? req.params.token : '';
   if (!token) {
     res.status(400).json({ error: 'token is required' });
     return;
@@ -369,18 +369,19 @@ export async function downloadExportHandler(req: AuthRequest, res: Response): Pr
 
   const result = await getExportDownload(token, requesterId);
 
-  if (!result.success) {
+  if (!result.success || !result.data) {
     res.status(result.statusCode ?? 400).json({ error: result.error });
     return;
   }
+  const download = result.data;
 
-  res.setHeader('Content-Type', result.data.contentType);
-  res.setHeader('Content-Disposition', `attachment; filename="${result.data.filename}"`);
+  res.setHeader('Content-Type', download.contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="${download.filename}"`);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
   // Stream the bounded-memory export body to the client.
-  result.data.stream.pipe(res);
+  download.stream.pipe(res);
 }
 
 export async function listExportsHandler(req: AuthRequest, res: Response): Promise<void> {

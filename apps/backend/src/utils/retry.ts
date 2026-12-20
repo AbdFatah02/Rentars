@@ -234,7 +234,6 @@ export function formatCorrelation(context?: RetryCorrelationContext): string {
   if (context.providerReference) parts.push(`providerRef=${context.providerReference}`);
   return parts.length > 0 ? `[${parts.join(' ')}] ` : '';
 }
-=======
 
 // ─── Fallback defaults (used when env vars are absent or malformed) ────────────
 const FALLBACK_MAX_ATTEMPTS = 5;
