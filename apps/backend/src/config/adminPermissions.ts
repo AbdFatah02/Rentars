@@ -11,6 +11,7 @@
 import { roleHasScope, type AdminScope } from './adminScopes.js';
 
 export type AdminOperation =
+  | 'analytics:raw'
   | 'audit:read'
   | 'bookings:read'
   | 'bookings:escrow_read'
@@ -28,6 +29,7 @@ export type AdminOperation =
   | 'users:change_role';
 
 const OPERATION_SCOPE: Record<AdminOperation, AdminScope> = {
+  'analytics:raw': 'admin:analytics:raw',
   'audit:read': 'admin:audit:read',
   'bookings:read': 'admin:bookings:read',
   'bookings:escrow_read': 'admin:bookings:read',

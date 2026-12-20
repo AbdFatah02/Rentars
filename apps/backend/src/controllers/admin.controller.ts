@@ -19,6 +19,15 @@ import {
   type DisputeDecision,
 } from '@/services/disputeDecision.service.js';
 import { z } from 'zod';
+import {
+  AGGREGATE_QUERY_KEYS,
+  RAW_MAX_ROWS,
+  findDisallowedKeys,
+  getMinCohortSize,
+  projectRawEvent,
+  validateAnalyticsWindow,
+  validateRawRequest,
+} from '@/services/analytics/privacy.js';
 import { canPerform, type AdminOperation } from '@/config/adminPermissions.js';
 
 function getRouteId(value: string | string[] | undefined): string | null {
@@ -78,7 +87,7 @@ const userModerationBodySchema = z
     reason: moderationReasonSchema,
     /** Operator confirmed the documented consequences in the UI. */
     confirmed: z.literal(true, {
-      errorMap: () => ({ message: 'confirmed must be true to apply a moderation action' }),
+      error: 'confirmed must be true to apply a moderation action',
     }),
   })
   .strict();
@@ -226,47 +235,8 @@ export async function clearFeaturedHandler(req: Request, res: Response): Promise
 // documented elevated process (see docs/admin-runbooks.md — "Analytics Raw
 // Data Access"), which requires a separate scope and dual approval.
 
-/** Minimum cohort size before an aggregate bucket is reported. */
-export const MIN_AGGREGATION_COHORT = 10;
-
-/** Maximum span of an analytics time window, in days. */
-export const MAX_ANALYTICS_WINDOW_DAYS = 90;
-
-/** Allowlisted query parameter keys for analytics endpoints. */
-const ANALYTICS_ALLOWED_KEYS = new Set(['start_date', 'end_date', 'limit']);
-
-/**
- * Reject any query parameter that is not on the analytics allowlist.
- * This prevents arbitrary filtering (e.g. by user, IP, or exact query string).
- */
-function findDisallowedAnalyticsKeys(query: Request['query']): string[] {
-  return Object.keys(query).filter((key) => !ANALYTICS_ALLOWED_KEYS.has(key));
-}
-
-/**
- * Validate that the requested window is within the approved bounds and that
- * end_date is strictly after start_date.
- * Returns an error message string, or null when the window is valid.
- */
-function validateAnalyticsWindow(startDate: string, endDate: string): string | null {
-  const start = new Date(startDate).getTime();
-  const end = new Date(endDate).getTime();
-
-  if (!Number.isFinite(start) || !Number.isFinite(end)) {
-    return 'start_date and end_date must be valid ISO 8601 datetimes';
-  }
-  if (end <= start) {
-    return 'end_date must be after start_date';
-  }
-
-  const windowMs = end - start;
-  const maxMs = MAX_ANALYTICS_WINDOW_DAYS * 24 * 60 * 60 * 1000;
-  if (windowMs > maxMs) {
-    return `Time window exceeds the maximum of ${MAX_ANALYTICS_WINDOW_DAYS} days`;
-  }
-
-  return null;
-}
+/** Re-exported for callers that reference the policy by name. The effective threshold is getMinCohortSize(). */
+export { MIN_COHORT_FLOOR as MIN_AGGREGATION_COHORT, MAX_ANALYTICS_WINDOW_DAYS } from '@/services/analytics/privacy.js';
 
 /**
  * Emit an audit log entry for an analytics read. Failures to write the audit
@@ -317,7 +287,7 @@ const analyticsVolumeQuerySchema = z
  * Scope required: admin:analytics:read
  */
 export async function getTopQueriesHandler(req: AdminRequest, res: Response): Promise<void> {
-  const disallowed = findDisallowedAnalyticsKeys(req.query);
+  const disallowed = findDisallowedKeys(req.query, AGGREGATE_QUERY_KEYS);
   if (disallowed.length > 0) {
     res.status(400).json({
       error: {
@@ -357,7 +327,7 @@ export async function getTopQueriesHandler(req: AdminRequest, res: Response): Pr
       end_date,
       limit,
       aggregation: {
-        min_cohort: MIN_AGGREGATION_COHORT,
+        min_cohort: getMinCohortSize(),
         suppressed_below_threshold: true,
       },
     },
@@ -374,7 +344,7 @@ export async function getTopQueriesHandler(req: AdminRequest, res: Response): Pr
  * Scope required: admin:analytics:read
  */
 export async function getZeroResultQueriesHandler(req: AdminRequest, res: Response): Promise<void> {
-  const disallowed = findDisallowedAnalyticsKeys(req.query);
+  const disallowed = findDisallowedKeys(req.query, AGGREGATE_QUERY_KEYS);
   if (disallowed.length > 0) {
     res.status(400).json({
       error: {
@@ -414,7 +384,7 @@ export async function getZeroResultQueriesHandler(req: AdminRequest, res: Respon
       end_date,
       limit,
       aggregation: {
-        min_cohort: MIN_AGGREGATION_COHORT,
+        min_cohort: getMinCohortSize(),
         suppressed_below_threshold: true,
       },
     },
@@ -431,7 +401,7 @@ export async function getZeroResultQueriesHandler(req: AdminRequest, res: Respon
  * Scope required: admin:analytics:read
  */
 export async function getSearchVolumeHandler(req: AdminRequest, res: Response): Promise<void> {
-  const disallowed = findDisallowedAnalyticsKeys(req.query);
+  const disallowed = findDisallowedKeys(req.query, AGGREGATE_QUERY_KEYS);
   if (disallowed.length > 0) {
     res.status(400).json({
       error: {
@@ -470,9 +440,73 @@ export async function getSearchVolumeHandler(req: AdminRequest, res: Response): 
       start_date,
       end_date,
       aggregation: {
-        min_cohort: MIN_AGGREGATION_COHORT,
+        min_cohort: getMinCohortSize(),
         suppressed_below_threshold: true,
       },
+    },
+  });
+}
+
+/**
+ * GET /api/v1/admin/analytics/raw
+ *
+ * ELEVATED, documented process. Raw funnel events for an approved access
+ * request. Requires the admin:analytics:raw scope, a stated purpose, and a
+ * ticket reference. The window is at most 7 days and the response at most
+ * RAW_MAX_ROWS rows. IP addresses, coordinates, user agents, query text, and
+ * user identifiers are removed from each row.
+ *
+ * The audit entry is written before the query runs and is not swallowed. A read
+ * that cannot be recorded does not happen.
+ */
+export async function getRawAnalyticsHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'analytics:raw'))) return;
+
+  const parsed = validateRawRequest(req.query as Record<string, unknown>);
+  if (!parsed.ok) {
+    res.status(400).json({ error: { code: 'INVALID_REQUEST', message: parsed.error } });
+    return;
+  }
+
+  await auditLogger.log({
+    actorId: req.adminId,
+    action: 'admin.analytics.read',
+    resourceType: 'analytics',
+    resourceId: 'raw',
+    ip: req.ip,
+    meta: {
+      view: 'raw',
+      ticket: parsed.ticket,
+      purpose: parsed.purpose,
+      start: parsed.start,
+      end: parsed.end,
+      limit: parsed.limit,
+    },
+  });
+
+  // Only the columns needed for the approved analysis are selected. user_id is
+  // never selected.
+  const { data, error } = await supabase
+    .from('funnel_events')
+    .select('event, session_id, properties, created_at')
+    .gte('created_at', parsed.start)
+    .lt('created_at', parsed.end)
+    .order('created_at', { ascending: true })
+    .limit(parsed.limit);
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  res.json({
+    data: ((data ?? []) as Array<Record<string, unknown>>).map(projectRawEvent),
+    meta: {
+      start: parsed.start,
+      end: parsed.end,
+      limit: parsed.limit,
+      max_rows: RAW_MAX_ROWS,
+      elevated: true,
+      removed_fields: ['ip', 'coordinates', 'user_agent', 'query_text', 'user_id'],
     },
   });
 }
@@ -969,7 +1003,7 @@ const resolveDisputeSchema = z
   .object({
     resolution_note: z.string().trim().min(1, 'resolution_note is required').max(2000),
     outcome: z.enum(['refund_tenant', 'release_to_host'], {
-      errorMap: () => ({ message: 'outcome must be refund_tenant or release_to_host' }),
+      error: 'outcome must be refund_tenant or release_to_host',
     }),
     evidence_refs: z.array(z.string().min(1).max(256)).max(50).optional(),
   })
@@ -1011,6 +1045,10 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
  */
 export async function resolveDispute(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
+  if (!req.adminId) {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+    return;
+  }
 
   const id = getRouteId(req.params.id);
   if (!id) {
@@ -1051,7 +1089,7 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
   try {
     record = await recordDisputeDecision(
       id,
-      { id: req.adminId as string, role: req.adminRole },
+      { id: req.adminId, role: req.adminRole },
       { decision, reasoning: resolution_note, evidenceRefs: evidence_refs },
     );
   } catch (err) {
