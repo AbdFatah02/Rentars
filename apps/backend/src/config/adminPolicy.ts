@@ -46,9 +46,9 @@ export interface AdminActionPolicy {
  * service mutations so that no route relies on a broad "is admin" check.
  *
  * Least-privilege capability summary:
- * - support:    read-only account support (view users, activate/unsuspend).
- * - moderator:  content moderation (suspend properties, resolve disputes,
- *               activate users) — no financial or account-destructive ops.
+ * - support:    read-only account and listing lookup — no mutations.
+ * - moderator:  content moderation (suspend/activate properties, bulk review,
+ *               resolve disputes) — no financial or account-restriction ops.
  * - finance:    refunds and reconciliation — no user/property moderation.
  * - admin:      full set, including high-risk destructive operations.
  */
@@ -72,7 +72,8 @@ export const ADMIN_ACTION_POLICIES: AdminActionPolicy[] = [
     method: 'POST',
     path: '/api/v1/admin/users/:id/activate',
     scope: 'admin:users:activate',
-    allowedRoles: ['admin', 'moderator', 'support'],
+    // Restoration mirrors suspension authority (admin only) — #1173.
+    allowedRoles: ['admin'],
     owner: 'trust-and-safety',
     risk: 'medium',
     requiresReason: true,
@@ -166,11 +167,15 @@ export const ADMIN_ACTION_POLICIES: AdminActionPolicy[] = [
     rollback: 'Read-only — no rollback needed',
   },
   {
-    endpoint: 'GET /api/v1/admin/analytics',
+    endpoint: 'GET /api/v1/admin/analytics/search/top-queries',
+    method: 'GET',
+    path: '/api/v1/admin/analytics/search/top-queries',
     scope: 'admin:analytics:read',
-    roles: ['admin'],
+    allowedRoles: ['admin', 'moderator'],
     owner: 'analytics',
     risk: 'low',
+    requiresReason: false,
+    reversible: true,
     runbook: 'docs/admin-runbooks.md#runbook-8--aggregate-analytics-review',
     preconditions: [
       'Aggregate-only response (cohorts below minimum size suppressed)',
@@ -180,10 +185,14 @@ export const ADMIN_ACTION_POLICIES: AdminActionPolicy[] = [
   },
   {
     endpoint: 'GET /api/v1/admin/analytics/raw',
+    method: 'GET',
+    path: '/api/v1/admin/analytics/raw',
     scope: 'admin:analytics:raw',
-    roles: ['admin'],
+    allowedRoles: ['admin'],
     owner: 'analytics',
     risk: 'high',
+    requiresReason: true,
+    reversible: true,
     runbook: 'docs/admin-runbooks.md#runbook-9--elevated-raw-analytics-access',
     preconditions: [
       'Documented purpose recorded in access log',

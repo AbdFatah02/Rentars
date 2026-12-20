@@ -15,22 +15,33 @@
 //! | `pause_listing`   | `owner`            | Transitions `Active` → `Inactive`.            |
 //! | `unpause_listing` | `owner`            | Transitions `Inactive` → `Active`; blocked on `Removed`. |
 //! | `remove_listing`  | `owner`            | Transitions any non-`Removed` state → `Removed`. |
-//! | `set_rented`      | (cross-contract)   | Soroban contract-to-contract auth; `Active` only. |
 //!
-//! ## Status Transition Rules (Issue 114)
+//! There is no unauthenticated mutation entry point. The former `set_rented`
+//! function was removed (Issue 1204): it let any caller flip a listing to
+//! `Rented` without the owner's authorisation, and it blocked future
+//! non-overlapping bookings (Issue 1202). Availability is decided by the
+//! booking contract's date-range checks.
 //!
-//! Valid transitions via `update_status` (owner only):
+//! ## Status Transition Rules (Issues 114, 1204)
+//!
+//! Valid transitions (enforced by `is_allowed_transition`):
 //!
 //! ```text
-//!   Active ──→ Inactive     (owner pauses)
-//!   Inactive ──→ Active     (owner unpauses)
-//!   Active / Inactive ──→ Rented   (booking contract via set_rented)
-//!   Rented ──→ Active       (owner re-activates after stay)
-//!   Any non-Removed ──→ Removed    (via remove_listing; irreversible)
+//!   Active ──→ Inactive            (owner pauses)
+//!   Inactive ──→ Active            (owner unpauses)
+//!   Rented ──→ Active              (legacy recovery only; Rented is no longer settable)
+//!   Active / Inactive / Rented ──→ Removed   (owner removes; irreversible)
 //! ```
 //!
 //! Removed listings cannot be updated, unpaused, or re-activated. This prevents
 //! "zombie" re-activation and ensures deleted listings stay out of service.
+//!
+//! ## Known limitation
+//!
+//! Removing or pausing a listing does not cancel bookings that already exist.
+//! The booking contract checks the listing status only when a new booking is
+//! created; in-flight reservations are handled by the booking contract's own
+//! lifecycle (cancel / dispute / resolve).
 //!
 //! ## Input Validation (Issue 114)
 //!
@@ -44,7 +55,6 @@
 //! | `pause_listing`  | caller == owner, listing must be Active |
 //! | `unpause_listing`| caller == owner, listing must be Inactive (not Removed) |
 //! | `remove_listing` | caller == owner, listing must not already be Removed |
-//! | `set_rented`     | listing must be Active |
 //!
 //! ## Storage TTL Strategy (Issue 113 alignment)
 //!
@@ -71,7 +81,10 @@
 
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracterror, contracttype, Address, Env, String};
+#[cfg(test)]
+extern crate std;
+
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, String};
 
 // ─── TTL Constants ────────────────────────────────────────────────────────────
 //
@@ -89,6 +102,15 @@ const LEDGER_THRESHOLD: u32 = 120_960;
 /// any realistic single rental period or listing lifecycle.
 const LEDGER_TARGET: u32 = 6_307_200;
 
+/// Maximum accepted listing title length in bytes (Issue 1204: bounded metadata).
+pub const MAX_TITLE_LEN: u32 = 128;
+
+/// Maximum accepted listing description length in bytes (Issue 1204: bounded metadata).
+pub const MAX_DESCRIPTION_LEN: u32 = 512;
+
+// Compile-time guard: an extension must always push the TTL past the trigger.
+const _: () = assert!(LEDGER_TARGET > LEDGER_THRESHOLD);
+
 // ─── Data Types ──────────────────────────────────────────────────────────────
 
 /// Status of a property listing.
@@ -98,8 +120,8 @@ const LEDGER_TARGET: u32 = 6_307_200;
 /// ```text
 ///   Active ──→ Inactive          (owner calls pause_listing or update_status)
 ///   Inactive ──→ Active          (owner calls unpause_listing or update_status)
-///   Active ──→ Rented            (booking contract calls set_rented)
-///   Rented ──→ Active            (owner re-activates via update_status)
+///   Active ↔ Inactive            (owner pause / unpause)
+///   Rented ──→ Active            (legacy recovery; `Rented` is no longer settable)
 ///   Active / Inactive / Rented ──→ Removed  (owner calls remove_listing; irreversible)
 /// ```
 ///
@@ -114,6 +136,43 @@ pub enum ListingStatus {
     /// Terminal state: listing has been permanently removed by the owner.
     /// No further mutations are permitted on a Removed listing.
     Removed,
+}
+
+/// Transition matrix for listing status (Issue 1204).
+///
+/// Returns `true` only for the transitions documented in this module:
+/// - `Active → Inactive` and `Inactive → Active` (owner pause / unpause)
+/// - `Rented → Active` (legacy recovery for listings stored before `Rented`
+///   was removed from the write path)
+/// - `Active | Inactive | Rented → Removed` (irreversible owner removal)
+///
+/// Every other pair — including self-transitions, anything out of `Removed`,
+/// and any transition *into* `Rented` — is rejected.
+pub(crate) fn is_allowed_transition(from: &ListingStatus, to: &ListingStatus) -> bool {
+    use ListingStatus::{Active, Inactive, Removed, Rented};
+    matches!(
+        (from, to),
+        (Active, Inactive)
+            | (Inactive, Active)
+            | (Rented, Active)
+            | (Active, Removed)
+            | (Inactive, Removed)
+            | (Rented, Removed)
+    )
+}
+
+/// Validate listing metadata before any storage write (Issue 1204).
+///
+/// Enforces non-empty and bounded title / description, and a strictly positive
+/// nightly price. Panics (rolling back the invocation) on violation.
+fn validate_listing_fields(title: &String, description: &String, price_per_night: i128) {
+    assert!(price_per_night > 0, "price_per_night must be positive");
+    assert!(!title.is_empty(), "title must not be empty");
+    assert!(title.len() <= MAX_TITLE_LEN, "title exceeds maximum length");
+    assert!(
+        description.len() <= MAX_DESCRIPTION_LEN,
+        "description exceeds maximum length"
+    );
 }
 
 /// A property listing stored on-chain.
@@ -146,8 +205,8 @@ pub enum DataKey {
 /// | `title` | Non-empty string (length ≥ 1) | `InvalidInput` |
 /// | `price_per_night` | Strictly positive (> 0) in USDC stroops | `InvalidInput` |
 /// | Caller (`update_listing` / `update_status` / `pause_listing` / `unpause_listing` / `remove_listing`) | Must be the original listing owner | `Unauthorized` |
-/// | Listing ID (`get_listing` / `update_listing` / `update_status` / `set_rented` / ...) | Must exist in storage | `NotFound` |
-/// | `set_rented` | Listing must be in `Active` status | `InvalidInput` |
+/// | Listing ID (`get_listing` / `update_listing` / `update_status` / ...) | Must exist in storage | `NotFound` |
+/// | `title` / `description` | Title 1..=128 bytes, description <= 512 bytes (Issue 1204) | `InvalidInput` |
 /// | `update_listing` / `update_status` / `unpause_listing` | Listing must not be `Removed` | `InvalidInput` |
 /// | `remove_listing` | Listing must not already be `Removed` | `InvalidInput` |
 #[contracterror]
@@ -209,16 +268,11 @@ impl PropertyListingContract {
         owner.require_auth();
 
         // Validate inputs — fail fast before any storage reads/writes.
-        assert!(price_per_night > 0, "price_per_night must be positive");
-        assert!(title.len() > 0, "title must not be empty");
+        validate_listing_fields(&title, &description, price_per_night);
 
         // Read the current global counter; defaults to 0 for a freshly deployed contract.
         let count_key = DataKey::ListingCount;
-        let count: u64 = env
-            .storage()
-            .persistent()
-            .get(&count_key)
-            .unwrap_or(0);
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
         let id = count + 1;
 
         let listing = PropertyListing {
@@ -231,18 +285,14 @@ impl PropertyListingContract {
         };
 
         let listing_key = DataKey::Listing(id);
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
+        env.storage().persistent().set(&listing_key, &listing);
         // Immediately extend TTL so the new entry doesn't start with a short
         // remaining lifetime inherited from the ledger default.
         env.storage()
             .persistent()
             .extend_ttl(&listing_key, LEDGER_THRESHOLD, LEDGER_TARGET);
 
-        env.storage()
-            .persistent()
-            .set(&count_key, &id);
+        env.storage().persistent().set(&count_key, &id);
         // Keep the counter alive — losing it would freeze ID generation.
         env.storage()
             .persistent()
@@ -343,16 +393,13 @@ impl PropertyListingContract {
             "Cannot update a removed listing"
         );
 
-        assert!(price_per_night > 0, "price_per_night must be positive");
-        assert!(title.len() > 0, "title must not be empty");
+        validate_listing_fields(&title, &description, price_per_night);
 
         listing.title = title;
         listing.description = description;
         listing.price_per_night = price_per_night;
 
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
+        env.storage().persistent().set(&listing_key, &listing);
         // Refresh TTL after update so the entry survives until the next interaction.
         env.storage()
             .persistent()
@@ -422,12 +469,20 @@ impl PropertyListingContract {
             status != ListingStatus::Removed,
             "Use remove_listing to remove a listing"
         );
+        // Issue 1204: `Rented` is no longer a writable status.
+        assert!(
+            status != ListingStatus::Rented,
+            "Rented is not a settable status"
+        );
+        // Issue 1204: only the documented transition matrix is accepted.
+        assert!(
+            is_allowed_transition(&listing.status, &status),
+            "Invalid status transition"
+        );
 
         listing.status = status;
 
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
+        env.storage().persistent().set(&listing_key, &listing);
         // Refresh TTL after status change.
         env.storage()
             .persistent()
@@ -468,9 +523,7 @@ impl PropertyListingContract {
         );
 
         listing.status = ListingStatus::Inactive;
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
+        env.storage().persistent().set(&listing_key, &listing);
         env.storage()
             .persistent()
             .extend_ttl(&listing_key, LEDGER_THRESHOLD, LEDGER_TARGET);
@@ -516,9 +569,7 @@ impl PropertyListingContract {
         );
 
         listing.status = ListingStatus::Active;
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
+        env.storage().persistent().set(&listing_key, &listing);
         env.storage()
             .persistent()
             .extend_ttl(&listing_key, LEDGER_THRESHOLD, LEDGER_TARGET);
@@ -559,64 +610,17 @@ impl PropertyListingContract {
         );
 
         listing.status = ListingStatus::Removed;
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
-        env.storage()
-            .persistent()
-            .extend_ttl(&listing_key, LEDGER_THRESHOLD, LEDGER_TARGET);
-    }
-
-    /// Set a listing's status to `Rented` on behalf of the booking contract.
-    ///
-    /// This entry point is intended for **cross-contract calls** from the
-    /// booking contract. It does NOT require the property owner's auth —
-    /// instead, Soroban's automatic contract-to-contract authorisation
-    /// applies when the booking contract invokes this function.
-    ///
-    /// # Parameters
-    ///
-    /// - `env` (`Env`) — Soroban host environment.
-    /// - `id` (`u64`) — Listing ID to mark as rented.
-    ///
-    /// # Panics
-    ///
-    /// - If the listing does not exist (`"Listing not found"`).
-    /// - If the listing's current status is not `Active`
-    ///   (`"Property is not available for booking"`).
-    ///
-    /// # Side Effects
-    ///
-    /// - Changes `Listing(id).status` to `Rented` in persistent storage.
-    /// - Extends TTL on the updated entry.
-    pub fn set_rented(env: Env, id: u64) {
-        let listing_key = DataKey::Listing(id);
-        let mut listing: PropertyListing = env
-            .storage()
-            .persistent()
-            .get(&listing_key)
-            .expect("Listing not found");
-
-        // Extend TTL on read.
-        env.storage()
-            .persistent()
-            .extend_ttl(&listing_key, LEDGER_THRESHOLD, LEDGER_TARGET);
-
-        assert!(
-            listing.status == ListingStatus::Active,
-            "Property is not available for booking"
-        );
-
-        listing.status = ListingStatus::Rented;
-
-        env.storage()
-            .persistent()
-            .set(&listing_key, &listing);
-        // Refresh TTL — the booking contract relies on this entry surviving.
+        env.storage().persistent().set(&listing_key, &listing);
         env.storage()
             .persistent()
             .extend_ttl(&listing_key, LEDGER_THRESHOLD, LEDGER_TARGET);
     }
+
+    // NOTE (Issue 1202): the former `set_rented` entry point was removed. It was
+    // unauthenticated and flipped a listing to `Rented`, which blocked every
+    // future non-overlapping reservation. Availability is now decided by the
+    // booking contract's date-range checks, and the listing status only
+    // reflects owner intent (`Active` / `Inactive` / `Removed`).
 
     /// Return the total number of listings ever created.
     ///
@@ -630,11 +634,7 @@ impl PropertyListingContract {
     ///         Returns `0` if no listings have been created yet.
     pub fn listing_count(env: Env) -> u64 {
         let key = DataKey::ListingCount;
-        let count: u64 = env
-            .storage()
-            .persistent()
-            .get(&key)
-            .unwrap_or(0);
+        let count: u64 = env.storage().persistent().get(&key).unwrap_or(0);
 
         // Extend TTL on read if the counter entry exists.
         if env.storage().persistent().has(&key) {

@@ -15,12 +15,21 @@ import { supabase } from '@/config/supabase.js';
 import { RESERVING_BOOKING_STATUSES } from './booking.service.js';
 import type { ServiceResponse } from './index.js';
 import {
-  DEFAULT_CALENDAR_TIMEZONE,
+  DEFAULT_METRIC_TIMEZONE as DEFAULT_CALENDAR_TIMEZONE,
   dateRange as calendarDateRange,
   coversDate as calendarCoversDate,
   parseCalendarDate,
-  type AnalyticsWindowMetadata,
-} from './analytics-window.js';
+} from './analytics/date-range.service.js';
+
+/** Window and inclusion metadata returned with an occupancy heatmap. */
+export interface AnalyticsWindowMetadata {
+  metric: 'occupancy_heatmap';
+  from: string;
+  to: string;
+  timezone: string;
+  windowType: 'calendar_days_inclusive';
+  inclusionRules: Record<string, unknown>;
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 

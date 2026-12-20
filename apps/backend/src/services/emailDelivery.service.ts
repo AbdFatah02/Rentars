@@ -317,7 +317,6 @@ export async function markDelivered(
   if (error) return { success: false, error: error.message };
   return { success: true };
 }
->>
 
 /**
  * Mark bounced and, for hard bounces, automatically suppress the address.

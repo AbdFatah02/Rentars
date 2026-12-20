@@ -2186,6 +2186,19 @@ export async function bulkModerateProperties(
     return { success: false, error: 'Actor ID is required', statusCode: 400 };
   }
 
+  // A listing selected twice would be moderated against itself in one request.
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (seenIds.has(item.id)) {
+      return {
+        success: false,
+        error: 'Each listing may appear only once in a bulk request',
+        statusCode: 400,
+      };
+    }
+    seenIds.add(item.id);
+  }
+
   const results: BulkModerationResult[] = [];
 
   for (const item of items) {

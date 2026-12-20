@@ -31,7 +31,9 @@ const mockSupabase = {
     delete: deleteBuilder,
   })),
   rpc: mock(async () => ({
-    data: [{ query: 'contact me at jane@example.com 09123456789', frequency: 3 }],
+    // Frequency is above the minimum cohort size (10), so the bucket is reported.
+    // A bucket below the threshold is suppressed; see admin-analytics-privacy.test.ts.
+    data: [{ query: 'contact me at jane@example.com 09123456789', frequency: 12 }],
     error: null,
   })),
 };

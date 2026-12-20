@@ -31,6 +31,8 @@
  */
 
 import { supabase } from '@/config/supabase.js';
+import { getJwtSecret } from '@/config/jwtSecret.js';
+import { redactAuditMetadata } from './auditRedaction.js';
 import crypto from 'crypto';
 
 export type AuditAction =
@@ -114,7 +116,11 @@ export type AuditAction =
   | 'admin.session_revoke'
   | 'admin.settings_change'
   | 'admin.role_grant'
-  | 'admin.role_revoke';
+  | 'admin.role_revoke'
+  | 'admin.permission_denied'
+  | 'admin.dual_approval'
+  | 'admin.property_moderate'
+  | 'admin.analytics_read';
 
 export type ResourceType =
   | 'user'
@@ -124,6 +130,8 @@ export type ResourceType =
   | 'dispute'
   | 'auth'
   | 'admin'
+  | 'admin_operation'
+  | 'analytics'
   | 'account'
   | 'session'
   | 'export';
@@ -144,72 +152,88 @@ export interface AuditLogEntry {
 }
 
 /**
- * Keys whose values must never be persisted. Matches credentials, key material,
- * raw provider or message payloads, and free-text bodies.
- */
-const SENSITIVE_META_KEYS =
-  /token|secret|password|passwd|seed|mnemonic|key|pin|card|ssn|cvv|signature|private|cookie|authorization|payload|raw|body|content|header/i;
-
-/**
- * Sanitize metadata to prevent logging of sensitive data.
- * Exported for tests; production code reaches it through AuditLogger.log.
+ * Sanitize metadata before it reaches stdout or the database. Sensitive keys
+ * are redacted by whole word (see auditRedaction.ts). Exported for tests;
+ * production code reaches it through AuditLogger.log.
  */
 export function sanitizeAuditMeta(meta?: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (!meta) return undefined;
-  return sanitizeValue(meta) as Record<string, unknown>;
+  return redactAuditMetadata(meta);
 }
 
-function sanitizeValue(value: unknown): unknown {
-  if (typeof value === 'string') {
-    return value.length > 255 ? `${value.slice(0, 255)}...[TRUNCATED]` : value;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Keyed hash of a client IP. Raw IPs are personal data and are never
+ * persisted; the hash still lets operators correlate repeated abuse from one
+ * address.
+ */
+export function hashAuditIp(ip: string | undefined): string | null {
+  if (!ip) return null;
+  try {
+    const secret = process.env.AUDIT_IP_HASH_SECRET || getJwtSecret();
+    return crypto.createHmac('sha256', secret).update(ip).digest('hex');
+  } catch {
+    // No key material available: store nothing rather than a weak hash.
+    return null;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValue(item));
+}
+
+/**
+ * Build the row written to `audit_logs`, matching the table defined by
+ * migrations 00030 / 00059 / 00065. Only uuid-shaped ids are stored in uuid
+ * columns; anything else is kept in metadata so the insert cannot fail.
+ */
+export function buildAuditRow(entry: AuditLogEntry, correlationId: string) {
+  const meta: Record<string, unknown> = { ...(sanitizeAuditMeta(entry.meta) ?? {}) };
+  if (entry.resourceId && !UUID_PATTERN.test(entry.resourceId)) {
+    meta.resource_ref = entry.resourceId;
   }
-  if (typeof value === 'object' && value !== null) {
-    const sanitized: Record<string, unknown> = {};
-    for (const [key, nested] of Object.entries(value)) {
-      // Log that the field was present, but do not store its value
-      sanitized[key] = SENSITIVE_META_KEYS.test(key) ? '[REDACTED]' : sanitizeValue(nested);
-    }
-    return sanitized;
-  }
-  return value;
+  const targetIds = (entry.targetIds ?? []).filter((id) => UUID_PATTERN.test(id));
+
+  return {
+    actor_id: entry.actorId,
+    action: entry.action,
+    target_type: entry.resourceType,
+    target_id: entry.resourceId && UUID_PATTERN.test(entry.resourceId) ? entry.resourceId : null,
+    target_ids: targetIds,
+    metadata: meta,
+    correlation_id: UUID_PATTERN.test(correlationId) ? correlationId : crypto.randomUUID(),
+    request_id: entry.requestId ?? correlationId,
+    actor_role: entry.actorRole ?? null,
+    ip_hash: hashAuditIp(entry.ip),
+    success: entry.success ?? true,
+    error: entry.error ?? null,
+    outcome: entry.success === false ? 'denied_or_failed' : 'ok',
+  };
 }
 
 class AuditLogger {
   /**
    * Log an audit event with optional correlation ID for request tracing.
+   * Never throws: a logging failure must not change the outcome of the action
+   * it describes.
    */
   async log(entry: AuditLogEntry): Promise<void> {
     const correlationId = entry.correlationId || crypto.randomUUID();
-    const requestId = entry.requestId || correlationId;
-    const timestamp = new Date().toISOString();
+    const row = buildAuditRow(entry, correlationId);
 
-    const record = {
-      timestamp,
-      correlation_id: correlationId,
-      request_id: requestId,
-      actor_id: entry.actorId ?? null,
-      actor_role: entry.actorRole ?? null,
-      action: entry.action,
-      resource_type: entry.resourceType,
-      resource_id: entry.resourceId ?? null,
-      target_ids: entry.targetIds ?? null,
-      ip: entry.ip ?? null,
-      success: entry.success ?? true,
-      error: entry.error ?? null,
-      // Redacted at write time: secrets, tokens, headers and raw bodies are
-      // replaced with '[REDACTED]' before they reach stdout or the database.
-      meta: sanitizeAuditMeta(entry.meta),
-    };
+    // Always emit to stdout as structured JSON for log aggregation.
+    // The stdout line carries the same redacted fields; no raw IP.
+    console.log(JSON.stringify({ audit: true, timestamp: new Date().toISOString(), ...row }));
 
-    // Always emit to stdout as structured JSON for log aggregation
-    console.log(JSON.stringify({ audit: true, ...record }));
+    // audit_logs.actor_id is NOT NULL. Events with no actor are still emitted
+    // to stdout above but cannot be persisted, so say so explicitly.
+    if (!row.actor_id) {
+      console.warn(`[AuditLogger] "${entry.action}" has no actor; not persisted to audit_logs`);
+      return;
+    }
 
     // Persist to Supabase (best-effort — never throws)
     try {
-      await supabase.from('audit_logs').insert(record);
+      const { error } = await supabase.from('audit_logs').insert(row);
+      if (error) {
+        console.error('[AuditLogger] Failed to persist audit log entry:', error.message);
+      }
     } catch (err) {
       console.error('[AuditLogger] Failed to persist audit log entry:', err);
     }
@@ -244,11 +268,11 @@ class AuditLogger {
     }
 
     if (filters.resourceType) {
-      query = query.eq('resource_type', filters.resourceType);
+      query = query.eq('target_type', filters.resourceType);
     }
 
     if (filters.resourceId) {
-      query = query.eq('resource_id', filters.resourceId);
+      query = query.eq('target_id', filters.resourceId);
     }
 
     if (filters.action) {
@@ -256,17 +280,17 @@ class AuditLogger {
     }
 
     if (filters.since) {
-      query = query.gte('timestamp', filters.since.toISOString());
+      query = query.gte('created_at', filters.since.toISOString());
     }
 
     if (filters.until) {
-      query = query.lte('timestamp', filters.until.toISOString());
+      query = query.lte('created_at', filters.until.toISOString());
     }
 
     // Apply pagination
-    const cappedLimit = Math.min(limit, 100);
+    const cappedLimit = Math.min(Math.max(limit, 1), 100);
     query = query
-      .order('timestamp', { ascending: false })
+      .order('created_at', { ascending: false })
       .range(offset, offset + cappedLimit - 1);
 
     const { data, error, count } = await query;

@@ -358,6 +358,45 @@ New privileged API requests are blocked immediately. Existing tokens expire with
 
 ---
 
+## Analytics Raw Data Access
+
+Raw funnel events are not part of the standard admin analytics. Aggregate
+views (`/api/v1/admin/analytics/search/*`) return only groups at or above the
+minimum cohort size (default 10, never lower). Raw access is an elevated,
+audited process.
+
+1. **Open an access request ticket** that states the question to answer, why
+   aggregates are not enough, and the date range. Note the ticket id.
+2. **Obtain approval** from a second administrator, as for any dual-approval
+   scope. The `admin:analytics:raw` scope is held only by the admin role.
+3. **Call the raw endpoint** with the documented parameters:
+
+   ```
+   GET /api/v1/admin/analytics/raw
+     ?start_date=2026-01-01T00:00:00Z
+     &end_date=2026-01-04T00:00:00Z
+     &limit=50
+     &ticket=OPS-1234
+     &purpose=Investigating a reported booking funnel drop-off
+   ```
+
+   Limits enforced by the server:
+   - `purpose`: 20 to 300 characters, stating the reason for access.
+   - `ticket`: a reference to an approved request.
+   - Window: at most 7 days. `limit`: at most 100 rows.
+   - Unknown parameters, including `user_id`, `ip`, and coordinates, are refused.
+
+4. **Expect redacted rows.** IP addresses, coordinates, user agents, query
+   text, and user identifiers are removed. Pseudonymous session ids remain.
+5. **Audit.** Every raw read is recorded (`admin.analytics.read`, view `raw`)
+   with the actor, ticket, purpose, and window before the query runs. A read
+   that cannot be recorded does not happen.
+6. **Handle the output** under the ticket. Do not export it to shared storage,
+   and delete local copies when the ticket closes.
+
+Raw events are subject to the 24-month retention for `funnel_events`
+(see docs/ANALYTICS_TAXONOMY.md).
+
 ## See Also
 
 - [`docs/RECOVERY_RUNBOOK.md`](./RECOVERY_RUNBOOK.md) — Cross-component recovery runbook (DB, storage, Redis, contracts, RPC, email, frontend) with owners, RTO/RPO targets, and the monthly nonproduction drill. Runbook 6 above is the JWT-secret-rotation step referenced from the recovery runbook's §3 dual-approval table.
