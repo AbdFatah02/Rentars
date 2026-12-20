@@ -354,3 +354,20 @@ export async function getRetentionPolicies(): Promise<ServiceResponse<AuditReten
   if (error) return { success: false, error: error.message, statusCode: 500 };
   return { success: true, data: (data ?? []) as AuditRetentionPolicy[] };
 }
+
+/** Object-style entry used by message moderation and other callers. */
+export interface WriteAuditLogInput {
+  actor_id: string;
+  action: string;
+  target_type: string;
+  target_id?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Append an audit entry from an object-shaped input. Thin wrapper over `record`,
+ * so it shares its redaction and never throws.
+ */
+export async function writeAuditLog(input: WriteAuditLogInput): Promise<ServiceResponse<AuditLogEntry>> {
+  return record(input.actor_id, input.action, input.target_type, input.target_id ?? null, input.metadata);
+}

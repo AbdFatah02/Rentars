@@ -211,3 +211,43 @@ describe('admin routes enforce the permission matrix', () => {
     expect(res.status).not.toBe(403);
   });
 });
+
+describe('user suspension route guards (#1173)', () => {
+  it('requires a second approver for suspension (dual approval)', async () => {
+    const res = await request(app)
+      .post('/api/v1/admin/users/u-2/suspend')
+      .set('Authorization', `Bearer ${token('admin')}`)
+      .send({ reason: 'Repeated abusive messages reported', confirmed: true });
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('DUAL_APPROVAL_REQUIRED');
+  });
+
+  it('refuses a second approver who is the requesting admin', async () => {
+    const res = await request(app)
+      .post('/api/v1/admin/users/u-2/suspend')
+      .set('Authorization', `Bearer ${token('admin', 'actor-1')}`)
+      .set('X-Approval-Actor', 'actor-1')
+      .send({ reason: 'Repeated abusive messages reported', confirmed: true });
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('SELF_APPROVAL_NOT_ALLOWED');
+  });
+
+  it('rejects a suspension without confirmation or with a short reason (422)', async () => {
+    const res = await request(app)
+      .post('/api/v1/admin/users/u-2/suspend')
+      .set('Authorization', `Bearer ${token('admin', 'actor-1')}`)
+      .set('X-Approval-Actor', 'approver-9')
+      .send({ reason: 'short', confirmed: false });
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('restoration is admin-only and does not need dual approval', async () => {
+    const denied = await request(app)
+      .post('/api/v1/admin/users/u-2/activate')
+      .set('Authorization', `Bearer ${token('moderator')}`)
+      .send({ reason: 'Appeal upheld after review', confirmed: true });
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe('SCOPE_DENIED');
+  });
+});

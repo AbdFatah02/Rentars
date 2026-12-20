@@ -8,6 +8,7 @@ import { BookingService } from '@/services/booking.service.js';
 import { supabase } from '@/config/supabase.js';
 import type { AdminRequest } from '@/middleware/admin.middleware.js';
 import { changeUserRole } from '@/services/roleAssignment.service.js';
+import { suspendUserAccount, restoreUserAccount } from '@/services/userModeration.service.js';
 import { ASSIGNABLE_ROLES } from '@/config/roleTransitions.js';
 import type { RequestWithId } from '@/middleware/logging.middleware.js';
 import {
@@ -561,7 +562,7 @@ export async function getUserDetail(req: AdminRequest, res: Response): Promise<v
   const [userResult, bookingsResult] = await Promise.all([
     supabase
       .from('users')
-      .select('id, email, role, status, created_at, email_verified')
+      .select('id, email, role, status, created_at, email_verified, suspended_at, suspension_reason')
       .eq('id', id)
       .single(),
     supabase
@@ -581,29 +582,19 @@ export async function getUserDetail(req: AdminRequest, res: Response): Promise<v
 }
 
 /**
- * POST /api/v1/admin/users/:id/suspend
- *
- * Suspends a user account. Effects (documented in docs/admin-runbooks.md):
- *   - login is blocked (status !== 'active')
- *   - new bookings and messages are rejected
- *   - existing bookings and payments are NOT cancelled or refunded
- *
- * Requires: users:suspend capability, a server-validated reason (>= 10 chars),
- * and explicit confirmation. Self-action is rejected.
+ * Shared request handling for user moderation (#1173). The policy and the
+ * persistence live in userModeration.service.ts; this only validates input and
+ * maps the outcome onto HTTP.
  */
-export async function suspendUser(req: AdminRequest, res: Response): Promise<void> {
-  if (!(await enforceOperation(req, res, 'users:suspend'))) return;
-
+async function handleUserModeration(
+  req: AdminRequest,
+  res: Response,
+  apply: typeof suspendUserAccount,
+  successMessage: string,
+): Promise<void> {
   const id = getRouteId(req.params.id);
   if (!id) {
     res.status(400).json({ error: { code: 'INVALID_ID', message: 'User ID is required' } });
-    return;
-  }
-
-  if (req.adminId && req.adminId === id) {
-    res.status(403).json({
-      error: { code: 'SELF_ACTION_FORBIDDEN', message: 'Operators cannot suspend their own account.' },
-    });
     return;
   }
 
@@ -615,175 +606,54 @@ export async function suspendUser(req: AdminRequest, res: Response): Promise<voi
     return;
   }
 
-  const { reason } = parsed.data;
-  const requestId = (req as RequestWithId).requestId;
-
-  const { data: target, error: fetchError } = await supabase
-    .from('users')
-    .select('id, role, status')
-    .eq('id', id)
-    .maybeSingle();
-
-  if (fetchError) {
-    res.status(500).json({ error: { code: 'DB_ERROR', message: fetchError.message } });
-    return;
-  }
-  if (!target) {
-    res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
-    return;
-  }
-
-  const targetRole = (target as { role: string }).role;
-  if (targetRole === 'admin' && req.adminRole !== 'administrator') {
-    res.status(403).json({
-      error: { code: 'ROLE_FORBIDDEN', message: 'Only administrators may suspend admin accounts.' },
-    });
-    return;
-  }
-
-  const previousStatus = (target as { status: string }).status;
-  if (previousStatus === 'suspended') {
-    res.status(409).json({
-      error: { code: 'ALREADY_SUSPENDED', message: 'User is already suspended.' },
-    });
-    return;
-  }
-
-  const { error } = await supabase
-    .from('users')
-    .update({ status: 'suspended' })
-    .eq('id', id)
-    .eq('status', previousStatus);
-
-  if (error) {
-    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
-    return;
-  }
-
-  await auditLogger.log({
-    actorId: req.adminId,
-    action: 'admin.user_suspend',
-    resourceType: 'user',
-    resourceId: id,
+  const requestId = (req as RequestWithId).requestId ?? null;
+  const result = await apply({
+    actorId: req.adminId ?? '',
+    actorRole: req.adminRole,
+    targetId: id,
+    reason: parsed.data.reason,
+    requestId: requestId ?? undefined,
     ip: req.ip,
-    meta: {
-      reason,
-      request_id: requestId ?? null,
-      previous_status: previousStatus,
-      new_status: 'suspended',
-      reversible: true,
-    },
   });
+
+  if (!result.ok) {
+    res.status(result.status).json({
+      error: { code: result.code, message: result.message, request_id: requestId },
+    });
+    return;
+  }
 
   res.json({
-    message: 'User suspended.',
-    previous_status: previousStatus,
-    status: 'suspended',
-    reversible: true,
+    message: successMessage,
+    previous_status: result.previousStatus,
+    status: result.status,
+    effects: result.effects,
+    request_id: requestId,
   });
+}
+
+/**
+ * POST /api/v1/admin/users/:id/suspend
+ *
+ * Requires users:suspend (admin only, dual approval at the route), a reason of
+ * at least 10 characters, and explicit confirmation. Refused for self-action,
+ * for users with active bookings, and for accounts already suspended.
+ */
+export async function suspendUser(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'users:suspend'))) return;
+  await handleUserModeration(req, res, suspendUserAccount, 'User suspended.');
 }
 
 /**
  * POST /api/v1/admin/users/:id/activate
  *
- * Restores a suspended user to active status. Restoration follows policy:
- *   - only the account status is restored
- *   - bookings, messages, and payments are NOT retroactively changed
- *   - funds held in escrow are not released by this action
- *
- * Requires: users:restore capability, a server-validated reason, and
- * explicit confirmation. Self-action is rejected.
+ * Restores a suspended account. Requires users:restore (admin only), a reason,
+ * and confirmation. Refused while the user is party to an open dispute. Funds
+ * held in escrow are not released by this action.
  */
 export async function activateUser(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'users:restore'))) return;
-
-  const id = getRouteId(req.params.id);
-  if (!id) {
-    res.status(400).json({ error: { code: 'INVALID_ID', message: 'User ID is required' } });
-    return;
-  }
-
-  if (req.adminId && req.adminId === id) {
-    res.status(403).json({
-      error: { code: 'SELF_ACTION_FORBIDDEN', message: 'Operators cannot restore their own account.' },
-    });
-    return;
-  }
-
-  const parsed = userModerationBodySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(422).json({
-      error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors },
-    });
-    return;
-  }
-
-  const { reason } = parsed.data;
-  const requestId = (req as RequestWithId).requestId;
-
-  const { data: target, error: fetchError } = await supabase
-    .from('users')
-    .select('id, role, status')
-    .eq('id', id)
-    .maybeSingle();
-
-  if (fetchError) {
-    res.status(500).json({ error: { code: 'DB_ERROR', message: fetchError.message } });
-    return;
-  }
-  if (!target) {
-    res.status(404).json({ error: { code: 'USER_NOT_FOUND', message: 'User not found' } });
-    return;
-  }
-
-  const targetRole = (target as { role: string }).role;
-  if (targetRole === 'admin' && req.adminRole !== 'administrator') {
-    res.status(403).json({
-      error: { code: 'ROLE_FORBIDDEN', message: 'Only administrators may restore admin accounts.' },
-    });
-    return;
-  }
-
-  const previousStatus = (target as { status: string }).status;
-  if (previousStatus === 'active') {
-    res.status(409).json({
-      error: { code: 'ALREADY_ACTIVE', message: 'User is already active.' },
-    });
-    return;
-  }
-
-  const { error } = await supabase
-    .from('users')
-    .update({ status: 'active' })
-    .eq('id', id)
-    .eq('status', previousStatus);
-
-  if (error) {
-    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
-    return;
-  }
-
-  await auditLogger.log({
-    actorId: req.adminId,
-    action: 'admin.user_activate',
-    resourceType: 'user',
-    resourceId: id,
-    ip: req.ip,
-    meta: {
-      reason,
-      request_id: requestId ?? null,
-      previous_status: previousStatus,
-      new_status: 'active',
-      funds_restored: false,
-    },
-  });
-
-  res.json({
-    message: 'User activated.',
-    previous_status: previousStatus,
-    status: 'active',
-    funds_restored: false,
-  });
+  await handleUserModeration(req, res, restoreUserAccount, 'User restored.');
 }
 
 // ─── Property management ──────────────────────────────────────────────────────

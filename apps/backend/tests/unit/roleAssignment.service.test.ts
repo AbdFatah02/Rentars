@@ -47,6 +47,8 @@ const params = {
   actorId: 'admin-1',
   targetId: 'user-2',
   toRole: 'host' as const,
+  // Reason is required and validated before any lookup (#916); the fixture must supply one.
+  reason: 'Verified host onboarding request',
   requestId: 'req-123',
   ip: '10.0.0.1',
 };
