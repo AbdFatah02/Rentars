@@ -10,21 +10,13 @@ import { changeUserRole } from '@/services/roleAssignment.service.js';
 import { ASSIGNABLE_ROLES } from '@/config/roleTransitions.js';
 import type { RequestWithId } from '@/middleware/logging.middleware.js';
 import {
-  listModerationQueue as listModerationQueueService,
-  bulkModerateProperties as bulkModeratePropertiesService,
-  MODERATION_ACTIONS,
-  MODERATION_STATES,
-} from '@/services/propertyModeration.service.js';
-import {
-  recordDisputeDecision,
-  getDisputeDecision,
-  DisputeDecisionError,
-} from '@/services/disputeDecision.service.js';
+  getModerationQueue,
+  bulkModerateProperties as bulkModerateListings,
+  BULK_MODERATION_MAX_ITEMS,
+  type ModerationAction,
+} from '@/services/property.service.js';
 import { z } from 'zod';
-import {
-  canPerform,
-  type AdminOperation,
-} from '@/config/adminPermissions.js';
+import { canPerform, type AdminOperation } from '@/config/adminPermissions.js';
 
 function getRouteId(value: string | string[] | undefined): string | null {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -1259,16 +1251,188 @@ export async function approveRefundHandler(req: AdminRequest, res: Response): Pr
   });
 }
 
+// ─── Property moderation queue and bulk review (#1174) ────────────────────────
+
+const MODERATION_ACTION_VALUES = ['approve', 'reject', 'hide', 'restore'] as const;
+const MODERATION_STATE_VALUES = ['visible', 'hidden'] as const;
+
+const bulkModerationBodySchema = z
+  .object({
+    items: z
+      .array(
+        z
+          .object({
+            id: z.string().uuid('each item id must be a UUID'),
+            /** Version (number) or updated_at (string) the admin reviewed. Required. */
+            expectedVersion: z.union([
+              z.number().int().nonnegative(),
+              z.string().min(1),
+            ]),
+            action: z.enum(MODERATION_ACTION_VALUES),
+            reason: moderationReasonSchema,
+          })
+          .strict(),
+      )
+      .min(1, 'select at least one listing')
+      .max(BULK_MODERATION_MAX_ITEMS, `at most ${BULK_MODERATION_MAX_ITEMS} listings per request`),
+  })
+  .strict();
+
+/**
+ * GET /api/v1/admin/properties/moderation-queue
+ * Filters: status, moderation_state (visible|hidden), search, page, pageSize.
+ */
+export async function listPropertyModerationQueue(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'properties:read'))) return;
+
+  const moderationState = req.query.moderation_state;
+  if (
+    moderationState !== undefined &&
+    !(MODERATION_STATE_VALUES as readonly unknown[]).includes(moderationState)
+  ) {
+    res.status(400).json({
+      error: { code: 'VALIDATION_ERROR', details: { moderation_state: ['must be visible or hidden'] } },
+    });
+    return;
+  }
+
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize ?? 20) || 20));
+
+  const result = await getModerationQueue({
+    status: typeof req.query.status === 'string' ? req.query.status : undefined,
+    moderation_state: moderationState as (typeof MODERATION_STATE_VALUES)[number] | undefined,
+    search: typeof req.query.search === 'string' ? req.query.search.slice(0, 200) : undefined,
+    page,
+    pageSize,
+  });
+
+  if (!result.success || !result.data) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: result.error ?? 'Query failed' } });
+    return;
+  }
+
+  res.json({ data: result.data.data, meta: result.data.pagination });
+}
+
+/**
+ * POST /api/v1/admin/properties/bulk-moderate
+ * Body: { items: [{ id, expectedVersion, action, reason }] }
+ *
+ * Each item is applied only if the listing is still at `expectedVersion`.
+ * The response reports every item individually (applied or rejected); a stale
+ * or failed item never causes the rest of the batch to be silently changed.
+ */
+export async function bulkModerateProperties(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'properties:bulk_moderate'))) return;
+
+  const parsed = bulkModerationBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(422).json({
+      error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors },
+    });
+    return;
+  }
+
+  if (!req.adminId) {
+    res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Missing actor.' } });
+    return;
+  }
+
+  const result = await bulkModerateListings(
+    parsed.data.items.map((item) => ({
+      id: item.id,
+      expectedVersion: item.expectedVersion,
+      action: item.action as ModerationAction,
+      reason: item.reason,
+    })),
+    req.adminId,
+  );
+
+  if (!result.success || !result.data) {
+    res.status(result.statusCode ?? 400).json({
+      error: { code: 'BULK_REJECTED', message: result.error ?? 'Bulk moderation rejected.' },
+    });
+    return;
+  }
+
+  const requestId = (req as RequestWithId).requestId ?? null;
+  const reasonById = new Map(parsed.data.items.map((item) => [item.id, item.reason]));
+
+  for (const outcome of result.data) {
+    if (!outcome.success) continue;
+    await auditLogger
+      .log({
+        actorId: req.adminId,
+        actorRole: req.adminRole,
+        action: 'admin.property_moderate',
+        resourceType: 'property',
+        resourceId: outcome.id,
+        ip: req.ip,
+        requestId: requestId ?? undefined,
+        meta: {
+          moderation_action: outcome.action,
+          moderation_state: outcome.moderation_state,
+          version: outcome.version ?? null,
+          reason: reasonById.get(outcome.id) ?? null,
+        },
+      })
+      .catch((err) => console.error('[bulkModerateProperties] audit log failed:', err));
+  }
+
+  const succeeded = result.data.filter((r) => r.success).length;
+  res.json({
+    data: result.data,
+    meta: { requested: result.data.length, succeeded, failed: result.data.length - succeeded, request_id: requestId },
+  });
+}
+
+// ─── Endpoints whose backing feature is not in this codebase ─────────────────
+//
+// These routes are declared with the correct scope, but their data sources
+// (dispute evidence store, dispute timeline, raw analytics store) are not
+// present. They enforce the permission first and then answer 501 so that no
+// data is exposed and the admin router still loads.
+
+function respondNotImplemented(res: Response, feature: string): void {
+  res.status(501).json({
+    error: { code: 'NOT_IMPLEMENTED', message: `${feature} is not available in this deployment.` },
+  });
+}
+
+/** GET /api/v1/admin/disputes/:id/evidence — not yet backed by an evidence store. */
+export async function getDisputeEvidence(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:read'))) return;
+  respondNotImplemented(res, 'Dispute evidence review');
+}
+
+/** GET /api/v1/admin/disputes/:id/timeline — not yet backed by a dispute timeline. */
+export async function getDisputeTimeline(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:read'))) return;
+  respondNotImplemented(res, 'Dispute timeline');
+}
+
+/** GET /api/v1/admin/analytics/raw — elevated; the route enforces admin-only scope. */
+export async function getRawAnalyticsHandler(req: AdminRequest, res: Response): Promise<void> {
+  respondNotImplemented(res, 'Raw analytics export');
+}
+
 // ─── Role assignment (#916) ───────────────────────────────────────────────────
 
 const changeRoleBodySchema = z
-  .object({ role: z.enum(ASSIGNABLE_ROLES) })
+  .object({
+    role: z.enum(ASSIGNABLE_ROLES),
+    /** Operator justification; validated and length-checked by the service. */
+    reason: z.string(),
+  })
   .strict();
 
 /**
  * PATCH /api/v1/admin/users/:id/role
- * Body: { role } only. Any other field is rejected (strict), so a forged
- * `admin` flag or `actorRole` in the body cannot influence authority.
+ * Body: { role, reason } only. Any other field is rejected (strict), so a forged
+ * `admin` flag or `actorRole` in the body cannot influence authority. The
+ * transition matrix and self/last-admin rules live in roleTransitions.ts and
+ * are enforced by changeUserRole against the database role of the actor.
  */
 export async function changeUserRoleHandler(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'users:change_role'))) return;
@@ -1289,3 +1453,29 @@ export async function changeUserRoleHandler(req: AdminRequest, res: Response): P
   const parsed = changeRoleBodySchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(422).json({
+      error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors },
+    });
+    return;
+  }
+
+  const requestId = (req as RequestWithId).requestId ?? null;
+  const result = await changeUserRole({
+    actorId: req.adminId,
+    targetId: id,
+    toRole: parsed.data.role,
+    reason: parsed.data.reason,
+    requestId: requestId ?? undefined,
+    ip: req.ip,
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({
+      error: { code: result.code, message: result.message, request_id: requestId },
+    });
+    return;
+  }
+
+  res.json({
+    data: { user_id: result.userId, old_role: result.oldRole, new_role: result.newRole },
+  });
+}
