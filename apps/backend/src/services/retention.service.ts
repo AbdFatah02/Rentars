@@ -1048,9 +1048,9 @@ async function purgeModerationEvidence(
 
     // Reports that are still open must keep their evidence.
     const { data: openReports } = await supabase
-      .from('moderation_reports')
+      .from('reports')
       .select('id')
-      .in('status', ['open', 'under_review']);
+      .in('status', ['pending', 'under_review', 'escalated']);
 
     const openReportIds = new Set(
       (openReports ?? []).map((r: { id: string }) => r.id),
