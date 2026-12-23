@@ -287,6 +287,28 @@ const healthDecision: 'pass' | 'fail' | 'not_run' =
     ? (healthResults.decision as 'pass' | 'fail')
     : 'not_run';
 
+// ── Contract upgradeability and compatibility ────────────────────────────────
+// upgradeability: read from apps/contracts/upgrade-policy.json when present
+// (the check-abi-migration-changelog.sh CI script gates on changes to this file).
+const contractUpgradeability = readJsonIfExists('apps/contracts/upgrade-policy.json') ?? null;
+
+// compatibilityCheck: results produced by scripts/check-contract-compatibility.ts,
+// which are written to docs/releases/contract-compatibility.json during CI or
+// can be supplied via COMPATIBILITY_CHECK_JSON env var.
+const contractCompatibilityRaw =
+  readJsonIfExists('docs/releases/contract-compatibility.json') ??
+  (process.env.COMPATIBILITY_CHECK_JSON
+    ? (JSON.parse(process.env.COMPATIBILITY_CHECK_JSON) as Record<string, unknown>)
+    : null);
+const compatibilityCheck = contractCompatibilityRaw
+  ? {
+      status: contractCompatibilityRaw.status ?? 'unknown',
+      checked_at: contractCompatibilityRaw.checked_at ?? null,
+      breaking_changes: contractCompatibilityRaw.breaking_changes ?? [],
+      warnings: contractCompatibilityRaw.warnings ?? [],
+    }
+  : null;
+
 // ── Git metadata ──────────────────────────────────────────────────────────────
 const commit = git('rev-parse HEAD');
 const tag = git('describe --tags --exact-match 2>/dev/null') || `v${version}`;

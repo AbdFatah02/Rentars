@@ -1004,3 +1004,65 @@ export async function getRefundStatusHandler(req: AuthRequest, res: Response): P
     updatedAt: refund.updated_at,
   });
 }
+
+/**
+ * GET /api/v1/bookings/idempotency-status
+ *
+ * Reconnect-safe status lookup for booking submissions that may have crossed a
+ * connectivity boundary.  The frontend sends its pending idempotency key after
+ * reconnect; this endpoint reports whether the server already committed the
+ * booking so the client never blindly re-submits.
+ *
+ * Response shapes:
+ *   { status: 'completed', booking: { ... } }   — booking was committed; client should surface it
+ *   { status: 'processing' }                     — still in flight; client should retry later
+ *   { status: 'not_found' }                      — key unknown or expired; client may resubmit
+ *
+ * Security:
+ *   - Requires a valid session (authenticate middleware).
+ *   - Only the owner of the idempotency record may query it; the lookup is
+ *     scoped to the authenticated user so one user cannot probe another's keys.
+ *   - The Idempotency-Key header value is the same UUID the client generated
+ *     at form-open time (crypto.randomUUID in useBookingSubmit).
+ */
+export async function getIdempotencyStatus(req: Request, res: Response): Promise<void> {
+  const authReq = req as AuthRequest;
+  const userId = authReq.user?.id ?? authReq.userId;
+
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const rawKey = req.headers['idempotency-key'];
+
+  if (!rawKey || typeof rawKey !== 'string' || rawKey.trim() === '') {
+    res.status(400).json({ error: 'Idempotency-Key header is required' });
+    return;
+  }
+
+  const key = rawKey.trim();
+
+  const result = await lookup(userId, key);
+
+  if (!result.success) {
+    res.status(503).json({ error: 'Status lookup temporarily unavailable' });
+    return;
+  }
+
+  if (!result.data) {
+    // Key has never been seen or has been purged — client may safely resubmit.
+    res.status(404).json({ status: 'not_found' });
+    return;
+  }
+
+  const record = result.data;
+
+  if (record.status === 'processing') {
+    res.json({ status: 'processing' });
+    return;
+  }
+
+  // status === 'completed': return the original response body as `booking`.
+  res.json({ status: 'completed', booking: record.response_body });
+}

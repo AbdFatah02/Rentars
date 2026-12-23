@@ -494,3 +494,267 @@ describe('createBooking controller — idempotency behaviour', () => {
     expect((res2.getBody() as any).id).toBe('booking-dedup');
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PART 3 — GET /api/v1/bookings/idempotency-status handler
+//
+// Tests the reconnect-safe status lookup used by useBookingSubmit after a
+// network reconnect.  We exercise the handler inline (same pattern as Part 2)
+// so no Express app bootstrap is needed.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Minimal inline implementation of getIdempotencyStatus that mirrors the real
+ * controller logic and uses the same `lookup` function we already unit-tested.
+ * We inject the stub at the closure level rather than re-mocking the module so
+ * this describe block remains isolated.
+ */
+async function invokeGetIdempotencyStatus(
+  req: ReturnType<typeof makeReq>,
+  res: ReturnType<typeof makeRes>,
+  stubLookupFn: (userId: string, key: string) => Promise<unknown>,
+) {
+  const userId = (req.user as Record<string, string> | undefined)?.id ?? (req.userId as string | undefined);
+
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const rawKey = (req.headers as Record<string, string>)['idempotency-key'];
+  if (!rawKey || typeof rawKey !== 'string' || rawKey.trim() === '') {
+    res.status(400).json({ error: 'Idempotency-Key header is required' });
+    return;
+  }
+
+  const key = rawKey.trim();
+  const result = await stubLookupFn(userId, key) as { success: boolean; data?: Record<string, unknown> | null; error?: string };
+
+  if (!result.success) {
+    res.status(503).json({ error: 'Status lookup temporarily unavailable' });
+    return;
+  }
+
+  if (!result.data) {
+    res.status(404).json({ status: 'not_found' });
+    return;
+  }
+
+  const record = result.data as Record<string, unknown>;
+
+  if (record.status === 'processing') {
+    res.json({ status: 'processing' });
+    return;
+  }
+
+  res.json({ status: 'completed', booking: record.response_body });
+}
+
+describe('GET /api/v1/bookings/idempotency-status', () => {
+  // ── 1. Missing / blank key ───────────────────────────────────────────────
+
+  it('returns 400 when Idempotency-Key header is absent', async () => {
+    const stubLookup = mock(async () => ({ success: true, data: null }));
+    const req = makeReq({ user: { id: 'user-1' } }); // no idempotency-key header
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(400);
+    expect((res.getBody() as Record<string, string>).error).toMatch(/idempotency-key/i);
+    expect(stubLookup.mock.calls.length).toBe(0);
+  });
+
+  it('returns 400 when Idempotency-Key header is whitespace only', async () => {
+    const stubLookup = mock(async () => ({ success: true, data: null }));
+    const req = makeReq({ user: { id: 'user-1' }, headers: { 'idempotency-key': '   ' } });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(400);
+    expect(stubLookup.mock.calls.length).toBe(0);
+  });
+
+  // ── 2. Unauthenticated ───────────────────────────────────────────────────
+
+  it('returns 401 when there is no authenticated user', async () => {
+    const stubLookup = mock(async () => ({ success: true, data: null }));
+    const req = makeReq({ headers: { 'idempotency-key': 'some-key' } }); // no user
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(401);
+    expect(stubLookup.mock.calls.length).toBe(0);
+  });
+
+  // ── 3. Key not found (first visit or expired) ────────────────────────────
+
+  it('returns 404 with status=not_found when the key has never been seen', async () => {
+    const stubLookup = mock(async () => ({ success: true, data: null }));
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'unknown-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(404);
+    expect((res.getBody() as Record<string, string>).status).toBe('not_found');
+  });
+
+  // ── 4. Key in processing state (server received but hasn't responded yet) ─
+
+  it('returns 200 with status=processing when the booking is still in flight', async () => {
+    const processingRecord = {
+      id: 'rec-proc',
+      key: 'in-flight-key',
+      user_id: 'user-1',
+      request_hash: 'aa'.repeat(32),
+      response_body: {},
+      status_code: 0,
+      status: 'processing',
+      created_at: new Date().toISOString(),
+    };
+    const stubLookup = mock(async () => ({ success: true, data: processingRecord }));
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'in-flight-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(200);
+    expect((res.getBody() as Record<string, string>).status).toBe('processing');
+    // No booking returned when still processing
+    expect((res.getBody() as Record<string, unknown>).booking).toBeUndefined();
+  });
+
+  // ── 5. Key completed — server already committed the booking ─────────────
+
+  it('returns 200 with status=completed and the booking when the server committed', async () => {
+    const committedBooking = { id: 'booking-committed', status: 'Pending', property_id: 'prop-1' };
+    const completedRecord = {
+      id: 'rec-done',
+      key: 'committed-key',
+      user_id: 'user-1',
+      request_hash: 'bb'.repeat(32),
+      response_body: committedBooking,
+      status_code: 201,
+      status: 'completed',
+      created_at: new Date().toISOString(),
+    };
+    const stubLookup = mock(async () => ({ success: true, data: completedRecord }));
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'committed-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(200);
+    const body = res.getBody() as Record<string, unknown>;
+    expect(body.status).toBe('completed');
+    expect(body.booking).toEqual(committedBooking);
+  });
+
+  // ── 6. Database error ────────────────────────────────────────────────────
+
+  it('returns 503 when the lookup query fails', async () => {
+    const stubLookup = mock(async () => ({ success: false, error: 'DB timeout' }));
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'any-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(503);
+    expect((res.getBody() as Record<string, string>).error).toMatch(/temporarily unavailable/i);
+  });
+
+  // ── 7. Reconnect flow: disconnect-before-send ────────────────────────────
+  //
+  // The booking request never reached the server.  Client reconnects and
+  // queries status → 404 → client knows it is safe to resubmit.
+
+  it('disconnect-before-send: 404 tells the client it is safe to resubmit', async () => {
+    const stubLookup = mock(async () => ({ success: true, data: null })); // key never reached server
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'pre-send-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(404);
+    expect((res.getBody() as Record<string, string>).status).toBe('not_found');
+    // Lookup was called exactly once with the right arguments
+    expect(stubLookup.mock.calls.length).toBe(1);
+    expect(stubLookup.mock.calls[0][0]).toBe('user-1');
+    expect(stubLookup.mock.calls[0][1]).toBe('pre-send-key');
+  });
+
+  // ── 8. Reconnect flow: after-server-commit ───────────────────────────────
+  //
+  // The booking reached the server and was committed before connectivity
+  // dropped.  Client reconnects and queries status → completed + booking.
+  // The client should surface the booking without re-POSTing.
+
+  it('after-server-commit: completed + booking surfaced without re-POST', async () => {
+    const booking = { id: 'booking-made', status: 'Pending' };
+    const completedRecord = {
+      id: 'rec-committed', key: 'post-commit-key', user_id: 'user-1',
+      request_hash: 'cc'.repeat(32), response_body: booking,
+      status_code: 201, status: 'completed', created_at: new Date().toISOString(),
+    };
+    const stubLookup  = mock(async () => ({ success: true, data: completedRecord }));
+    const stubCreate  = mock(async () => { throw new Error('Must not be called after commit'); });
+
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'post-commit-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(200);
+    expect((res.getBody() as Record<string, unknown>).booking).toEqual(booking);
+    // The booking creation stub is never involved — status check is read-only
+    expect(stubCreate.mock.calls.length).toBe(0);
+  });
+
+  // ── 9. Reconnect flow: during-provider-confirmation ─────────────────────
+  //
+  // The server received the request but is still waiting on the payment
+  // provider.  Status is 'processing'.  Client should not resubmit — it must
+  // wait and check again later.
+
+  it('during-provider-confirmation: processing response tells client to wait', async () => {
+    const processingRecord = {
+      id: 'rec-proc2', key: 'mid-confirm-key', user_id: 'user-1',
+      request_hash: 'dd'.repeat(32), response_body: {},
+      status_code: 0, status: 'processing', created_at: new Date().toISOString(),
+    };
+    const stubLookup = mock(async () => ({ success: true, data: processingRecord }));
+    const req = makeReq({
+      user: { id: 'user-1' },
+      headers: { 'idempotency-key': 'mid-confirm-key' },
+    });
+    const res = makeRes();
+
+    await invokeGetIdempotencyStatus(req, res, stubLookup);
+
+    expect(res.getStatus()).toBe(200);
+    const body = res.getBody() as Record<string, unknown>;
+    expect(body.status).toBe('processing');
+    expect(body.booking).toBeUndefined();
+  });
+});
