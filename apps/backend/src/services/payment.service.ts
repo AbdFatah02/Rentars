@@ -55,6 +55,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { supabase } from '@/config/supabase.js';
+import { recordWorkflowMetric } from '@/middleware/metrics.middleware.js';
 import { auditLogger } from './auditLogger.service.js';
 import { getStellarNetworkConfig } from '@/config/stellar.config.js';
 import {
@@ -756,6 +757,16 @@ export async function completeEscrowOperation(
   }
 
   const updated = rowToEscrowOperation(data);
+  recordWorkflowMetric({
+    kind: 'payment',
+    operation: updated.kind,
+    providerClass: 'stellar',
+    outcome: outcome === 'confirmed' ? 'success' : 'failure',
+    durationSeconds: Math.max(
+      0,
+      (Date.now() - new Date(op.created_at).getTime()) / 1000,
+    ),
+  });
   logEscrowEvent('operation_completed', {
     correlationId: ctx.correlationId ?? updated.correlation_id,
     bookingId: ctx.bookingId ?? updated.booking_id,

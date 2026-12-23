@@ -6,10 +6,12 @@ services:
     ports:
       - '3001:3001'
     env_file:
-      - ./apps/web/.env.local
+      - path: ./apps/web/.env.local
+        required: false
     environment:
       - PORT=3001
-      - NEXT_PUBLIC_API_URL=http://api:3000
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:3000}
+      - INTERNAL_API_URL=http://api:3000
     depends_on:
       api:
         condition: service_healthy
@@ -29,10 +31,12 @@ services:
     ports:
       - '3000:3000'
     env_file:
-      - ./apps/backend/.env
+      - path: ./apps/backend/.env
+        required: false
     environment:
+      - PORT=3000
       - REDIS_URL=redis://redis:6379
-      - CORS_ORIGIN=http://localhost:3001
+      - CORS_ORIGIN=${CORS_ORIGIN:-http://localhost:3001}
     depends_on:
       redis:
         condition: service_healthy
@@ -46,7 +50,7 @@ services:
       - rentars
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     ports:
       - '6379:6379'
     healthcheck:

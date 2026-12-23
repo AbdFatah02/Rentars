@@ -38,7 +38,8 @@ services:
     ports:
       - "3000:3000"
     env_file:
-      - .env.production
+      - path: .env.production
+        required: false
     environment:
       PORT: "3000"
       NODE_ENV: production

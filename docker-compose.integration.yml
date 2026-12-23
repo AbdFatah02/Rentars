@@ -1,0 +1,30 @@
+# Integration testing Compose override.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait
+#   docker compose -f docker-compose.yml -f docker-compose.integration.yml down -v
+services:
+  api:
+    environment:
+      NODE_ENV: test
+      PORT: "3000"
+      REDIS_URL: redis://redis:6379
+      CORS_ORIGIN: http://localhost:3001
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  web:
+    environment:
+      NODE_ENV: test
+      PORT: "3001"
+      NEXT_PUBLIC_API_URL: http://localhost:3000
+      INTERNAL_API_URL: http://api:3000
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3001"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s

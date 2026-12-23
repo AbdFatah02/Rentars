@@ -65,7 +65,7 @@ const MAX_STRING_LENGTH = 500;
  *     authorization, cookie, x-api-key, x-auth-token
  */
 export const SENSITIVE_FIELD_PATTERN =
-  /^(password|passwd|pass|secret|token|key|seed|mnemonic|pin|cvv|cvc|otp|private|signing|api_?key|auth_?key|refresh_?token|access_?token|card_?num(?:ber)?|pan|expir(?:y|ation)|account_?num(?:ber)?|routing_?num(?:ber)?|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp_?pass|trustless_?work_?api_?key|supabase_?service_?role_?key|jwt_?secret|metrics_?token|hcaptcha_?secret|smtp)$/i;
+  /^(?:.*(?:password|passwd|secret|token|email|key|card_?num(?:ber)?|routing_?num(?:ber)?|account_?num(?:ber)?)|.*_pass|pass|seed|mnemonic|pin|cvv|cvc|otp|private|signing|pan|expir(?:y|ation)|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp)$/i;
 
 // ── Value-pattern redaction ───────────────────────────────────────────────────
 
