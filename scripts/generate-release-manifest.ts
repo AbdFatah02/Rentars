@@ -239,6 +239,14 @@ for (const abi of abiFiles) {
   }
 }
 
+// Upgradeability is informational (see apps/backend/src/blockchain/contractRegistry.ts
+// and docs/CONTRACT_UPGRADE_STRATEGY.md) and is not read by this script. It is recorded
+// empty rather than guessed, so a reader can tell it was not captured.
+const contractUpgradeability: Record<string, boolean> = {};
+// Compatibility is produced by scripts/check-contract-compatibility.ts, which this script does
+// not run. It is recorded as null, not as a pass, so the manifest never claims a check ran.
+const compatibilityCheck: { status: 'not_run' } = { status: 'not_run' };
+
 // ── Migration checksum / validation results ──────────────────────────────────
 // These are produced by the migration tooling and written to a well-known
 // results file (or supplied via env) so the manifest can link version,
@@ -278,6 +286,28 @@ const healthDecision: 'pass' | 'fail' | 'not_run' =
   healthResults && typeof healthResults.decision === 'string'
     ? (healthResults.decision as 'pass' | 'fail')
     : 'not_run';
+
+// ── Contract upgradeability and compatibility ────────────────────────────────
+// upgradeability: read from apps/contracts/upgrade-policy.json when present
+// (the check-abi-migration-changelog.sh CI script gates on changes to this file).
+const contractUpgradeability = readJsonIfExists('apps/contracts/upgrade-policy.json') ?? null;
+
+// compatibilityCheck: results produced by scripts/check-contract-compatibility.ts,
+// which are written to docs/releases/contract-compatibility.json during CI or
+// can be supplied via COMPATIBILITY_CHECK_JSON env var.
+const contractCompatibilityRaw =
+  readJsonIfExists('docs/releases/contract-compatibility.json') ??
+  (process.env.COMPATIBILITY_CHECK_JSON
+    ? (JSON.parse(process.env.COMPATIBILITY_CHECK_JSON) as Record<string, unknown>)
+    : null);
+const compatibilityCheck = contractCompatibilityRaw
+  ? {
+      status: contractCompatibilityRaw.status ?? 'unknown',
+      checked_at: contractCompatibilityRaw.checked_at ?? null,
+      breaking_changes: contractCompatibilityRaw.breaking_changes ?? [],
+      warnings: contractCompatibilityRaw.warnings ?? [],
+    }
+  : null;
 
 // ── Git metadata ──────────────────────────────────────────────────────────────
 const commit = git('rev-parse HEAD');

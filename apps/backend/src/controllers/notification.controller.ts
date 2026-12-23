@@ -23,6 +23,42 @@ import {
 import { verifyPreferenceToken } from '../services/preferenceToken.js';
 
 /**
+ * Generic error returned for any token failure (missing, malformed, invalid
+ * signature, expired, revoked, wrong scope).  Deliberately identical in all
+ * cases so callers cannot distinguish account existence or token state.
+ */
+const GENERIC_TOKEN_ERROR = 'Invalid or expired token';
+
+/**
+ * Extract the preference token from the query string or request body.
+ * Accepts `token` (query or body) so both GET links and POST form submissions
+ * work without exposing the token in a URL when a body is available.
+ */
+function extractPreferenceToken(req: Request): string {
+  const fromQuery = typeof req.query.token === 'string' ? req.query.token : '';
+  if (fromQuery) return fromQuery;
+  const body = req.body as { token?: unknown } | undefined;
+  return typeof body?.token === 'string' ? body.token : '';
+}
+
+/**
+ * Validate a preference token and return the scoped recipient id, or null.
+ *
+ * The token is only ever accepted for the preference-management scope; any
+ * other scope (or a token that fails signature/expiry/revocation checks) is
+ * rejected.  Never throws and never reveals why validation failed.
+ */
+function resolvePreferenceToken(token: string): string | null {
+  if (!token) return null;
+  try {
+    const userId = verifyPreferenceToken(token);
+    return typeof userId === 'string' && userId.length > 0 ? userId : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Validate that a deep_link path is safe to return to the client.
  *
  * Rules:
@@ -50,6 +86,92 @@ function validateDeepLink(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
+/**
+ * Parse and validate the optional `category` query parameter.
+ *
+ * Returns `{ ok: true, category }` where category is null when the param is
+ * absent, or `{ ok: false }` when a value was supplied but is not a valid
+ * NotificationCategory.  Invalid filters are rejected explicitly so clients
+ * get an informative error instead of silently receiving unfiltered data.
+ */
+function parseCategoryFilter(
+  raw: unknown,
+): { ok: true; category: NotificationCategory | null } | { ok: false } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, category: null };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false };
+  }
+  const value = raw.trim().toLowerCase();
+  if (value === '' || value === 'all') {
+    return { ok: true, category: null };
+  }
+  if (!VALID_NOTIFICATION_CATEGORIES.includes(value as NotificationCategory)) {
+    return { ok: false };
+  }
+  return { ok: true, category: value as NotificationCategory };
+}
+
+/**
+ * Parse and validate the optional `unread` query parameter.
+ *
+ * Accepts "true"/"false" (and "1"/"0").  Any other value is rejected so a
+ * typo cannot silently widen the result set.
+ */
+function parseUnreadFilter(raw: unknown): { ok: true; unreadOnly: boolean } | { ok: false } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, unreadOnly: false };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false };
+  }
+  const value = raw.trim().toLowerCase();
+  if (value === 'true' || value === '1') return { ok: true, unreadOnly: true };
+  if (value === 'false' || value === '0') return { ok: true, unreadOnly: false };
+  return { ok: false };
+}
+
+/**
+ * Parse and validate pagination query parameters for the offset-based list.
+ *
+ * Falls back to the middleware-provided `parsedPagination` when present, and
+ * otherwise reads `page`/`pageSize` (or `limit`) from the query string.
+ * Page numbers below 1 and page sizes outside 1–100 are rejected.
+ */
+function parsePagination(
+  req: AuthRequest,
+): { ok: true; page: number; pageSize: number } | { ok: false; error: string } {
+  const parsed = (req as AuthRequest & { parsedPagination?: { page: number; pageSize: number } })
+    .parsedPagination;
+  if (parsed && Number.isFinite(parsed.page) && Number.isFinite(parsed.pageSize)) {
+    if (parsed.page < 1) return { ok: false, error: 'page must be >= 1' };
+    if (parsed.pageSize < 1 || parsed.pageSize > 100) {
+      return { ok: false, error: 'pageSize must be between 1 and 100' };
+    }
+    return { ok: true, page: parsed.page, pageSize: parsed.pageSize };
+  }
+
+  const pageRaw = typeof req.query.page === 'string' ? req.query.page : undefined;
+  const sizeRaw =
+    typeof req.query.pageSize === 'string'
+      ? req.query.pageSize
+      : typeof req.query.limit === 'string'
+        ? req.query.limit
+        : undefined;
+
+  const page = pageRaw === undefined ? 1 : parseInt(pageRaw, 10);
+  const pageSize = sizeRaw === undefined ? 20 : parseInt(sizeRaw, 10);
+
+  if (!Number.isFinite(page) || page < 1) {
+    return { ok: false, error: 'page must be a positive integer' };
+  }
+  if (!Number.isFinite(pageSize) || pageSize < 1 || pageSize > 100) {
+    return { ok: false, error: 'pageSize must be between 1 and 100' };
+  }
+  return { ok: true, page, pageSize };
+}
+
 export async function listNotifications(req: AuthRequest, res: Response): Promise<void> {
   const userId = req.userId;
   if (!userId) {
@@ -57,30 +179,54 @@ export async function listNotifications(req: AuthRequest, res: Response): Promis
     return;
   }
 
-  const pagination = (req as AuthRequest & { parsedPagination?: { page: number; pageSize: number } }).parsedPagination;
+  const pagination = parsePagination(req);
+  if (!pagination.ok) {
+    res.status(400).json({ error: pagination.error });
+    return;
+  }
 
-  // Optional category filter from query string.
-  const categoryParam = typeof req.query.category === 'string' ? req.query.category : null;
-  const category: NotificationCategory | null =
-    categoryParam && VALID_NOTIFICATION_CATEGORIES.includes(categoryParam as NotificationCategory)
-      ? (categoryParam as NotificationCategory)
-      : null;
+  const categoryFilter = parseCategoryFilter(req.query.category);
+  if (!categoryFilter.ok) {
+    res.status(400).json({
+      error: 'Invalid category filter',
+      validCategories: VALID_NOTIFICATION_CATEGORIES,
+    });
+    return;
+  }
 
-  // Optional unread-only filter: ?unread=true
-  const unreadOnly = req.query.unread === 'true';
+  const unreadFilter = parseUnreadFilter(req.query.unread);
+  if (!unreadFilter.ok) {
+    res.status(400).json({ error: 'Invalid unread filter; expected "true" or "false"' });
+    return;
+  }
 
   const result = await getNotifications(
     userId,
-    pagination?.page ?? 1,
-    pagination?.pageSize ?? 20,
-    category,
-    unreadOnly,
+    pagination.page,
+    pagination.pageSize,
+    categoryFilter.category,
+    unreadFilter.unreadOnly,
   );
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;
   }
-  res.json(result.data);
+
+  // Attach a server-authoritative unread count so the bell badge and the
+  // dashboard page always agree with the database after any mutation.
+  const unreadResult = await getUnreadCount(userId);
+  const unread = unreadResult.success ? unreadResult.data : null;
+
+  const data = result.data as Record<string, unknown>;
+  const items = Array.isArray(data.notifications) ? data.notifications : [];
+  res.json({
+    ...data,
+    unread,
+    empty: items.length === 0,
+    ...(items.length === 0 && {
+      message: 'No notifications match the current filters.',
+    }),
+  });
 }
 
 /**
@@ -100,25 +246,53 @@ export async function listNotificationsCursorHandler(req: AuthRequest, res: Resp
   }
 
   const cursor = typeof req.query.cursor === 'string' ? req.query.cursor : null;
-  const limitParam = typeof req.query.limit === 'string' ? parseInt(req.query.limit, 10) : 20;
-  const limit = Number.isFinite(limitParam) ? limitParam : 20;
+  const limitRaw = typeof req.query.limit === 'string' ? req.query.limit : undefined;
+  const limit = limitRaw === undefined ? 20 : parseInt(limitRaw, 10);
+  if (!Number.isFinite(limit) || limit < 1 || limit > 100) {
+    res.status(400).json({ error: 'limit must be between 1 and 100' });
+    return;
+  }
 
-  // Optional category filter.
-  const categoryParam = typeof req.query.category === 'string' ? req.query.category : null;
-  const category: NotificationCategory | null =
-    categoryParam && VALID_NOTIFICATION_CATEGORIES.includes(categoryParam as NotificationCategory)
-      ? (categoryParam as NotificationCategory)
-      : null;
+  const categoryFilter = parseCategoryFilter(req.query.category);
+  if (!categoryFilter.ok) {
+    res.status(400).json({
+      error: 'Invalid category filter',
+      validCategories: VALID_NOTIFICATION_CATEGORIES,
+    });
+    return;
+  }
 
-  // Optional unread-only filter: ?unread=true
-  const unreadOnly = req.query.unread === 'true';
+  const unreadFilter = parseUnreadFilter(req.query.unread);
+  if (!unreadFilter.ok) {
+    res.status(400).json({ error: 'Invalid unread filter; expected "true" or "false"' });
+    return;
+  }
 
-  const result = await getNotificationsCursor(userId, cursor, limit, category, unreadOnly);
+  const result = await getNotificationsCursor(
+    userId,
+    cursor,
+    limit,
+    categoryFilter.category,
+    unreadFilter.unreadOnly,
+  );
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;
   }
-  res.json(result.data);
+
+  const unreadResult = await getUnreadCount(userId);
+  const unread = unreadResult.success ? unreadResult.data : null;
+
+  const data = result.data as Record<string, unknown>;
+  const items = Array.isArray(data.notifications) ? data.notifications : [];
+  res.json({
+    ...data,
+    unread,
+    empty: items.length === 0,
+    ...(items.length === 0 && {
+      message: 'No notifications match the current filters.',
+    }),
+  });
 }
 
 /**
@@ -137,7 +311,23 @@ export async function unreadCountHandler(req: AuthRequest, res: Response): Promi
     res.status(400).json({ error: result.error });
     return;
   }
-  res.json({ unread: result.data });
+
+  // Unread counts are derived from the durable message read state so that
+  // dashboard and notification surfaces converge after retries/refreshes.
+  // `unread` is the notification count; `message_unread` is the durable
+  // message count (when available). Duplicate realtime events never
+  // increment these values because they are computed, not accumulated.
+  const data = result.data as unknown;
+  const unread = typeof data === 'number' ? data : (data as { unread?: number })?.unread ?? 0;
+  const messageUnread =
+    typeof data === 'object' && data !== null
+      ? (data as { message_unread?: number }).message_unread
+      : undefined;
+
+  res.json({
+    unread,
+    ...(messageUnread !== undefined ? { message_unread: messageUnread } : {}),
+  });
 }
 
 /**
@@ -152,18 +342,41 @@ export async function bulkReadNotifications(req: AuthRequest, res: Response): Pr
     return;
   }
 
-  const { notificationIds } = req.body as { notificationIds: string[] };
+  const { notificationIds } = (req.body ?? {}) as { notificationIds?: unknown };
   if (!Array.isArray(notificationIds) || notificationIds.length === 0) {
     res.status(400).json({ error: 'notificationIds must be a non-empty array' });
     return;
   }
+  if (notificationIds.length > 500) {
+    res.status(400).json({ error: 'notificationIds may contain at most 500 entries' });
+    return;
+  }
+  if (!notificationIds.every((id) => typeof id === 'string' && id.trim().length > 0)) {
+    res.status(400).json({ error: 'notificationIds must contain only non-empty string IDs' });
+    return;
+  }
 
-  const result = await bulkMarkAsRead(userId, notificationIds);
+  // De-duplicate so repeated IDs in one request are idempotent.
+  const uniqueIds = Array.from(new Set(notificationIds as string[]));
+
+  // The service scopes every update by user_id, so IDs belonging to another
+  // user are silently ignored rather than mutated.
+  const result = await bulkMarkAsRead(userId, uniqueIds);
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;
   }
-  res.json(result.data);
+
+  // Return the server-authoritative unread count after the update.
+  const unreadResult = await getUnreadCount(userId);
+  const unread = unreadResult.success ? unreadResult.data : null;
+
+  const data = result.data as Record<string, unknown>;
+  res.json({
+    ...data,
+    requested: uniqueIds.length,
+    unread,
+  });
 }
 
 /**
@@ -308,6 +521,8 @@ export async function readNotification(req: AuthRequest, res: Response): Promise
     return;
   }
 
+  // markAsRead is idempotent: marking an already-read notification (or one
+  // owned by another user, which the service treats as not found) is a no-op.
   const result = await markAsRead(req.params.id, userId);
   if (!result.success) {
     res.status(400).json({ error: result.error });
@@ -323,6 +538,9 @@ export async function readAllNotifications(req: AuthRequest, res: Response): Pro
     return;
   }
 
+  // Scoped to the authenticated user by the service.  High-priority
+  // payment/dispute notifications are retained per the retention policy;
+  // marking them read never deletes the underlying record.
   const result = await markAllAsRead(userId);
   if (!result.success) {
     res.status(400).json({ error: result.error });
@@ -353,12 +571,23 @@ export async function clearAllNotifications(req: AuthRequest, res: Response): Pr
     return;
   }
 
+  // The service enforces the retention policy: high-priority payment and
+  // dispute notifications are preserved and never bulk-erased, so the
+  // returned count reflects only records that were actually removed.
   const result = await deleteAllNotifications(userId);
   if (!result.success) {
     res.status(400).json({ error: result.error });
     return;
   }
-  res.json({ deleted: result.data });
+
+  const unreadResult = await getUnreadCount(userId);
+  const unread = unreadResult.success ? unreadResult.data : null;
+
+  res.json({
+    deleted: result.data,
+    unread,
+    retained: 'High-priority payment and dispute notifications are preserved per retention policy.',
+  });
 }
 
 export async function getNotificationPreferences(req: AuthRequest, res: Response): Promise<void> {
@@ -452,50 +681,58 @@ export async function unregisterPushSubscription(req: AuthRequest, res: Response
 /**
  * GET /api/v1/notifications/manage-preferences?token=<signed-token>
  *
- * Resolves the token and returns the current preferences for the encoded user.
- * Intended for use by the public /preferences/manage frontend page.
+ * Read-only.  Validates the token and returns the current preferences for the
+ * encoded recipient so the public /preferences/manage page can render them.
+ *
+ * This handler NEVER mutates state.  Email clients and link scanners that
+ * prefetch GET links therefore cannot accidentally unsubscribe a recipient.
+ * Destructive changes require an explicit POST/PATCH with confirmation.
+ *
+ * The response is limited to notification preferences — the token grants no
+ * access to profile, booking, or payment data.
  */
 export async function getPreferencesByToken(req: Request, res: Response): Promise<void> {
-  const token = typeof req.query.token === 'string' ? req.query.token : '';
-  if (!token) {
-    res.status(400).json({ error: 'Missing token' });
-    return;
-  }
-
-  const userId = verifyPreferenceToken(token);
+  const token = extractPreferenceToken(req);
+  const userId = resolvePreferenceToken(token);
   if (!userId) {
-    res.status(401).json({ error: 'Invalid or expired token' });
+    // Generic 401 for missing, malformed, invalid, expired, or revoked tokens.
+    res.status(401).json({ error: GENERIC_TOKEN_ERROR });
     return;
   }
 
   const result = await getPreferences(userId);
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    res.status(400).json({ error: 'Unable to load preferences' });
     return;
   }
-  res.json(result.data);
+
+  res.json({
+    ...result.data,
+    // Signals to the UI that any change requires an explicit confirmation step.
+    requires_confirmation: true,
+  });
 }
 
 /**
- * PATCH /api/v1/notifications/manage-preferences?token=<signed-token>
+ * POST/PATCH /api/v1/notifications/manage-preferences?token=<signed-token>
  *
- * Updates notification preferences using the token-encoded user — no auth
+ * Updates notification preferences using the token-encoded recipient — no auth
  * header required.  Accepts the same body shape as the authenticated PATCH
  * /preferences endpoint.
  *
- * A special `unsubscribe_all=true` shorthand disables all optional
- * email notifications in a single call (honour the unsubscribe link).
+ * Safety:
+ *  - Only preference fields are honoured; any other payload keys are ignored.
+ *  - A destructive change (e.g. `unsubscribe_all=true`) requires an explicit
+ *    `confirm=true` flag so a prefetched or replayed request cannot silently
+ *    unsubscribe the recipient.
+ *  - Invalid/expired/revoked tokens return a generic error that does not
+ *    reveal whether the account exists.
  */
 export async function updatePreferencesByToken(req: Request, res: Response): Promise<void> {
-  const token = typeof req.query.token === 'string' ? req.query.token : '';
-  if (!token) {
-    res.status(400).json({ error: 'Missing token' });
-    return;
-  }
-
-  const userId = verifyPreferenceToken(token);
+  const token = extractPreferenceToken(req);
+  const userId = resolvePreferenceToken(token);
   if (!userId) {
-    res.status(401).json({ error: 'Invalid or expired token' });
+    res.status(401).json({ error: GENERIC_TOKEN_ERROR });
     return;
   }
 
@@ -504,32 +741,53 @@ export async function updatePreferencesByToken(req: Request, res: Response): Pro
     push_notifications,
     notification_types,
     unsubscribe_all,
-  } = req.body as {
+    confirm,
+  } = (req.body ?? {}) as {
     email_notifications?: boolean;
     push_notifications?: boolean;
     notification_types?: Record<string, boolean>;
     unsubscribe_all?: boolean;
+    confirm?: boolean;
   };
 
-  // Honour the one-click unsubscribe shorthand
+  // Destructive shorthand: require an explicit confirmation flag.
   if (unsubscribe_all) {
+    if (confirm !== true) {
+      res.status(409).json({
+        error: 'Confirmation required',
+        requires_confirmation: true,
+      });
+      return;
+    }
     const result = await updatePreferences(userId, { email_notifications: false });
     if (!result.success) {
-      res.status(400).json({ error: result.error });
+      res.status(400).json({ error: 'Unable to update preferences' });
       return;
     }
     res.json(result.data);
     return;
   }
 
-  const result = await updatePreferences(userId, {
-    ...(email_notifications !== undefined && { email_notifications }),
-    ...(push_notifications !== undefined && { push_notifications }),
-    ...(notification_types !== undefined && { notification_types }),
-  });
+  // Only whitelisted preference fields are forwarded to the service.
+  const updates: {
+    email_notifications?: boolean;
+    push_notifications?: boolean;
+    notification_types?: Record<string, boolean>;
+  } = {};
+  if (typeof email_notifications === 'boolean') updates.email_notifications = email_notifications;
+  if (typeof push_notifications === 'boolean') updates.push_notifications = push_notifications;
+  if (notification_types !== undefined && typeof notification_types === 'object' && notification_types !== null) {
+    updates.notification_types = notification_types;
+  }
 
+  if (Object.keys(updates).length === 0) {
+    res.status(400).json({ error: 'No preference changes provided' });
+    return;
+  }
+
+  const result = await updatePreferences(userId, updates);
   if (!result.success) {
-    res.status(400).json({ error: result.error });
+    res.status(400).json({ error: 'Unable to update preferences' });
     return;
   }
   res.json(result.data);

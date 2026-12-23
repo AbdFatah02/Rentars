@@ -64,6 +64,49 @@ export interface ModerationPolicySnapshot {
     notifyReporter: boolean;
     severity: ModerationSeverity;
   }>;
+  /**
+   * Booking-message specific policy.  Messaging between rental participants
+   * is a distinct surface from public reviews: conversations are private,
+   * so evidence handling and notification rules are documented separately.
+   */
+  bookingMessages?: BookingMessagePolicy;
+}
+
+/**
+ * Policy governing abuse controls, evidence retention, and notifications for
+ * private booking messages.
+ */
+export interface BookingMessagePolicy {
+  /** Human-readable description of prohibited content in booking messages. */
+  prohibitedContentSummary: string;
+  /** Machine-readable list of prohibited content categories. */
+  prohibitedContentCategories: string[];
+  /**
+   * How long reported message evidence (the reported message plus a bounded
+   * surrounding context window) is retained, in days, before it is purged.
+   */
+  evidenceRetentionDays: number;
+  /**
+   * Maximum number of surrounding messages captured as evidence context on
+   * either side of the reported message.
+   */
+  evidenceContextWindow: number;
+  /** Whether the reporter receives an acknowledgement/outcome notification. */
+  notifyReporter: boolean;
+  /** Whether the reported user (message author) is notified of the report. */
+  notifyAuthor: boolean;
+  /**
+   * Whether the reported user is notified before a moderation decision is
+   * made.  Defaults to false so reporters are not exposed and evidence is not
+   * tampered with; authors are notified only when an action is taken.
+   */
+  notifyAuthorBeforeDecision: boolean;
+  /** Whether the reporter's identity is withheld from the reported user. */
+  reporterIdentityConfidential: boolean;
+  /** Whether reported evidence is accessible only to authorized reviewers. */
+  reviewerAccessRestricted: boolean;
+  /** Whether report actions and reviewer evidence access are audit logged. */
+  auditAccess: boolean;
 }
 
 // ─── In-memory cache of the active policy ─────────────────────────────────────
@@ -141,6 +184,7 @@ export async function getCurrentModerationPolicy(): Promise<ServiceResponse<Mode
       notifyReporter: m.notify_reporter,
       severity: m.severity,
     })),
+    bookingMessages: getBookingMessagePolicy(),
   };
 
   // Update the cache.
@@ -275,9 +319,70 @@ export async function getPolicyVersion(
       notifyReporter: m.notify_reporter,
       severity: m.severity,
     })),
+    bookingMessages: getBookingMessagePolicy(),
   };
 
   return { success: true, data: snapshot };
+}
+
+/**
+ * Get the booking-message moderation policy (prohibited content, evidence
+ * retention, and notification behavior).
+ *
+ * This is a static, documented policy shared by the API, UI, and moderator
+ * tooling.  It is intentionally conservative: reported evidence is retained
+ * only for a bounded window, reviewer access is restricted and audited, and
+ * the reported user is not notified until a moderation decision is made.
+ */
+export function getBookingMessagePolicy(): BookingMessagePolicy {
+  return {
+    prohibitedContentSummary:
+      'Booking messages must not be used for spam or unsolicited promotion, harassment, threats, ' +
+      'discrimination, sharing another person\'s private information, or soliciting or facilitating ' +
+      'off-platform payments outside the platform\'s approved payment flow. Unsafe or fraudulent ' +
+      'requests, and attempts to circumvent platform safety or payment controls, are prohibited.',
+    prohibitedContentCategories: [
+      'spam',
+      'harassment',
+      'discrimination',
+      'fraud',
+      'privacy',
+      'off_platform_payment',
+      'unsafe_request',
+      'other',
+    ],
+    evidenceRetentionDays: 180,
+    evidenceContextWindow: 5,
+    notifyReporter: true,
+    notifyAuthor: true,
+    notifyAuthorBeforeDecision: false,
+    reporterIdentityConfidential: true,
+    reviewerAccessRestricted: true,
+    auditAccess: true,
+  };
+}
+
+/**
+ * Get the number of days reported booking-message evidence is retained.
+ */
+export function getMessageEvidenceRetentionDays(): number {
+  return getBookingMessagePolicy().evidenceRetentionDays;
+}
+
+/**
+ * Get the notification behavior for booking-message reports.
+ */
+export function getMessageReportNotificationPolicy(): Pick<
+  BookingMessagePolicy,
+  'notifyReporter' | 'notifyAuthor' | 'notifyAuthorBeforeDecision' | 'reporterIdentityConfidential'
+> {
+  const policy = getBookingMessagePolicy();
+  return {
+    notifyReporter: policy.notifyReporter,
+    notifyAuthor: policy.notifyAuthor,
+    notifyAuthorBeforeDecision: policy.notifyAuthorBeforeDecision,
+    reporterIdentityConfidential: policy.reporterIdentityConfidential,
+  };
 }
 
 /**
@@ -388,5 +493,6 @@ function getFallbackPolicySnapshot(): ModerationPolicySnapshot {
       notifyReporter: m.notify_reporter,
       severity: m.severity,
     })),
+    bookingMessages: getBookingMessagePolicy(),
   };
 }

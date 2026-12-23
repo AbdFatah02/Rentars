@@ -38,7 +38,6 @@ export const QUOTE_TTL_MS = 15 * 60 * 1000;
 export const PRICING_VERSION = 'pv2';
 /** Largest amount, in minor units, a single quote may total (guards against overflow). */
 export const MAX_QUOTE_MINOR_UNITS = 1_000_000_000_000; // 10^12 minor units
-=======
 
 export interface SeasonalPricing {
   id: string;
@@ -93,6 +92,18 @@ export interface PriceQuote {
   rate_source?: string | null;
   /** ISO timestamp of when the conversion rate was captured. */
   rate_timestamp?: string | null;
+  /**
+   * True when the conversion rate is older than the approved freshness threshold.
+   * A stale rate may be shown as an indicative price but can never back a locked quote.
+   */
+  rate_stale?: boolean;
+  /** Age of the conversion rate in milliseconds at quote time, when known. */
+  rate_age_ms?: number | null;
+  /**
+   * True when the converted amount is display-only and must be labelled indicative
+   * (e.g. a stale or fallback rate). Payment-critical quotes never set this.
+   */
+  indicative?: boolean;
   /** Original amount in the requested (display) currency, before conversion. */
   original_currency?: string;
   original_amount?: number;
@@ -769,9 +780,13 @@ export async function getPropertyQuote(
       total_minor_units: totalMinor,
       // No conversion is applied here: the quote is denominated directly in the
       // requested currency. Rate metadata is present so support and the UI can
-      // disclose the (absent) conversion and its age.
+      // disclose the (absent) conversion and its age. A quote with no conversion
+      // is never stale and is never indicative.
       rate_source: null,
       rate_timestamp: null,
+      rate_stale: false,
+      rate_age_ms: null,
+      indicative: false,
       original_currency: quoteCurrency,
       original_amount: total,
       version: quoteVersion,
@@ -803,6 +818,9 @@ export function pricingSnapshotFromQuote(quote: PriceQuote): Record<string, unkn
     total_minor_units: quote.total_minor_units ?? null,
     rate_source: quote.rate_source ?? null,
     rate_timestamp: quote.rate_timestamp ?? null,
+    rate_stale: quote.rate_stale ?? false,
+    rate_age_ms: quote.rate_age_ms ?? null,
+    indicative: quote.indicative ?? false,
     original_currency: quote.original_currency ?? quote.currency ?? DEFAULT_CURRENCY,
     original_amount: quote.original_amount ?? quote.total,
     base_nightly_rate: quote.base_nightly_rate,
@@ -863,6 +881,22 @@ export async function assertQuotedTotal(
   }
 
   const quote = quoted.data;
+
+  // Payment-critical quotes must never be backed by a stale, indicative or
+  // fabricated conversion rate. Reject rather than silently charging a bad price.
+  if (quote.rate_stale || quote.indicative) {
+    return {
+      success: false,
+      error: 'The exchange rate for this quote is not fresh enough to lock a price; request a new quote',
+      conflict: true,
+      code: 'RATE_STALE',
+      details: {
+        rate_source: quote.rate_source ?? null,
+        rate_timestamp: quote.rate_timestamp ?? null,
+        rate_age_ms: quote.rate_age_ms ?? null,
+      },
+    };
+  }
 
   if (!quote.available) {
     return {

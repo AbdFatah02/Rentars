@@ -2,8 +2,9 @@
 
 import NotificationPreferences from '@/components/shared/NotificationPreferences';
 import { type AppNotification, useNotifications } from '@/hooks/useNotifications';
-import { Bell, CheckCheck, RefreshCw, Settings, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { Bell, CheckCheck, ChevronLeft, ChevronRight, RefreshCw, Settings, Trash2 } from 'lucide-react';
+import Link from 'next/link';
+import { useEffect, useMemo, useState } from 'react';
 
 const TYPE_LABELS: Record<string, string> = {
   booking_created: 'New Booking',
@@ -19,7 +20,27 @@ const TYPE_LABELS: Record<string, string> = {
   system_alert: 'System Alert',
 };
 
-type FilterType = 'all' | 'unread';
+type FilterType = 'all' | 'unread' | 'booking' | 'payment' | 'dispute' | 'review' | 'system';
+
+const FILTERS: { value: FilterType; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'unread', label: 'Unread' },
+  { value: 'booking', label: 'Booking' },
+  { value: 'payment', label: 'Payment' },
+  { value: 'dispute', label: 'Dispute' },
+  { value: 'review', label: 'Review' },
+  { value: 'system', label: 'System' },
+];
+
+const CATEGORY_TYPES: Record<Exclude<FilterType, 'all' | 'unread'>, string[]> = {
+  booking: ['booking_created', 'booking_confirmed', 'booking_cancelled', 'booking_reminder'],
+  payment: ['payment_received'],
+  dispute: ['dispute_initiated'],
+  review: ['review_requested', 'review_submitted', 'host_response'],
+  system: ['new_property', 'system_alert'],
+};
+
+const PAGE_SIZE = 10;
 
 export default function NotificationsPage() {
   const {
@@ -33,9 +54,66 @@ export default function NotificationsPage() {
     refetch,
   } = useNotifications();
   const [filter, setFilter] = useState<FilterType>('all');
+  const [page, setPage] = useState(1);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showSettings, setShowSettings] = useState(false);
 
-  const displayed = filter === 'unread' ? notifications.filter((n) => !n.read) : notifications;
+  useEffect(() => {
+    setPage(1);
+    setSelectedIds(new Set());
+  }, [filter]);
+
+  const filtered = useMemo(() => {
+    if (filter === 'all') return notifications;
+    if (filter === 'unread') return notifications.filter((n) => !n.read);
+    const types = CATEGORY_TYPES[filter];
+    return notifications.filter((n) => types.includes(n.type));
+  }, [notifications, filter]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const displayed = filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+
+  const selectableIds = useMemo(
+    () => displayed.filter((n) => !n.read).map((n) => n.id),
+    [displayed],
+  );
+  const allSelectableSelected =
+    selectableIds.length > 0 && selectableIds.every((id) => selectedIds.has(id));
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allSelectableSelected) {
+        selectableIds.forEach((id) => next.delete(id));
+      } else {
+        selectableIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const bulkMarkRead = async () => {
+    const ids = Array.from(selectedIds);
+    await Promise.all(ids.map((id) => markRead(id)));
+    setSelectedIds(new Set());
+  };
+
+  const bulkRemove = async () => {
+    const ids = Array.from(selectedIds);
+    await Promise.all(ids.map((id) => removeNotification(id)));
+    setSelectedIds(new Set());
+  };
+
   const hasError = Boolean(error) && !isLoading;
   const showEmpty = !isLoading && !hasError && displayed.length === 0;
 
@@ -74,20 +152,22 @@ export default function NotificationsPage() {
         </div>
       )}
 
-      <div className="flex items-center justify-between mb-4">
-        <div className="flex gap-2">
-          {(['all', 'unread'] as FilterType[]).map((f) => (
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex flex-wrap gap-2" role="tablist" aria-label="Notification filters">
+          {FILTERS.map((f) => (
             <button
-              key={f}
+              key={f.value}
               type="button"
-              onClick={() => setFilter(f)}
+              role="tab"
+              aria-selected={filter === f.value}
+              onClick={() => setFilter(f.value)}
               className={`px-4 py-1.5 rounded-full text-sm font-medium transition ${
-                filter === f
+                filter === f.value
                   ? 'bg-blue-600 text-white'
                   : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700'
               }`}
             >
-              {f.charAt(0).toUpperCase() + f.slice(1)}
+              {f.label}
             </button>
           ))}
         </div>
@@ -103,6 +183,32 @@ export default function NotificationsPage() {
           </button>
         )}
       </div>
+
+      {selectedIds.size > 0 && (
+        <div className="flex items-center justify-between gap-3 mb-4 px-4 py-2 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700">
+          <span className="text-sm text-gray-600 dark:text-gray-300">
+            {selectedIds.size} selected
+          </span>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={bulkMarkRead}
+              className="flex items-center gap-1.5 text-sm text-blue-600 dark:text-blue-400 hover:underline"
+            >
+              <CheckCheck size={16} />
+              Mark selected read
+            </button>
+            <button
+              type="button"
+              onClick={bulkRemove}
+              className="flex items-center gap-1.5 text-sm text-red-600 dark:text-red-400 hover:underline"
+            >
+              <Trash2 size={16} />
+              Remove selected
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="space-y-2" aria-live="polite" aria-busy={isLoading}>
         <p className="sr-only">
@@ -169,16 +275,58 @@ export default function NotificationsPage() {
           </div>
         )}
 
+        {!isLoading && !hasError && displayed.length > 0 && (
+          <div className="flex items-center gap-2 pb-2">
+            <input
+              type="checkbox"
+              checked={allSelectableSelected}
+              onChange={toggleSelectAll}
+              disabled={selectableIds.length === 0}
+              aria-label="Select all unread notifications on this page"
+              className="h-4 w-4 rounded border-gray-300 text-blue-600"
+            />
+            <span className="text-xs text-gray-500 dark:text-gray-400">Select all unread</span>
+          </div>
+        )}
+
         {!isLoading &&
           !hasError &&
           displayed.map((n) => (
             <NotificationItem
               key={n.id}
               notification={n}
+              selected={selectedIds.has(n.id)}
+              onToggleSelect={toggleSelect}
               onRead={markRead}
               onRemove={removeNotification}
             />
           ))}
+
+        {!isLoading && !hasError && filtered.length > PAGE_SIZE && (
+          <div className="flex items-center justify-between pt-4">
+            <button
+              type="button"
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={currentPage <= 1}
+              className="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300 disabled:opacity-40"
+            >
+              <ChevronLeft size={16} />
+              Previous
+            </button>
+            <span className="text-sm text-gray-500 dark:text-gray-400">
+              Page {currentPage} of {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={currentPage >= totalPages}
+              className="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300 disabled:opacity-40"
+            >
+              Next
+              <ChevronRight size={16} />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -186,11 +334,19 @@ export default function NotificationsPage() {
 
 interface NotificationItemProps {
   notification: AppNotification;
+  selected: boolean;
+  onToggleSelect: (id: string) => void;
   onRead: (id: string) => void;
   onRemove: (id: string) => void;
 }
 
-function NotificationItem({ notification: n, onRead, onRemove }: NotificationItemProps) {
+function NotificationItem({
+  notification: n,
+  selected,
+  onToggleSelect,
+  onRead,
+  onRemove,
+}: NotificationItemProps) {
   return (
     <div
       className={`flex items-start gap-3 p-4 rounded-xl border transition ${
@@ -199,6 +355,14 @@ function NotificationItem({ notification: n, onRead, onRemove }: NotificationIte
           : 'bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700'
       }`}
     >
+      <input
+        type="checkbox"
+        checked={selected}
+        onChange={() => onToggleSelect(n.id)}
+        disabled={n.read}
+        aria-label={`Select notification ${TYPE_LABELS[n.type] ?? n.type}`}
+        className="mt-1 h-4 w-4 shrink-0 rounded border-gray-300 text-blue-600 disabled:opacity-40"
+      />
       {!n.read && (
         <span className="mt-1.5 shrink-0 w-2 h-2 rounded-full bg-blue-500" aria-hidden="true" />
       )}

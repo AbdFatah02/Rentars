@@ -1,6 +1,13 @@
 import { supabase } from '@/config/supabase.js';
 import { normalizeSearchQuery, redactAnalyticsFilters } from '@/utils/searchMetrics.js';
 import type { ServiceResponse } from './index.js';
+import {
+  getMinCohortSize,
+  normalizeQueryBucket,
+  suppressSmallCohorts,
+  validateAnalyticsWindow,
+  validateFilters,
+} from './analytics/privacy.js';
 
 export interface SearchAnalytic {
   id?: string;
@@ -26,6 +33,15 @@ export interface TopQuery {
 export interface DailyVolume {
   date: string;
   count: number;
+}
+
+export interface AggregatedTrendingSearch {
+  query_bucket: string;
+  frequency: number;
+}
+
+export interface AnalyticsQueryOptions {
+  filters?: Record<string, unknown>;
 }
 
 /**
@@ -84,19 +100,39 @@ export async function getSearchSuggestions(
 }
 
 /**
+ * Merges rows that normalize to the same bucket, then drops buckets below the
+ * minimum cohort. Raw query text never leaves this function: every label is
+ * the normalized bucket, with personal data redacted.
+ */
+function toSuppressedQueryBuckets(rows: readonly TopQuery[], limit: number): TopQuery[] {
+  const merged = new Map<string, TopQuery>();
+  for (const row of rows) {
+    const bucket = normalizeQueryBucket(row.query) ?? '[redacted]';
+    const existing = merged.get(bucket);
+    if (existing) {
+      existing.frequency += Number(row.frequency) || 0;
+    } else {
+      merged.set(bucket, { query: bucket, frequency: Number(row.frequency) || 0, avg_results: row.avg_results });
+    }
+  }
+  const { items } = suppressSmallCohorts([...merged.values()], (q) => q.frequency, getMinCohortSize());
+  return items.sort((a, b) => b.frequency - a.frequency).slice(0, limit);
+}
+
+/**
  * Top queries by frequency over a date range. Index-backed via idx_search_analytics_created_at.
- * Returns normalized query buckets only; cohorts below MIN_AGGREGATION_THRESHOLD are suppressed.
+ * Returns normalized query buckets only; cohorts below the minimum size are suppressed.
  */
 export async function getTopQueries(
   startDate: string,
   endDate: string,
   limit = 20,
   options: AnalyticsQueryOptions = {},
-): Promise<ServiceResponse<AggregatedResult<AggregatedTopQuery>>> {
-  const windowError = validateTimeWindow(startDate, endDate);
-  if (windowError) return { success: false, error: windowError };
+): Promise<ServiceResponse<TopQuery[]>> {
+  const windowError = validateAnalyticsWindow(startDate, endDate);
+  if (windowError) return { success: false, error: windowError, statusCode: 400 };
   const filterError = validateFilters(options.filters);
-  if (filterError) return { success: false, error: filterError };
+  if (filterError) return { success: false, error: filterError, statusCode: 400 };
 
   const { data, error } = await supabase.rpc('get_top_queries', {
     p_start_date: startDate,
@@ -105,28 +141,23 @@ export async function getTopQueries(
   });
 
   if (error) return { success: false, error: error.message };
-  return { success: true, data: sanitizeTopQueries((data ?? []) as TopQuery[]) };
-}
-
-/** Never expose a raw (potentially personal) query through admin reporting. */
-function sanitizeTopQueries(rows: TopQuery[]): TopQuery[] {
-  return rows.map((row) => ({ ...row, query: normalizeSearchQuery(row.query) || '[redacted]' }));
+  return { success: true, data: toSuppressedQueryBuckets((data ?? []) as TopQuery[], limit) };
 }
 
 /**
- * Zero-result queries by frequency over a date range. Index-backed via idx_search_analytics_zero_result.
- * Returns normalized query buckets only; cohorts below MIN_AGGREGATION_THRESHOLD are suppressed.
+ * Most frequent queries that returned no results. Same bucketing and
+ * suppression rules as getTopQueries.
  */
 export async function getZeroResultQueries(
   startDate: string,
   endDate: string,
   limit = 20,
   options: AnalyticsQueryOptions = {},
-): Promise<ServiceResponse<AggregatedResult<AggregatedTopQuery>>> {
-  const windowError = validateTimeWindow(startDate, endDate);
-  if (windowError) return { success: false, error: windowError };
+): Promise<ServiceResponse<TopQuery[]>> {
+  const windowError = validateAnalyticsWindow(startDate, endDate);
+  if (windowError) return { success: false, error: windowError, statusCode: 400 };
   const filterError = validateFilters(options.filters);
-  if (filterError) return { success: false, error: filterError };
+  if (filterError) return { success: false, error: filterError, statusCode: 400 };
 
   const { data, error } = await supabase.rpc('get_zero_result_queries', {
     p_start_date: startDate,
@@ -135,7 +166,7 @@ export async function getZeroResultQueries(
   });
 
   if (error) return { success: false, error: error.message };
-  return { success: true, data: sanitizeTopQueries((data ?? []) as TopQuery[]) };
+  return { success: true, data: toSuppressedQueryBuckets((data ?? []) as TopQuery[], limit) };
 }
 
 /**
@@ -165,18 +196,18 @@ export async function deleteSearchAnalyticsBefore(
 }
 
 /**
- * Daily search volume over a date range. Days with fewer than
- * MIN_AGGREGATION_THRESHOLD events are suppressed.
+ * Daily search volume over a date range. Days with fewer events than the
+ * minimum cohort size are suppressed.
  */
 export async function getDailySearchVolume(
   startDate: string,
   endDate: string,
   options: AnalyticsQueryOptions = {},
-): Promise<ServiceResponse<AggregatedResult<AggregatedDailyVolume>>> {
-  const windowError = validateTimeWindow(startDate, endDate);
-  if (windowError) return { success: false, error: windowError };
+): Promise<ServiceResponse<DailyVolume[]>> {
+  const windowError = validateAnalyticsWindow(startDate, endDate);
+  if (windowError) return { success: false, error: windowError, statusCode: 400 };
   const filterError = validateFilters(options.filters);
-  if (filterError) return { success: false, error: filterError };
+  if (filterError) return { success: false, error: filterError, statusCode: 400 };
 
   const { data, error } = await supabase.rpc('get_daily_search_volume', {
     p_start_date: startDate,
@@ -185,14 +216,12 @@ export async function getDailySearchVolume(
 
   if (error) return { success: false, error: error.message };
 
-  const items: AggregatedDailyVolume[] = ((data ?? []) as DailyVolume[])
-    .filter((row) => row.count >= MIN_AGGREGATION_THRESHOLD)
-    .map((row) => ({ date: row.date, count: row.count }));
-
-  return {
-    success: true,
-    data: { items, meta: buildMeta(startDate, endDate, items.length === 0) },
-  };
+  const { items } = suppressSmallCohorts(
+    (data ?? []) as DailyVolume[],
+    (row) => Number(row.count) || 0,
+    getMinCohortSize(),
+  );
+  return { success: true, data: items.map((row) => ({ date: row.date, count: row.count })) };
 }
 
 /**
@@ -214,27 +243,24 @@ export async function trackSuggestionEvent(
 
 /**
  * Get trending searches for the past 7 days. Returns normalized query buckets
- * only; buckets below MIN_AGGREGATION_THRESHOLD are suppressed.
+ * only; buckets below the minimum cohort size are suppressed.
  */
 export async function getTrendingSearches(
   limit = 10,
   options: AnalyticsQueryOptions = {},
-): Promise<ServiceResponse<AggregatedResult<AggregatedTrendingSearch>>> {
+): Promise<ServiceResponse<AggregatedTrendingSearch[]>> {
   const filterError = validateFilters(options.filters);
-  if (filterError) return { success: false, error: filterError };
+  if (filterError) return { success: false, error: filterError, statusCode: 400 };
 
   const endDate = new Date();
   const startDate = new Date();
   startDate.setDate(startDate.getDate() - 7);
 
-  const startIso = startDate.toISOString();
-  const endIso = endDate.toISOString();
-
   const { data, error } = await supabase
     .from('search_analytics')
     .select('query')
-    .gte('created_at', startIso)
-    .lte('created_at', endIso)
+    .gte('created_at', startDate.toISOString())
+    .lte('created_at', endDate.toISOString())
     .order('created_at', { ascending: false });
 
   if (error) {
@@ -249,18 +275,9 @@ export async function getTrendingSearches(
     counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
   }
 
-  const items: AggregatedTrendingSearch[] = [];
-  for (const [query_bucket, frequency] of counts) {
-    if (frequency < MIN_AGGREGATION_THRESHOLD) continue;
-    items.push({ query_bucket, frequency });
-  }
+  const grouped = [...counts].map(([query_bucket, frequency]) => ({ query_bucket, frequency }));
+  const { items } = suppressSmallCohorts(grouped, (g) => g.frequency, getMinCohortSize());
   items.sort((a, b) => b.frequency - a.frequency);
 
-  return {
-    success: true,
-    data: {
-      items: items.slice(0, limit),
-      meta: buildMeta(startIso, endIso, items.length === 0),
-    },
-  };
+  return { success: true, data: items.slice(0, limit) };
 }

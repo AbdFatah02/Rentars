@@ -26,6 +26,70 @@ import type {
   TransactionConfirmation,
 } from './types.js';
 
+// ─── Errors ──────────────────────────────────────────────────────────────────
+
+/**
+ * Raised when a review commitment cannot be submitted because the underlying
+ * relationship is not eligible (e.g. the booking is not completed, the
+ * reviewer is not a participant, or the property does not match).
+ *
+ * This is a permanent failure: retrying the same request will not succeed.
+ */
+export class ReviewEligibilityError extends Error {
+  readonly code: string;
+
+  constructor(message: string, code = 'REVIEW_INELIGIBLE') {
+    super(message);
+    this.name = 'ReviewEligibilityError';
+    this.code = code;
+  }
+}
+
+/**
+ * Raised when a review commitment for the same eligible relationship has
+ * already been anchored on-chain (or is already known to the client).
+ *
+ * This is a permanent failure: the caller should reconcile with the existing
+ * review instead of resubmitting.
+ */
+export class DuplicateReviewError extends Error {
+  readonly code = 'REVIEW_DUPLICATE';
+  readonly existingCommitment: string | null;
+
+  constructor(message: string, existingCommitment: string | null = null) {
+    super(message);
+    this.name = 'DuplicateReviewError';
+    this.existingCommitment = existingCommitment;
+  }
+}
+
+/**
+ * Raised when a review submission fails permanently on-chain (e.g. the
+ * contract rejects the operation). Transient/pending states are reported via
+ * the returned status instead of throwing.
+ */
+export class ReviewSubmissionError extends Error {
+  readonly code: string;
+  readonly txHash: string | null;
+
+  constructor(message: string, code = 'REVIEW_SUBMISSION_FAILED', txHash: string | null = null) {
+    super(message);
+    this.name = 'ReviewSubmissionError';
+    this.code = code;
+    this.txHash = txHash;
+  }
+}
+
+/**
+ * Optional server-side eligibility check injected into the client. It must
+ * resolve to `true` only when the reviewer is an eligible participant of a
+ * completed booking for the given property and no review has been recorded
+ * for that relationship yet.
+ */
+export type ReviewEligibilityCheck = (
+  params: SubmitReviewCommitmentParams,
+) => Promise<boolean> | boolean;
+
 // ─── ABI metadata (sourced from review_abi.json) ─────────────────────────────
 const ABI_VERSION = '0.1.0';
 const CONTRACT_NAME = 'review-contract';
@@ -56,15 +120,18 @@ export class ReviewClient {
   private readonly contract: Contract;
   private readonly server: rpc.Server;
   private readonly networkPassphrase: string;
+  private readonly eligibilityCheck?: ReviewEligibilityCheck;
 
   constructor(
     contractId: string,
     rpcUrl: string,
     networkPassphrase: string = Networks.TESTNET,
+    options: { eligibilityCheck?: ReviewEligibilityCheck } = {},
   ) {
     this.contract = new Contract(contractId);
     this.server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith('http://') });
     this.networkPassphrase = networkPassphrase;
+    this.eligibilityCheck = options.eligibilityCheck;
   }
 
   // ── Read-only queries ─────────────────────────────────────────────────────
@@ -258,6 +325,8 @@ export class ReviewClient {
   buildSubmitReviewCommitment(
     params: SubmitReviewCommitmentParams,
   ): xdr.Operation {
+    this.assertCommitmentParams(params);
+
     return this.contract.call(
       'submit_review_commitment',
       nativeToScVal(params.reviewer, { type: 'address' }),
@@ -282,6 +351,13 @@ export class ReviewClient {
     params: SubmitReviewCommitmentParams,
     signedEnvelopeXdr: string,
   ): Promise<SubmitReviewCommitmentResult> {
+    this.assertCommitmentParams(params);
+
+    // Guard against forged or duplicate submissions before touching the
+    // network. Eligibility is derived server-side from completed bookings,
+    // never from values supplied by the review request.
+    await this.assertEligible(params);
+
     const envelope = TransactionBuilder.fromXDR(
       signedEnvelopeXdr,
       this.networkPassphrase,
@@ -291,15 +367,22 @@ export class ReviewClient {
     const txHash = sendResponse.hash;
 
     if (sendResponse.status === 'ERROR') {
-      return {
+      throw new ReviewSubmissionError(
+        `Review commitment submission rejected by the network: ${txHash}`,
+        'REVIEW_SUBMISSION_REJECTED',
         txHash,
-        ledger: null,
-        status: 'failed',
-        commitment: params.commitment,
-      };
+      );
     }
 
     const confirmation = await this.waitForConfirmation(txHash);
+
+    if (confirmation.status === 'failed') {
+      throw new ReviewSubmissionError(
+        `Review commitment transaction failed on-chain: ${txHash}`,
+        'REVIEW_SUBMISSION_FAILED',
+        txHash,
+      );
+    }
 
     return {
       txHash,
@@ -307,6 +390,17 @@ export class ReviewClient {
       status: confirmation.status,
       commitment: params.commitment,
     };
+  }
+
+  /**
+   * Reconcile a legacy review that was anchored before eligibility rules were
+   * enforced. Returns the existing on-chain commitment when present so callers
+   * can surface it instead of attempting a duplicate submission.
+   */
+  async reconcileLegacyReview(
+    commitment: string,
+  ): Promise<ReviewCommitment | null> {
+    return this.getReviewByCommitment(commitment);
   }
 
   /**
@@ -350,6 +444,51 @@ export class ReviewClient {
   }
 
   // ── Internal helpers ──────────────────────────────────────────────────────
+
+  /**
+   * Validate the shape of commitment submission parameters before any
+   * network or eligibility work is performed.
+   */
+  private assertCommitmentParams(params: SubmitReviewCommitmentParams): void {
+    if (!params.reviewer) {
+      throw new ReviewEligibilityError('Reviewer address is required', 'REVIEW_INVALID_PARAMS');
+    }
+    if (!params.bookingId) {
+      throw new ReviewEligibilityError('Booking id is required', 'REVIEW_INVALID_PARAMS');
+    }
+    if (!params.propertyId) {
+      throw new ReviewEligibilityError('Property id is required', 'REVIEW_INVALID_PARAMS');
+    }
+    this.parseCommitment(params.commitment);
+    this.parseCommitment(params.nonce);
+  }
+
+  /**
+   * Enforce eligibility and uniqueness before submitting a commitment.
+   *
+   * - Runs the injected server-side eligibility check (participant, terminal
+   *   booking status, policy window) when configured.
+   * - Rejects commitments that are already anchored on-chain, preventing
+   *   duplicate submissions for the same relationship.
+   */
+  private async assertEligible(params: SubmitReviewCommitmentParams): Promise<void> {
+    if (this.eligibilityCheck) {
+      const eligible = await this.eligibilityCheck(params);
+      if (!eligible) {
+        throw new ReviewEligibilityError(
+          'Reviewer is not eligible to review this booking/property',
+        );
+      }
+    }
+
+    const existing = await this.getReviewByCommitment(params.commitment);
+    if (existing !== null) {
+      throw new DuplicateReviewError(
+        'A review commitment for this relationship has already been submitted',
+        params.commitment,
+      );
+    }
+  }
 
   /**
    * Normalise a hex commitment/nonce string into raw bytes.

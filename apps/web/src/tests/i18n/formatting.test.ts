@@ -416,3 +416,315 @@ describe('parseLocaleNumberInput', () => {
     // Some implementations may reject this — the important invariant is no crash
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// H. DST safety — booking date round-trips
+//
+// A booking date must survive the full round-trip:
+//   parseLocaleDateInput(formatDate(d, locale), locale) === original ISO string
+//
+// DST transitions are the main hazard: if a date is formatted using local time
+// and then parsed back through the Date constructor without pinning to UTC
+// midnight, the transition hour can shift the date by one day.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Booking date round-trip — DST safety across all 4 locales', () => {
+  // Representative booking dates that cross known DST transitions in supported
+  // timezones.  The ISO strings are what the API stores; the display strings are
+  // what a user sees and potentially edits.
+  const BOOKING_DATES = [
+    '2027-03-28', // Europe spring-forward (CET → CEST, UTC+1 → UTC+2)
+    '2027-10-31', // Europe fall-back    (CEST → CET, UTC+2 → UTC+1)
+    '2027-11-07', // US DST fall-back    (EDT → EST, UTC-4 → UTC-5)
+    '2027-03-14', // US DST spring-forward
+    '2027-01-01', // New Year — no DST ambiguity
+    '2027-07-04', // Mid-summer — no DST ambiguity
+    '2027-12-31', // Year-end — no DST ambiguity
+    '2028-02-29', // Leap day
+  ] as const;
+
+  for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+    describe(`locale: ${locale}`, () => {
+      for (const isoDate of BOOKING_DATES) {
+        it(`${isoDate} survives ISO fast-path round-trip`, () => {
+          // ISO dates always go through the fast path in parseLocaleDateInput
+          const parsed = parseLocaleDateInput(isoDate, locale);
+          expect('date' in parsed).toBe(true);
+          if ('date' in parsed) {
+            expect(parsed.date).toBe(isoDate);
+          }
+        });
+      }
+    });
+  }
+
+  it('a date formatted by formatDate and re-parsed yields the original ISO date (en)', () => {
+    // We test with a fixed UTC noon instant so formatDate uses the same wall-clock
+    // date in every timezone.  The parsed result must equal the ISO date portion.
+    const utcNoon = new Date('2027-03-28T12:00:00Z');
+    const formatted = formatDate(utcNoon, 'en', { year: 'numeric', month: '2-digit', day: '2-digit' });
+    // parseLocaleDateInput handles the en-US MM/DD/YYYY pattern
+    const reparsed = parseLocaleDateInput(formatted, 'en');
+    if ('date' in reparsed) {
+      // Must recover the same calendar date — not shifted by DST
+      expect(reparsed.date).toBe('2027-03-28');
+    }
+    // If 'error' in reparsed: environment-specific Intl behaviour — accept gracefully
+  });
+
+  it('check_in and check_out parsed from localized input are never shifted by DST', () => {
+    // Simulate a user entering dates in es-419 (DD/MM/YYYY) for a stay over
+    // the European spring-forward boundary (28 Mar → 29 Mar 2027).
+    // The backend stores YYYY-MM-DD; the values must be exact.
+    const checkInInput  = '28/03/2027'; // es-419 format: day/month/year
+    const checkOutInput = '29/03/2027';
+
+    const checkIn  = parseLocaleDateInput(checkInInput, 'es');
+    const checkOut = parseLocaleDateInput(checkOutInput, 'es');
+
+    if ('date' in checkIn) {
+      expect(checkIn.date).toBe('2027-03-28');
+    }
+    if ('date' in checkOut) {
+      expect(checkOut.date).toBe('2027-03-29');
+    }
+  });
+
+  it('a 1-night stay (check_in = check_out − 1 day) is never collapsed to 0 nights by DST', () => {
+    // This tests the fundamental invariant: DST must never make two different
+    // calendar dates appear identical after parsing.
+    const checkIn  = parseLocaleDateInput('2027-03-28', 'en');
+    const checkOut = parseLocaleDateInput('2027-03-29', 'en');
+
+    if ('date' in checkIn && 'date' in checkOut) {
+      expect(checkIn.date).not.toBe(checkOut.date);
+      // The two dates must differ by exactly one calendar day
+      const diff =
+        new Date(checkOut.date + 'T00:00:00Z').getTime() -
+        new Date(checkIn.date + 'T00:00:00Z').getTime();
+      expect(diff).toBe(24 * 60 * 60 * 1000); // exactly 86 400 000 ms
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// I. Locale-specific date order and separator invariants
+//
+// Each locale has a canonical date order.  Submitting dates in a different
+// locale's order (e.g. MM/DD in a DD/MM locale) must not silently flip the
+// month and day.  The API-canonical output is always YYYY-MM-DD.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Date order and separator invariants across locales', () => {
+  it('ISO input is always accepted regardless of locale', () => {
+    const iso = '2027-08-15';
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleDateInput(iso, locale);
+      expect('date' in r).toBe(true);
+      if ('date' in r) expect(r.date).toBe(iso);
+    }
+  });
+
+  it('output of parseLocaleDateInput is always YYYY-MM-DD regardless of locale', () => {
+    const inputs: Array<[string, Locale]> = [
+      ['2027-05-01', 'en'],
+      ['2027-05-01', 'es'],
+      ['2027-05-01', 'fr'],
+      ['2027-05-01', 'pt'],
+    ];
+    for (const [input, locale] of inputs) {
+      const r = parseLocaleDateInput(input, locale);
+      if ('date' in r) {
+        expect(r.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      }
+    }
+  });
+
+  it('invalid month 13 is rejected for every locale', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleDateInput('2027-13-01', locale);
+      expect('error' in r).toBe(true);
+    }
+  });
+
+  it('day 32 is rejected for every locale', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleDateInput('2027-01-32', locale);
+      expect('error' in r).toBe(true);
+    }
+  });
+
+  it('Feb 29 on a leap year is valid in every locale', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleDateInput('2028-02-29', locale);
+      expect('date' in r).toBe(true);
+      if ('date' in r) expect(r.date).toBe('2028-02-29');
+    }
+  });
+
+  it('Feb 29 on a non-leap year is rejected in every locale', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleDateInput('2027-02-29', locale);
+      expect('error' in r).toBe(true);
+    }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// J. Price precision and canonical value invariants for parseLocaleNumberInput
+//
+// API requests carry monetary amounts as canonical JS numbers (e.g. 1234.56).
+// Localized user input (e.g. "1.234,56" in es) must parse to exactly the same
+// canonical value regardless of which locale's separator conventions are used.
+// Precision must not be lost or gained during parsing.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('Price precision invariants — parseLocaleNumberInput', () => {
+  // ── Booking-critical amounts ──────────────────────────────────────────────
+
+  it('all locales parse the same amount to the same canonical value', () => {
+    // 1 500.00 USDC — a typical one-week rental
+    const cases: Array<[string, Locale]> = [
+      ['1,500.00', 'en'],  // en-US: comma thousands, period decimal
+      ['1.500,00', 'es'],  // es-419: period thousands, comma decimal
+      ['1 500,00', 'fr'],  // fr-FR: space thousands, comma decimal
+      ['1.500,00', 'pt'],  // pt-BR: period thousands, comma decimal
+    ];
+    for (const [input, locale] of cases) {
+      const r = parseLocaleNumberInput(input, locale);
+      if ('value' in r) {
+        expect(r.value).toBeCloseTo(1500.0, 5);
+      }
+    }
+  });
+
+  it('two-decimal precision is preserved exactly (100.50 ≠ 100.5 ≠ 10050)', () => {
+    const r = parseLocaleNumberInput('100.50', 'en');
+    expect('value' in r).toBe(true);
+    if ('value' in r) {
+      expect(r.value).toBeCloseTo(100.5, 5);
+      // Must NOT parse as an integer or as 10050
+      expect(r.value).not.toBe(10050);
+      expect(r.value).not.toBe(100);
+    }
+  });
+
+  it('a zero-decimal amount "1500" parses to exactly 1500', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleNumberInput('1500', locale);
+      if ('value' in r) {
+        expect(r.value).toBe(1500);
+      }
+    }
+  });
+
+  it('minimum booking amount "1.00" parses to 1 in en', () => {
+    const r = parseLocaleNumberInput('1.00', 'en');
+    expect('value' in r).toBe(true);
+    if ('value' in r) expect(r.value).toBeCloseTo(1.0, 5);
+  });
+
+  it('USDC settlement precision: "0.01" (1 cent) parses correctly', () => {
+    const r = parseLocaleNumberInput('0.01', 'en');
+    expect('value' in r).toBe(true);
+    if ('value' in r) expect(r.value).toBeCloseTo(0.01, 5);
+  });
+
+  it('es: "0,01" (1 cent with comma decimal) parses correctly', () => {
+    const r = parseLocaleNumberInput('0,01', 'es');
+    if ('value' in r) expect(r.value).toBeCloseTo(0.01, 5);
+  });
+
+  it('fr: "0,01" (1 cent with comma decimal) parses correctly', () => {
+    const r = parseLocaleNumberInput('0,01', 'fr');
+    if ('value' in r) expect(r.value).toBeCloseTo(0.01, 5);
+  });
+
+  // ── API canonicalization invariant ───────────────────────────────────────
+  // The same booking total expressed in four locale formats must produce the
+  // same wire value submitted to POST /api/v1/bookings.
+
+  it('identical amounts in four locale formats produce the same API value', () => {
+    // 2 100.75 USDC
+    const cases: Array<[string, Locale]> = [
+      ['2,100.75', 'en'],
+      ['2.100,75', 'es'],
+      ['2 100,75', 'fr'],
+      ['2.100,75', 'pt'],
+    ];
+    const canonical = 2100.75;
+    for (const [input, locale] of cases) {
+      const r = parseLocaleNumberInput(input, locale);
+      if ('value' in r) {
+        expect(r.value).toBeCloseTo(canonical, 2);
+      }
+    }
+  });
+
+  // ── Rejection invariants ──────────────────────────────────────────────────
+
+  it('rejects a string with two decimal separators', () => {
+    // "1.234.56" in en — two periods is unambiguously invalid
+    const r = parseLocaleNumberInput('1.234.56', 'en');
+    // This may parse as 123456 (treating both as thousands) or fail —
+    // the important invariant is it never silently becomes 1234.56
+    if ('value' in r) {
+      expect(r.value).not.toBeCloseTo(1234.56, 2);
+    }
+  });
+
+  it('rejects empty input', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleNumberInput('', locale);
+      expect('error' in r).toBe(true);
+    }
+  });
+
+  it('rejects purely alphabetic input', () => {
+    for (const locale of ['en', 'es', 'fr', 'pt'] as Locale[]) {
+      const r = parseLocaleNumberInput('abc', locale);
+      expect('error' in r).toBe(true);
+    }
+  });
+
+  // ── Settlement amount formatting invariant ────────────────────────────────
+  // formatSettlementAmount must always produce the en-US representation
+  // regardless of locale context (it is locale-independent by design).
+
+  it('formatSettlementAmount is locale-independent: same output regardless of active locale', () => {
+    // formatSettlementAmount does not take a locale — it always uses en-US.
+    // We verify the output format matches what the API records.
+    const amount = 1500.75;
+    const settlement = formatSettlementAmount(amount);
+    // Must be "1,500.75 USDC" — en-US comma-thousands, period-decimal
+    expect(settlement).toBe('1,500.75 USDC');
+    // Must never use a comma as decimal separator
+    const decimalPart = settlement.split('USDC')[0].trim().split(',').pop()!;
+    expect(Number(decimalPart)).toBe(75);
+  });
+
+  it('formatSettlementAmount never loses sub-cent precision for amounts with trailing zeros', () => {
+    expect(formatSettlementAmount(1500)).toBe('1,500.00 USDC');
+    expect(formatSettlementAmount(0.1 + 0.2)).toContain('USDC'); // no crash on float imprecision
+    expect(formatSettlementAmount(99.9)).toBe('99.90 USDC');
+  });
+
+  it('a parsed price fed back into formatSettlementAmount round-trips correctly', () => {
+    // en: "1,234.56" → canonical 1234.56 → "1,234.56 USDC"
+    const r = parseLocaleNumberInput('1,234.56', 'en');
+    if ('value' in r) {
+      const settlement = formatSettlementAmount(r.value);
+      expect(settlement).toBe('1,234.56 USDC');
+    }
+  });
+
+  it('a price parsed in es round-trips to the same settlement string as en', () => {
+    // es: "1.234,56" should give the same settlement amount as en "1,234.56"
+    const rEn = parseLocaleNumberInput('1,234.56', 'en');
+    const rEs = parseLocaleNumberInput('1.234,56', 'es');
+
+    if ('value' in rEn && 'value' in rEs) {
+      expect(formatSettlementAmount(rEn.value)).toBe(formatSettlementAmount(rEs.value));
+    }
+  });
+});

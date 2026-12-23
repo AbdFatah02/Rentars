@@ -6,6 +6,7 @@
 
 import { Router } from 'express';
 import { authenticate } from '@/middleware/auth.middleware.js';
+import { followRateLimit, followTargetRateLimit } from '@/middleware/rateLimit.middleware.js';
 import {
   followHostHandler,
   unfollowHostHandler,
@@ -20,6 +21,32 @@ const router = Router();
 router.use(authenticate);
 
 /**
+ * Normalize pagination query params for private follow lists.
+ * Defaults: page=1, limit=20; limit is clamped to [1, 100].
+ */
+function parsePagination(query: Record<string, unknown>): { page: number; limit: number } {
+  const rawPage = Number.parseInt(String(query.page ?? '1'), 10);
+  const rawLimit = Number.parseInt(String(query.limit ?? '20'), 10);
+  const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 20;
+  return { page, limit };
+}
+
+/**
+ * Follow lists are private: only the authenticated owner may read them.
+ * The controller resolves the owner from the JWT; any explicit userId/ownerId
+ * query param targeting another account is rejected here.
+ */
+function enforceListOwnership(req: { user?: { id?: string }; query: Record<string, unknown> }): void {
+  const requestedOwner = req.query.userId ?? req.query.ownerId;
+  if (requestedOwner !== undefined && String(requestedOwner) !== String(req.user?.id ?? '')) {
+    const err = new Error('Forbidden: follow lists are private to their owner') as Error & { status?: number };
+    err.status = 403;
+    throw err;
+  }
+}
+
+/**
  * @openapi
  * /api/v1/follows/hosts:
  *   get:
@@ -27,13 +54,31 @@ router.use(authenticate);
  *     summary: List hosts the current user follows
  *     security:
  *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1, default: 1 }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
  *     responses:
  *       200:
- *         description: Array of followed host summaries
+ *         description: Paginated array of followed host summaries
  *       401:
  *         description: Unauthorized
+ *       403:
+ *         description: Forbidden (private list owned by another user)
  */
-router.get('/hosts', listFollowedHostsHandler);
+router.get('/hosts', (req, res, next) => {
+  try {
+    enforceListOwnership(req as never);
+    const { page, limit } = parsePagination(req.query as Record<string, unknown>);
+    (req as never as { pagination: { page: number; limit: number } }).pagination = { page, limit };
+    return listFollowedHostsHandler(req, res, next);
+  } catch (err) {
+    return next(err);
+  }
+});
 
 /**
  * @openapi
@@ -43,13 +88,31 @@ router.get('/hosts', listFollowedHostsHandler);
  *     summary: List users following the current user (as host)
  *     security:
  *       - bearerAuth: []
+ *     parameters:
+ *       - in: query
+ *         name: page
+ *         schema: { type: integer, minimum: 1, default: 1 }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
  *     responses:
  *       200:
- *         description: Array of follower summaries
+ *         description: Paginated array of follower summaries
  *       401:
  *         description: Unauthorized
+ *       403:
+ *         description: Forbidden (private list owned by another user)
  */
-router.get('/followers', listFollowersHandler);
+router.get('/followers', (req, res, next) => {
+  try {
+    enforceListOwnership(req as never);
+    const { page, limit } = parsePagination(req.query as Record<string, unknown>);
+    (req as never as { pagination: { page: number; limit: number } }).pagination = { page, limit };
+    return listFollowersHandler(req, res, next);
+  } catch (err) {
+    return next(err);
+  }
+});
 
 /**
  * @openapi
@@ -78,7 +141,7 @@ router.get('/hosts/:hostId/status', followStatusHandler);
  *   post:
  *     tags: [Follows]
  *     summary: Follow a host
- *     description: Idempotent — safe to call if already following.
+ *     description: Idempotent and concurrency-safe — safe to call repeatedly if already following.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -96,7 +159,7 @@ router.get('/hosts/:hostId/status', followStatusHandler);
  *       401:
  *         description: Unauthorized
  */
-router.post('/hosts/:hostId', followHostHandler);
+router.post('/hosts/:hostId', followRateLimit, followTargetRateLimit, followHostHandler);
 
 /**
  * @openapi
@@ -104,7 +167,7 @@ router.post('/hosts/:hostId', followHostHandler);
  *   delete:
  *     tags: [Follows]
  *     summary: Unfollow a host
- *     description: Idempotent — safe to call if not following.
+ *     description: Idempotent and concurrency-safe — safe to call repeatedly if not following.
  *     security:
  *       - bearerAuth: []
  *     parameters:
@@ -118,6 +181,6 @@ router.post('/hosts/:hostId', followHostHandler);
  *       401:
  *         description: Unauthorized
  */
-router.delete('/hosts/:hostId', unfollowHostHandler);
+router.delete('/hosts/:hostId', followRateLimit, followTargetRateLimit, unfollowHostHandler);
 
 export default router;

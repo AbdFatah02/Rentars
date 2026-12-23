@@ -17,11 +17,33 @@ type EscrowState =
   | 'failed'
   | 'indeterminate';
 
+interface ReviewEligibilityResponse {
+  eligible: boolean;
+  reason?:
+    | 'booking_not_completed'
+    | 'booking_cancelled'
+    | 'booking_pending'
+    | 'not_participant'
+    | 'already_reviewed'
+    | 'outside_policy_window'
+    | 'legacy_review'
+    | 'unknown';
+  availableAt?: string | null;
+  expiresAt?: string | null;
+  canReviewProperty?: boolean;
+  canReviewHost?: boolean;
+  canReviewGuest?: boolean;
+  message?: string;
+}
+
 interface BookingStatusResponse {
   bookingId: string;
   status: 'pending' | 'confirmed' | 'failed' | 'cancelled';
   paymentStatus: 'pending' | 'succeeded' | 'failed';
   escrowStatus: EscrowState;
+  reviewEligibility?: ReviewEligibilityResponse | null;
+  lastEventId?: string | null;
+  accountId?: string | null;
 }
 
 type LoadState =
@@ -36,6 +58,7 @@ const BOOKING_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_POLL_ATTEMPTS = 8;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 15000;
+const MAX_JITTER_MS = 500;
 
 function isValidBookingId(value: unknown): value is string {
   return typeof value === 'string' && BOOKING_ID_PATTERN.test(value);
@@ -43,7 +66,38 @@ function isValidBookingId(value: unknown): value is string {
 
 function backoffDelay(attempt: number): number {
   const delay = BASE_BACKOFF_MS * Math.pow(2, attempt);
-  return Math.min(delay, MAX_BACKOFF_MS);
+  const bounded = Math.min(delay, MAX_BACKOFF_MS);
+  const jitter = Math.floor(Math.random() * MAX_JITTER_MS);
+  return bounded + jitter;
+}
+
+function reviewEligibilityMessage(
+  eligibility: ReviewEligibilityResponse | null | undefined,
+): string {
+  if (!eligibility) {
+    return 'Review availability could not be determined right now.';
+  }
+  if (eligibility.eligible) {
+    return 'You can leave a review for this booking.';
+  }
+  switch (eligibility.reason) {
+    case 'booking_not_completed':
+      return 'Reviews become available once your stay is completed.';
+    case 'booking_cancelled':
+      return 'This booking was cancelled, so reviews are not available.';
+    case 'booking_pending':
+      return 'Reviews are available after the booking is confirmed and completed.';
+    case 'not_participant':
+      return 'Only booking participants can leave a review.';
+    case 'already_reviewed':
+      return 'You have already submitted a review for this booking.';
+    case 'outside_policy_window':
+      return 'The review window for this booking has closed.';
+    case 'legacy_review':
+      return 'A review already exists for this booking.';
+    default:
+      return eligibility.message ?? 'Reviews are not available for this booking.';
+  }
 }
 
 function isPending(data: BookingStatusResponse): boolean {
@@ -60,9 +114,14 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
 
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const [retryNonce, setRetryNonce] = useState(0);
+  const [reconciling, setReconciling] = useState(false);
   const pollAttemptsRef = useRef(0);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelledRef = useRef(false);
+  const lastEventIdRef = useRef<string | null>(null);
+  const accountIdRef = useRef<string | null>(null);
+  const lastAppliedRef = useRef<string | null>(null);
+  const inFlightRef = useRef(false);
 
   const clearPendingTimeout = useCallback(() => {
     if (timeoutRef.current !== null) {
@@ -74,11 +133,17 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
   const fetchStatus = useCallback(
     async (id: string): Promise<LoadState> => {
       try {
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+        };
+        if (lastEventIdRef.current) {
+          headers['X-Last-Event-Id'] = lastEventIdRef.current;
+        }
         const response = await fetch(
           `/api/bookings/${encodeURIComponent(id)}/status`,
           {
             method: 'GET',
-            headers: { Accept: 'application/json' },
+            headers,
             cache: 'no-store',
           },
         );
@@ -105,6 +170,28 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
             kind: 'error',
             message: 'We received an unexpected response while verifying your booking.',
           };
+        }
+
+        // Detect account switch: clear stale account-scoped state.
+        if (
+          data.accountId &&
+          accountIdRef.current &&
+          data.accountId !== accountIdRef.current
+        ) {
+          lastEventIdRef.current = null;
+          lastAppliedRef.current = null;
+        }
+        if (data.accountId) {
+          accountIdRef.current = data.accountId;
+        }
+
+        // Deduplicate by event identity so replays never re-apply actions.
+        if (data.lastEventId) {
+          if (data.lastEventId === lastAppliedRef.current) {
+            return { kind: 'ready', data };
+          }
+          lastEventIdRef.current = data.lastEventId;
+          lastAppliedRef.current = data.lastEventId;
         }
 
         return { kind: 'ready', data };
@@ -167,6 +254,45 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
       clearPendingTimeout();
     };
   }, [bookingId, validId, retryNonce, fetchStatus, clearPendingTimeout]);
+
+  // Reconcile authoritative server state after reconnect or visibility gaps.
+  useEffect(() => {
+    if (!validId) return;
+
+    const reconcile = async () => {
+      if (inFlightRef.current || cancelledRef.current) return;
+      inFlightRef.current = true;
+      setReconciling(true);
+      try {
+        const result = await fetchStatus(bookingId);
+        if (cancelledRef.current) return;
+        setState(result);
+        if (result.kind === 'ready' && isPending(result.data)) {
+          pollAttemptsRef.current = 0;
+        }
+      } finally {
+        inFlightRef.current = false;
+        if (!cancelledRef.current) setReconciling(false);
+      }
+    };
+
+    const handleOnline = () => {
+      void reconcile();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void reconcile();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [bookingId, validId, fetchStatus]);
 
   if (!validId) {
     notFound();
@@ -243,13 +369,54 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
         )}
 
         {state.kind === 'ready' && (
-          <BookingConfirmationPage
-            bookingId={state.data.bookingId}
-            status={state.data.status}
-            paymentStatus={state.data.paymentStatus}
-            escrowStatus={state.data.escrowStatus}
-            onRetry={handleRetry}
-          />
+          <>
+            {reconciling && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="mb-4 rounded-md bg-blue-50 px-4 py-2 text-sm text-blue-700"
+              >
+                Reconnecting and refreshing your booking status…
+              </div>
+            )}
+            <BookingConfirmationPage
+              bookingId={state.data.bookingId}
+              status={state.data.status}
+              paymentStatus={state.data.paymentStatus}
+              escrowStatus={state.data.escrowStatus}
+              onRetry={handleRetry}
+            />
+            <section
+              aria-label="Review eligibility"
+              className="mt-6 rounded-lg bg-white p-6 shadow"
+            >
+              <h2 className="text-base font-semibold text-gray-900">
+                Reviews
+              </h2>
+              <p className="mt-2 text-sm text-gray-600">
+                {reviewEligibilityMessage(state.data.reviewEligibility)}
+              </p>
+              {state.data.reviewEligibility?.eligible ? (
+                <a
+                  href={`/booking/${encodeURIComponent(
+                    state.data.bookingId,
+                  )}/review`}
+                  className="mt-4 inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-white hover:bg-blue-700"
+                >
+                  Leave a review
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  aria-disabled="true"
+                  className="mt-4 inline-flex cursor-not-allowed items-center rounded-md bg-gray-200 px-4 py-2 text-gray-500"
+                >
+                  Review unavailable
+                </button>
+              )}
+            </section>
+          </>
         )}
       </div>
     </main>

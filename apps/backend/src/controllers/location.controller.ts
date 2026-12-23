@@ -5,8 +5,24 @@ import {
   validateRadius,
   type FieldErrors,
 } from '@/validators/geospatial.validator.js';
+import { redactPublicLocationResponse } from '@/utils/locationPrivacy.js';
+import type { ServiceResponse } from '@/services/index.js';
 
 const locationService = new LocationService();
+
+/**
+ * Send a location-service failure to the client, forwarding the stable `code`
+ * field so the frontend can render a specific actionable fallback message
+ * (e.g. GEOCODE_RATE_LIMITED → "try again in a moment").
+ */
+function sendLocationError(res: Response, result: ServiceResponse<unknown>): void {
+  const status = result.statusCode ?? 500;
+  res.status(status).json({
+    error: result.error ?? 'Location service error',
+    // Stable machine-readable code for the client (useLocationSearch picks this up).
+    ...(result.code ? { code: result.code } : {}),
+  });
+}
 
 function sendValidationErrors(res: Response, errors: FieldErrors): void {
   res.status(422).json({ error: 'Invalid geospatial parameters', fields: errors });

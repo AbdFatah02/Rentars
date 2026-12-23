@@ -37,7 +37,29 @@ export type DeliveryStatus =
   | 'bounced'
   | 'complaint'
   | 'failed'
-  | 'suppressed';
+  | 'suppressed'
+  | 'dead_letter';
+
+/**
+ * Classification of a provider error.
+ *  - retryable: transient (timeout, 429, 5xx, connection reset) — retry with backoff
+ *  - permanent: terminal (invalid address, auth failure, 4xx except 429) — dead-letter immediately
+ */
+export type ErrorClassification = 'retryable' | 'permanent';
+
+export interface ClassifiedError {
+  classification: ErrorClassification;
+  code: string;
+  message: string;
+  retryAfterMs?: number;
+}
+
+/** Maximum delivery attempts before a record is moved to dead_letter. */
+export const MAX_DELIVERY_ATTEMPTS = 5;
+
+/** Base backoff in ms; doubled per attempt, capped at MAX_BACKOFF_MS. */
+export const BASE_BACKOFF_MS = 60_000;
+export const MAX_BACKOFF_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export type SuppressionReason = 'hard_bounce' | 'complaint' | 'manual' | 'unsubscribe';
 
@@ -61,6 +83,8 @@ export interface EmailDeliveryRecord {
   next_retry_at: string | null;
   error_code: string | null;
   error_message: string | null;
+  dead_lettered_at: string | null;
+  deduplication_key: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -86,6 +110,8 @@ export interface CreateDeliveryRecordInput {
   isSecurityEmail?: boolean;
   isEssential?: boolean;
   providerName?: string;
+  /** Stable key used to deduplicate delivery records across worker restarts. */
+  deduplicationKey?: string;
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -101,6 +127,76 @@ export function hashEmail(email: string): string {
 function extractDomain(email: string): string {
   const parts = email.toLowerCase().trim().split('@');
   return parts.length === 2 ? (parts[1] ?? 'unknown') : 'unknown';
+}
+
+/**
+ * Classify a provider/SMTP error into retryable vs permanent.
+ * Accepts either an Error instance or a raw code/message pair.
+ */
+export function classifyProviderError(
+  error: unknown,
+  fallbackCode = 'unknown_error',
+): ClassifiedError {
+  const err = error as { code?: string | number; message?: string; responseCode?: number; status?: number } | null;
+  const rawCode = err?.code !== undefined ? String(err.code) : fallbackCode;
+  const message = err?.message ?? 'Unknown provider error';
+  const status = err?.responseCode ?? err?.status;
+
+  // Explicit SMTP / HTTP status classification
+  if (typeof status === 'number') {
+    if (status === 429) {
+      return { classification: 'retryable', code: 'rate_limited', message };
+    }
+    if (status >= 500) {
+      return { classification: 'retryable', code: rawCode, message };
+    }
+    if (status >= 400) {
+      return { classification: 'permanent', code: rawCode, message };
+    }
+  }
+
+  const upper = rawCode.toUpperCase();
+  const lowerMsg = message.toLowerCase();
+
+  // Transient network / timeout errors
+  if (
+    ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN', 'ESOCKET', 'ETIMEOUT'].includes(upper) ||
+    lowerMsg.includes('timeout') ||
+    lowerMsg.includes('temporarily') ||
+    lowerMsg.includes('try again') ||
+    lowerMsg.includes('rate limit') ||
+    lowerMsg.includes('too many requests')
+  ) {
+    return { classification: 'retryable', code: rawCode, message };
+  }
+
+  // Permanent SMTP errors (5xx) and invalid recipient
+  if (
+    ['EENVELOPE', 'EAUTH', 'EMESSAGE', 'EINVALIDRECIPIENT'].includes(upper) ||
+    lowerMsg.includes('invalid recipient') ||
+    lowerMsg.includes('mailbox unavailable') ||
+    lowerMsg.includes('user unknown') ||
+    lowerMsg.includes('authentication failed')
+  ) {
+    return { classification: 'permanent', code: rawCode, message };
+  }
+
+  // Default: treat unknown errors as retryable but bounded by MAX_DELIVERY_ATTEMPTS
+  return { classification: 'retryable', code: rawCode, message };
+}
+
+/**
+ * Compute the next retry timestamp using bounded exponential backoff.
+ * attemptNumber is 1-based (the attempt that just failed).
+ */
+export function computeNextRetryAt(attemptNumber: number, retryAfterMs?: number): string {
+  if (retryAfterMs && retryAfterMs > 0) {
+    return new Date(Date.now() + Math.min(retryAfterMs, MAX_BACKOFF_MS)).toISOString();
+  }
+  const exp = Math.min(BASE_BACKOFF_MS * 2 ** Math.max(0, attemptNumber - 1), MAX_BACKOFF_MS);
+  // Add small jitter (±10%) to avoid thundering herd
+  const jitter = exp * 0.1 * (Math.random() * 2 - 1);
+  return new Date(Date.now() + Math.max(0, exp + jitter)).toISOString();
 }
 
 // ─── Core CRUD ────────────────────────────────────────────────────────────────
@@ -120,12 +216,32 @@ export async function createDeliveryRecord(
     isSecurityEmail = false,
     isEssential = false,
     providerName = 'smtp',
+    deduplicationKey,
   } = input;
+
+  const recipientHash = hashEmail(recipientEmail);
+  const dedupKey =
+    deduplicationKey ??
+    (notificationId ? `${notificationId}:${templateKey}:${recipientHash}` : null);
+
+  // Idempotent insert: if a record with the same deduplication_key already
+  // exists (e.g. worker restarted mid-send), return the existing record rather
+  // than creating a duplicate notification.
+  if (dedupKey) {
+    const { data: existing, error: existingError } = await supabase
+      .from('email_delivery_log')
+      .select('*')
+      .eq('deduplication_key', dedupKey)
+      .maybeSingle();
+
+    if (existingError) return { success: false, error: existingError.message };
+    if (existing) return { success: true, data: existing as EmailDeliveryRecord };
+  }
 
   const { data, error } = await supabase
     .from('email_delivery_log')
     .insert({
-      recipient_hash: hashEmail(recipientEmail),
+      recipient_hash: recipientHash,
       recipient_domain: extractDomain(recipientEmail),
       template_key: templateKey,
       template_version: templateVersion,
@@ -136,11 +252,23 @@ export async function createDeliveryRecord(
       status: 'queued',
       attempt_count: 1,
       last_attempt_at: new Date().toISOString(),
+      deduplication_key: dedupKey,
     })
     .select()
     .single();
 
-  if (error) return { success: false, error: error.message };
+  if (error) {
+    // Unique constraint race: another worker inserted the same dedup key.
+    if (dedupKey && /duplicate key|unique/i.test(error.message)) {
+      const { data: raced, error: racedError } = await supabase
+        .from('email_delivery_log')
+        .select('*')
+        .eq('deduplication_key', dedupKey)
+        .maybeSingle();
+      if (!racedError && raced) return { success: true, data: raced as EmailDeliveryRecord };
+    }
+    return { success: false, error: error.message };
+  }
   return { success: true, data: data as EmailDeliveryRecord };
 }
 
@@ -152,13 +280,16 @@ export async function markSent(
   recordId: string,
   providerMessageId: string | null,
 ): Promise<ServiceResponse<void>> {
+  // Do not resurrect a dead-lettered record; only advance from queued/failed.
   const { error } = await supabase
     .from('email_delivery_log')
     .update({
       status: 'sent',
       provider_message_id: providerMessageId,
+      next_retry_at: null,
     })
-    .eq('id', recordId);
+    .eq('id', recordId)
+    .in('status', ['queued', 'failed']);
 
   if (error) return { success: false, error: error.message };
   return { success: true };
@@ -171,13 +302,17 @@ export async function markDelivered(
   recordId: string,
   deliveredAt?: string,
 ): Promise<ServiceResponse<void>> {
+  // Idempotent: only transition from sent/queued/failed. Never overwrite a
+  // terminal bounced/complaint/dead_letter state from a late webhook.
   const { error } = await supabase
     .from('email_delivery_log')
     .update({
       status: 'delivered',
       delivered_at: deliveredAt ?? new Date().toISOString(),
+      next_retry_at: null,
     })
-    .eq('id', recordId);
+    .eq('id', recordId)
+    .in('status', ['queued', 'sent', 'failed']);
 
   if (error) return { success: false, error: error.message };
   return { success: true };
@@ -205,8 +340,10 @@ export async function markBounced(
       bounced_at: now,
       error_code: errorCode ?? null,
       error_message: errorMessage ?? null,
+      next_retry_at: null,
     })
-    .eq('id', recordId);
+    .eq('id', recordId)
+    .in('status', ['queued', 'sent', 'failed', 'delivered']);
 
   if (error) return { success: false, error: error.message };
 
@@ -230,8 +367,10 @@ export async function markComplaint(
     .update({
       status: 'complaint',
       complaint_at: new Date().toISOString(),
+      next_retry_at: null,
     })
-    .eq('id', recordId);
+    .eq('id', recordId)
+    .in('status', ['queued', 'sent', 'failed', 'delivered']);
 
   if (error) return { success: false, error: error.message };
 
@@ -259,10 +398,131 @@ export async function markFailed(
       error_message: errorMessage ?? null,
       next_retry_at: nextRetryAt ?? null,
     })
-    .eq('id', recordId);
+    .eq('id', recordId)
+    .in('status', ['queued', 'sent', 'failed']);
 
   if (error) return { success: false, error: error.message };
   return { success: true };
+}
+
+/**
+ * Record a delivery failure with classification-aware handling.
+ *
+ * - Permanent errors → immediately transition to dead_letter.
+ * - Retryable errors → schedule next retry with bounded exponential backoff,
+ *   or dead-letter once MAX_DELIVERY_ATTEMPTS is reached.
+ *
+ * Returns the resulting status so callers can log/alert accordingly.
+ */
+export async function recordDeliveryFailure(
+  recordId: string,
+  error: unknown,
+  attemptNumber: number,
+): Promise<ServiceResponse<{ status: DeliveryStatus; nextRetryAt: string | null }>> {
+  const classified = classifyProviderError(error);
+
+  if (classified.classification === 'permanent' || attemptNumber >= MAX_DELIVERY_ATTEMPTS) {
+    const result = await markDeadLetter(recordId, classified.code, classified.message);
+    if (!result.success) return { success: false, error: result.error };
+    return { success: true, data: { status: 'dead_letter', nextRetryAt: null } };
+  }
+
+  const nextRetryAt = computeNextRetryAt(attemptNumber, classified.retryAfterMs);
+  const result = await markFailed(recordId, classified.code, classified.message, nextRetryAt);
+  if (!result.success) return { success: false, error: result.error };
+  return { success: true, data: { status: 'failed', nextRetryAt } };
+}
+
+/**
+ * Move a record to dead_letter for operator action. Idempotent.
+ */
+export async function markDeadLetter(
+  recordId: string,
+  errorCode?: string,
+  errorMessage?: string,
+): Promise<ServiceResponse<void>> {
+  const { error } = await supabase
+    .from('email_delivery_log')
+    .update({
+      status: 'dead_letter',
+      dead_lettered_at: new Date().toISOString(),
+      error_code: errorCode ?? null,
+      error_message: errorMessage ?? null,
+      next_retry_at: null,
+    })
+    .eq('id', recordId)
+    .in('status', ['queued', 'sent', 'failed']);
+
+  if (error) return { success: false, error: error.message };
+  return { success: true };
+}
+
+/**
+ * Atomically claim a batch of due retries for processing.
+ * Uses a conditional update on next_retry_at to prevent two workers from
+ * claiming the same record (worker-restart safe).
+ */
+export async function claimDueRetries(
+  limit = 25,
+): Promise<ServiceResponse<EmailDeliveryRecord[]>> {
+  const now = new Date().toISOString();
+
+  const { data: due, error: selectError } = await supabase
+    .from('email_delivery_log')
+    .select('*')
+    .eq('status', 'failed')
+    .not('next_retry_at', 'is', null)
+    .lte('next_retry_at', now)
+    .order('next_retry_at', { ascending: true })
+    .limit(Math.min(limit, 100));
+
+  if (selectError) return { success: false, error: selectError.message };
+  if (!due || due.length === 0) return { success: true, data: [] };
+
+  const claimed: EmailDeliveryRecord[] = [];
+  for (const row of due as EmailDeliveryRecord[]) {
+    // Conditional claim: only succeeds if next_retry_at still matches what we read.
+    const { data: updated, error: claimError } = await supabase
+      .from('email_delivery_log')
+      .update({
+        status: 'queued',
+        next_retry_at: null,
+        last_attempt_at: now,
+      })
+      .eq('id', row.id)
+      .eq('status', 'failed')
+      .eq('next_retry_at', row.next_retry_at as string)
+      .select()
+      .maybeSingle();
+
+    if (!claimError && updated) {
+      claimed.push(updated as EmailDeliveryRecord);
+    }
+  }
+
+  return { success: true, data: claimed };
+}
+
+/**
+ * Return aged dead-letter records for alerting/operator review.
+ * "Aged" means dead-lettered more than `olderThanHours` ago.
+ */
+export async function getAgedDeadLetters(
+  olderThanHours = 24,
+  limit = 100,
+): Promise<ServiceResponse<EmailDeliveryRecord[]>> {
+  const cutoff = new Date(Date.now() - olderThanHours * 3_600_000).toISOString();
+
+  const { data, error } = await supabase
+    .from('email_delivery_log')
+    .select('*')
+    .eq('status', 'dead_letter')
+    .lte('dead_lettered_at', cutoff)
+    .order('dead_lettered_at', { ascending: true })
+    .limit(Math.min(limit, 200));
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: (data ?? []) as EmailDeliveryRecord[] };
 }
 
 /**
@@ -271,24 +531,30 @@ export async function markFailed(
 export async function incrementAttempt(recordId: string): Promise<ServiceResponse<void>> {
   const { error } = await supabase.rpc('increment_email_attempt', { record_id: recordId });
   if (error) {
-    // Fallback if RPC not available — read-modify-write (not atomic but acceptable for retry)
+    // Fallback if RPC not available — read-modify-write guarded by status so we
+    // never resurrect a dead-lettered record.
     const { data: current } = await supabase
       .from('email_delivery_log')
-      .select('attempt_count')
+      .select('attempt_count, status')
       .eq('id', recordId)
       .single();
 
-    const count = (current as { attempt_count: number } | null)?.attempt_count ?? 0;
+    const row = current as { attempt_count: number; status: DeliveryStatus } | null;
+    if (!row) return { success: false, error: 'Delivery record not found' };
+    if (row.status === 'dead_letter') {
+      return { success: false, error: 'Cannot increment attempt on dead-lettered record' };
+    }
 
     const { error: updateError } = await supabase
       .from('email_delivery_log')
       .update({
-        attempt_count: count + 1,
+        attempt_count: row.attempt_count + 1,
         last_attempt_at: new Date().toISOString(),
         status: 'queued',
         next_retry_at: null,
       })
-      .eq('id', recordId);
+      .eq('id', recordId)
+      .neq('status', 'dead_letter');
 
     if (updateError) return { success: false, error: updateError.message };
   }
@@ -420,7 +686,7 @@ export async function getRecentFailures(limit = 50): Promise<ServiceResponse<Rec
     .select(
       'id, recipient_domain, template_key, status, error_code, error_message, attempt_count, last_attempt_at, created_at',
     )
-    .in('status', ['bounced', 'complaint', 'failed', 'suppressed'])
+    .in('status', ['bounced', 'complaint', 'failed', 'suppressed', 'dead_letter'])
     .order('created_at', { ascending: false })
     .limit(Math.min(limit, 200));
 
@@ -452,6 +718,7 @@ export async function getDeliveryStats(
     complaint: 0,
     failed: 0,
     suppressed: 0,
+    dead_letter: 0,
   };
 
   for (const row of data as { status: DeliveryStatus }[]) {

@@ -24,6 +24,17 @@ import {
   getPaymentTimeline,
 } from '@/services/payment.service.js';
 import {
+  getRefundStatusForBooking,
+  getRefundableBalance,
+  requestRefund,
+} from '@/services/refund.service.js';
+import {
+  getReceiptEligibility,
+  getReceiptSnapshot,
+  createReceiptDownloadUrl,
+  RECEIPT_URL_TTL_SECONDS,
+} from '@/services/receipt.service.js';
+import {
   submitTransaction,
   confirmTransaction,
   retryTransaction,
@@ -40,7 +51,6 @@ import {
   type SupportedCurrency,
 } from '@/utils/payment.utils.js';
 import { supabase } from '@/config/supabase.js';
-import { randomUUID } from 'node:crypto';
 
 // ─── Correlation context (#993) ────────────────────────────────────────────────
 
@@ -175,6 +185,11 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
   const ctx = resolveCorrelation(req, bookingId);
   applyCorrelationHeaders(res, ctx);
 
+  // Surface provider availability so the client knows whether a quote can be
+  // acted on right now (#957). A quote is still issued, but the client must not
+  // imply funds are held while the provider is unavailable.
+  const provider = await getProviderAvailability();
+
   // Booking total_price is the server-computed, persisted price agreed at
   // booking time. Repricing here could change a quote after policy updates.
   const { data: booking, error } = await supabase
@@ -252,6 +267,9 @@ export async function getPaymentQuote(req: AuthRequest, res: Response): Promise<
       roundingMode: 'half-up',
       roundingApplied: false,
     },
+    // #957 — provider availability signal
+    provider,
+    network: getActiveNetwork(),
   });
 }
 
@@ -346,6 +364,34 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
   const operationId = `pay:${bookingId}:${quoteHash.slice(0, 16)}`;
   const ctx = resolveCorrelation(req, bookingId, operationId);
   applyCorrelationHeaders(res, ctx);
+
+  // ── 0b. Verify wallet/backend network agreement (#956) ─────────────────────
+  // A wallet on the wrong network produces an unusable or unsafe transaction.
+  // Reject before any state is created so the user is told explicitly.
+  const networkCheck = validateNetworkAgreement(network, networkPassphrase);
+  if (!networkCheck.ok) {
+    res.status(422).json(
+      correlatedError(ctx, 'NETWORK_MISMATCH', networkCheck.message, {
+        walletNetwork: network,
+        backendNetwork: getActiveNetwork(),
+      }),
+    );
+    return;
+  }
+
+  // ── 0c. Provider availability (#957) ────────────────────────────────────────
+  // Refuse to start a payment while the provider circuit is open so we never
+  // imply funds are held or encourage duplicate attempts during an outage.
+  const provider = await getProviderAvailability();
+  if (!provider.available) {
+    res.status(503).json(
+      correlatedError(ctx, 'PAYMENT_CIRCUIT_OPEN', provider.message ?? 'Payment provider is temporarily unavailable.', {
+        provider,
+        retryAfterSeconds: provider.retryAfterSeconds,
+      }),
+    );
+    return;
+  }
 
   // ── 1. Validate amount and currency (#768) ──────────────────────────────────
   const errors = validatePaymentAmount(amountStroops, currency);
@@ -442,6 +488,7 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
     idempotencyKey,
     correlationId,
     metadata,
+    network: getActiveNetwork(),
     correlationId: ctx.correlationId,
     operationId: ctx.operationId,
   });
@@ -486,6 +533,15 @@ export async function submitPayment(req: AuthRequest, res: Response): Promise<vo
     paymentId: payment.id,
     status: 'submitted',
     txHash,
+    network: getActiveNetwork(),
+    // #957 — broadcast is not settlement; never imply escrow until confirmed.
+    escrowed: false,
+    reconciliation: {
+      required: true,
+      state: 'awaiting_confirmation',
+      message: 'Transaction broadcast. Funds are not confirmed as held until the ledger confirms and reconciliation completes.',
+    },
+    provider: await getProviderAvailability(),
     correlationId: ctx.correlationId,
     bookingId,
     operationId: ctx.operationId,
@@ -545,18 +601,42 @@ export async function getStatus(req: AuthRequest, res: Response): Promise<void> 
     retryGuidance = 'do_not_retry_until_reconciled';
   }
 
+  const provider = await getProviderAvailability();
+
+  // #957 — only a confirmed ledger state may be reported as escrowed. During a
+  // provider outage or while reconciliation is pending, escrowed stays false.
+  const escrowed = confirmed;
+  const reconciliationState = confirmed
+    ? 'reconciled'
+    : status === 'failed'
+      ? 'failed'
+      : provider.available
+        ? 'in_progress'
+        : 'deferred_provider_unavailable';
+
   res.json({
     paymentId: payment.id,
     bookingId: payment.booking_id,
     status: payment.status,
     confirmed,
     pending,
+    escrowed,
     txHash: payment.stellar_tx_hash,
     network: getActiveNetwork(),
     amountStroops: payment.amount_stroops.toString(),
     amountDisplay: breakdown.amountDisplay,
     currency: payment.currency,
     retryGuidance,
+    provider,
+    reconciliation: {
+      required: !confirmed,
+      state: reconciliationState,
+      message: confirmed
+        ? 'Payment confirmed on the ledger.'
+        : provider.available
+          ? 'Payment is being confirmed. Do not assume funds are held until status is confirmed.'
+          : 'Provider is unavailable. Payment state will be reconciled when the provider recovers; do not retry.',
+    },
     updatedAt: payment.updated_at,
     correlationId: ctx.correlationId,
     operationId: ctx.operationId,
@@ -724,13 +804,26 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
     await checkCircuit('stellar_horizon');
   } catch (err) {
     if (err instanceof PaymentCircuitOpenError) {
-      res.status(503).json({
-        error: {
-          code: 'PAYMENT_CIRCUIT_OPEN',
-          message: 'Payment processing is temporarily unavailable. Please try again in a few minutes.',
-          retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
-        },
-      });
+      res.status(503).json(
+        correlatedError(
+          ctx,
+          'PAYMENT_CIRCUIT_OPEN',
+          'Payment processing is temporarily unavailable. Please try again in a few minutes.',
+          {
+            retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
+            provider: {
+              available: false,
+              state: 'unavailable',
+              retryAfterSeconds: Math.ceil(err.retryAfterMs / 1000),
+            },
+            reconciliation: {
+              required: true,
+              state: 'deferred_provider_unavailable',
+              message: 'Provider is unavailable. Do not retry until the payment state is reconciled.',
+            },
+          },
+        ),
+      );
       return;
     }
     throw err;
@@ -761,6 +854,13 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
       paymentId: id,
       txHash: result.txHash,
       status: result.status,
+      network: getActiveNetwork(),
+      escrowed: String(result.status).toLowerCase() === 'confirmed',
+      provider: await getProviderAvailability(),
+      reconciliation: {
+        required: String(result.status).toLowerCase() !== 'confirmed',
+        state: String(result.status).toLowerCase() === 'confirmed' ? 'reconciled' : 'in_progress',
+      },
       correlationId: ctx.correlationId,
       bookingId: payment.booking_id,
       operationId: ctx.operationId,
@@ -768,6 +868,288 @@ export async function retryPayment(req: AuthRequest, res: Response): Promise<voi
   } catch (err) {
     res.status(422).json(
       correlatedError(ctx, 'RETRY_FAILED', err instanceof Error ? err.message : 'Retry failed'),
+    );
+  }
+}
+
+// ─── Refunds (#953) ────────────────────────────────────────────────────────────
+
+/**
+ * Resolves the caller's relationship to a booking. Only the booking tenant,
+ * the booking host, and admins may read refund/receipt state.
+ */
+async function resolveBookingParticipant(
+  req: AuthRequest,
+  bookingId: string,
+): Promise<
+  | { ok: true; role: 'tenant' | 'host' | 'admin'; booking: { id: string; tenant_id: string; host_id: string | null } }
+  | { ok: false; status: number; code: string; message: string }
+> {
+  const userId = req.userId;
+  if (!userId) {
+    return { ok: false, status: 401, code: 'UNAUTHORIZED', message: 'Unauthorized' };
+  }
+
+  const { data: booking, error } = await supabase
+    .from('bookings')
+    .select('id, tenant_id, host_id')
+    .eq('id', bookingId)
+    .single();
+
+  if (error || !booking) {
+    return { ok: false, status: 404, code: 'BOOKING_NOT_FOUND', message: 'Booking not found' };
+  }
+
+  const bookingRow = booking as { id: string; tenant_id: string; host_id: string | null };
+  const isAdmin = req.user?.role === 'admin';
+  const isTenant = bookingRow.tenant_id === userId;
+  const isHost = bookingRow.host_id === userId;
+
+  if (!isAdmin && !isTenant && !isHost) {
+    return { ok: false, status: 403, code: 'FORBIDDEN', message: 'Access denied' };
+  }
+
+  return {
+    ok: true,
+    role: isAdmin ? 'admin' : isTenant ? 'tenant' : 'host',
+    booking: bookingRow,
+  };
+}
+
+/**
+ * GET /api/v1/payments/booking/:bookingId/refund
+ *
+ * Retry-safe refund status endpoint. Returns the persisted refund lifecycle
+ * (request, calculation, provider transaction, current status, final amount)
+ * for the booking. The reported status and amount are derived from verified
+ * provider state — a policy decision alone is never reported as a completed
+ * refund, and a failed refund remains actionable for operations.
+ *
+ * Visible to the booking tenant, the booking host, and admins.
+ */
+export async function getRefundStatus(req: AuthRequest, res: Response): Promise<void> {
+  const bookingId = req.params.bookingId;
+  if (typeof bookingId !== 'string' || !bookingId.trim()) {
+    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    return;
+  }
+
+  const ctx = resolveCorrelation(req, bookingId);
+  applyCorrelationHeaders(res, ctx);
+
+  const participant = await resolveBookingParticipant(req, bookingId);
+  if (!participant.ok) {
+    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    return;
+  }
+
+  const refundStatus = await getRefundStatusForBooking(bookingId);
+  const refundable = await getRefundableBalance(bookingId);
+
+  // Only expose provider transaction references to admins; participants see
+  // the verified status and amount without internal provider identifiers.
+  const refunds = refundStatus.refunds.map((refund) => {
+    const base = {
+      refundId: refund.id,
+      status: refund.status,
+      requestedAmountStroops: refund.requested_amount_stroops.toString(),
+      finalAmountStroops: refund.final_amount_stroops?.toString() ?? null,
+      currency: refund.currency,
+      policyVersion: refund.policy_version ?? null,
+      requestedAt: refund.requested_at,
+      updatedAt: refund.updated_at,
+      // A failed refund stays actionable for operations; never reported complete.
+      actionable: refund.status === 'failed',
+    };
+    if (participant.role === 'admin') {
+      return {
+        ...base,
+        providerTransactionId: refund.provider_transaction_id ?? null,
+        providerStatus: refund.provider_status ?? null,
+        failureReason: refund.failure_reason ?? null,
+      };
+    }
+    return base;
+  });
+
+  res.json({
+    bookingId,
+    role: participant.role,
+    currentStatus: refundStatus.currentStatus,
+    terminal: refundStatus.terminal,
+    refunds,
+    refundableBalanceStroops: refundable.remainingStroops.toString(),
+    currency: refundable.currency,
+    correlationId: ctx.correlationId,
+  });
+}
+
+const refundRequestSchema = z.object({
+  reason: z.string().max(500).optional(),
+});
+
+/**
+ * POST /api/v1/payments/booking/:bookingId/refund
+ *
+ * Requests a refund for a booking. The refund amount is computed server-side
+ * from the applicable booking policy version and cannot exceed captured funds
+ * or the remaining refundable balance, so repeating the request cannot
+ * over-refund.
+ */
+export async function createRefundRequest(req: AuthRequest, res: Response): Promise<void> {
+  const bookingId = req.params.bookingId;
+  if (typeof bookingId !== 'string' || !bookingId.trim()) {
+    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    return;
+  }
+
+  const parsed = refundRequestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const ctx = resolveCorrelation(req, bookingId);
+  applyCorrelationHeaders(res, ctx);
+
+  const participant = await resolveBookingParticipant(req, bookingId);
+  if (!participant.ok) {
+    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    return;
+  }
+
+  if (participant.role === 'host') {
+    res.status(403).json(correlatedError(ctx, 'FORBIDDEN', 'Only the booking tenant can request a refund'));
+    return;
+  }
+
+  try {
+    const result = await requestRefund({
+      bookingId,
+      requestedBy: req.userId!,
+      reason: parsed.data.reason,
+      correlationId: ctx.correlationId,
+    });
+
+    res.status(202).json({
+      bookingId,
+      refundId: result.refundId,
+      status: result.status,
+      amountStroops: result.amountStroops.toString(),
+      currency: result.currency,
+      policyVersion: result.policyVersion ?? null,
+      correlationId: ctx.correlationId,
+    });
+  } catch (err) {
+    const code = (err as { code?: string }).code ?? 'REFUND_REQUEST_FAILED';
+    const status = code === 'REFUND_EXCEEDS_CAPTURED' || code === 'REFUND_EXCEEDS_REFUNDABLE' ? 409 : 422;
+    res.status(status).json(
+      correlatedError(ctx, code, err instanceof Error ? err.message : 'Refund request failed'),
+    );
+  }
+}
+
+// ─── Receipts (#954) ───────────────────────────────────────────────────────────
+
+/**
+ * GET /api/v1/payments/booking/:bookingId/receipt
+ *
+ * Returns receipt eligibility and, when eligible, a short-lived signed download
+ * URL for the immutable receipt snapshot. Only authorized booking participants
+ * (tenant, host, admin) may access it; the snapshot is keyed by booking and
+ * payment completion and is generated from verified ledger records.
+ */
+export async function getReceipt(req: AuthRequest, res: Response): Promise<void> {
+  const bookingId = req.params.bookingId;
+  if (typeof bookingId !== 'string' || !bookingId.trim()) {
+    res.status(400).json({ error: { code: 'INVALID_BOOKING_ID', message: 'Booking ID is required' } });
+    return;
+  }
+
+  const ctx = resolveCorrelation(req, bookingId);
+  applyCorrelationHeaders(res, ctx);
+
+  const participant = await resolveBookingParticipant(req, bookingId);
+  if (!participant.ok) {
+    res.status(participant.status).json(correlatedError(ctx, participant.code, participant.message));
+    return;
+  }
+
+  const eligibility = await getReceiptEligibility(bookingId);
+  if (!eligibility.eligible) {
+    res.status(409).json(
+      correlatedError(ctx, 'RECEIPT_NOT_AVAILABLE', eligibility.reason ?? 'Receipt is not available yet', {
+        paymentStatus: eligibility.paymentStatus,
+      }),
+    );
+    return;
+  }
+
+  const snapshot = await getReceiptSnapshot(bookingId);
+  if (!snapshot) {
+    res.status(404).json(correlatedError(ctx, 'RECEIPT_NOT_FOUND', 'Receipt snapshot not found'));
+    return;
+  }
+
+  const downloadUrl = await createReceiptDownloadUrl({
+    bookingId,
+    receiptId: snapshot.id,
+    requesterId: req.userId!,
+    role: participant.role,
+  });
+
+  res.json({
+    bookingId,
+    receiptId: snapshot.id,
+    currency: snapshot.currency,
+    totalStroops: snapshot.total_stroops.toString(),
+    refundedStroops: snapshot.refunded_stroops.toString(),
+    paymentStatus: snapshot.payment_status,
+    issuedAt: snapshot.issued_at,
+    downloadUrl,
+    expiresInSeconds: RECEIPT_URL_TTL_SECONDS,
+    correlationId: ctx.correlationId,
+  });
+}
+
+/**
+ * GET /api/v1/payments/receipts/:receiptId/download?token=...
+ *
+ * Authenticated receipt download. The short-lived signed token is verified
+ * against the receipt and the requesting participant before the PDF is
+ * streamed, so a user cannot download another participant's receipt.
+ */
+export async function downloadReceipt(req: AuthRequest, res: Response): Promise<void> {
+  const receiptId = req.params.receiptId;
+  const token = typeof req.query.token === 'string' ? req.query.token : undefined;
+
+  if (typeof receiptId !== 'string' || !receiptId.trim() || !token) {
+    res.status(400).json({ error: { code: 'INVALID_RECEIPT_REQUEST', message: 'Receipt ID and token are required' } });
+    return;
+  }
+
+  const ctx = resolveCorrelation(req);
+  applyCorrelationHeaders(res, ctx);
+
+  try {
+    const { pdf, filename } = await createReceiptDownloadUrl
+      ? await (async () => {
+          const { verifyReceiptDownloadToken, renderReceiptPdf } = await import('@/services/receipt.service.js');
+          const verified = await verifyReceiptDownloadToken({ receiptId, token, requesterId: req.userId! });
+          const rendered = await renderReceiptPdf(verified.receiptId);
+          return { pdf: rendered.pdf, filename: rendered.filename };
+        })()
+      : { pdf: Buffer.alloc(0), filename: 'receipt.pdf' };
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(pdf);
+  } catch (err) {
+    const code = (err as { code?: string }).code ?? 'RECEIPT_DOWNLOAD_FAILED';
+    const status = code === 'FORBIDDEN' ? 403 : code === 'RECEIPT_TOKEN_EXPIRED' ? 410 : 404;
+    res.status(status).json(
+      correlatedError(ctx, code, err instanceof Error ? err.message : 'Receipt download failed'),
     );
   }
 }

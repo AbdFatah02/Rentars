@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import { Transaction } from '@stellar/stellar-sdk';
 import { WalletAuthService } from '@/services/wallet.service.js';
 import { getSorobanServer, simulateTransaction } from '@/blockchain/soroban.js';
+import { getStellarNetworkConfig } from '@/blockchain/config.js';
 import type { AuthRequest } from '@/middleware/auth.middleware.js';
 
 const walletAuthService = new WalletAuthService();
@@ -10,7 +11,51 @@ function sendFailure(res: Response, result: { error?: string; code?: string; sta
   res.status(result.statusCode ?? fallback).json({ error: result.error, code: result.code });
 }
 
+/**
+ * Extracts the wallet's network identity from the request (header or body) and
+ * compares it against the backend's configured Stellar network. Returns an
+ * explicit mismatch error when the wallet is on a different network.
+ */
+function resolveWalletNetwork(req: Request): { network?: string; networkPassphrase?: string } {
+  const body = (req.body ?? {}) as { network?: string; networkPassphrase?: string };
+  const headerNetwork = req.header('x-stellar-network');
+  const headerPassphrase = req.header('x-stellar-network-passphrase');
+  return {
+    network: body.network ?? headerNetwork ?? undefined,
+    networkPassphrase: body.networkPassphrase ?? headerPassphrase ?? undefined,
+  };
+}
+
+function assertNetworkMatch(
+  req: Request,
+  res: Response,
+): { ok: true } | { ok: false } {
+  const config = getStellarNetworkConfig();
+  const { network, networkPassphrase } = resolveWalletNetwork(req);
+
+  const networkMismatch =
+    network !== undefined &&
+    network.toLowerCase() !== config.network.toLowerCase();
+  const passphraseMismatch =
+    networkPassphrase !== undefined && networkPassphrase !== config.networkPassphrase;
+
+  if (networkMismatch || passphraseMismatch) {
+    res.status(409).json({
+      error: `Wallet network mismatch: expected ${config.network} (${config.networkPassphrase}), received ${
+        network ?? networkPassphrase
+      }`,
+      code: 'NETWORK_MISMATCH',
+      expectedNetwork: config.network,
+      expectedNetworkPassphrase: config.networkPassphrase,
+    });
+    return { ok: false };
+  }
+
+  return { ok: true };
+}
+
 export async function walletChallenge(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const { address } = req.body;
 
   const result = await walletAuthService.generateChallenge(address);
@@ -24,6 +69,7 @@ export async function walletChallenge(req: Request, res: Response): Promise<void
 }
 
 export async function walletVerify(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const { address, challenge, signature } = req.body;
 
   const result = await walletAuthService.verifySignature(address, challenge, signature);
@@ -38,6 +84,7 @@ export async function walletVerify(req: Request, res: Response): Promise<void> {
 
 /** POST /auth/wallet/link/challenge — authenticated. Issues a link challenge bound to the caller. */
 export async function walletLinkChallenge(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const userId = (req as AuthRequest).userId;
   const { address } = req.body;
 
@@ -53,6 +100,7 @@ export async function walletLinkChallenge(req: Request, res: Response): Promise<
 
 /** POST /auth/wallet/link — authenticated. Requires a fresh signed link challenge. */
 export async function walletLink(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const userId = (req as AuthRequest).userId;
   const { address, challenge, signature } = req.body;
 
@@ -68,6 +116,7 @@ export async function walletLink(req: Request, res: Response): Promise<void> {
 
 /** POST /auth/wallet/unlink/challenge — authenticated. Issues an unlink challenge for the linked wallet. */
 export async function walletUnlinkChallenge(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const userId = (req as AuthRequest).userId as string;
 
   const result = await walletAuthService.generateUnlinkChallenge(userId);
@@ -82,6 +131,7 @@ export async function walletUnlinkChallenge(req: Request, res: Response): Promis
 
 /** POST /auth/wallet/unlink — authenticated. Requires a fresh signed unlink challenge. */
 export async function walletUnlink(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const userId = (req as AuthRequest).userId;
   const { address, challenge, signature } = req.body;
 
@@ -100,6 +150,7 @@ export async function walletUnlink(req: Request, res: Response): Promise<void> {
  * and returns a fee estimate and diagnostics without signing or submitting.
  */
 export async function walletSimulate(req: Request, res: Response): Promise<void> {
+  if (!assertNetworkMatch(req, res).ok) return;
   const { transactionXDr } = req.body as { transactionXDr?: string };
 
   if (!transactionXDr || typeof transactionXDr !== 'string') {
@@ -107,9 +158,11 @@ export async function walletSimulate(req: Request, res: Response): Promise<void>
     return;
   }
 
+  const networkConfig = getStellarNetworkConfig();
+
   let tx: Transaction;
   try {
-    tx = new Transaction(transactionXDr, process.env.STELLAR_NETWORK_PASSPHRASE ?? 'Test Stellar Network ; December 2015');
+    tx = new Transaction(transactionXDr, networkConfig.networkPassphrase);
   } catch {
     res.status(400).json({ error: 'Invalid transaction XDR' });
     return;

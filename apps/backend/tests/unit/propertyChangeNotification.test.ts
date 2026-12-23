@@ -341,3 +341,188 @@ describe('notifyBookedTenantsOfPropertyChange', () => {
     expect(result.error).toContain('Connection timeout');
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8–9. updateProperty — cosmetic vs material fan-out gate
+//
+// updateProperty() calls notifyBookedTenantsOfPropertyChange via a dynamic
+// import().  We stub the entire notification.service module so we can track
+// whether the fan-out function is invoked, then import the real property
+// service after the stub is in place.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const notifyTenantsStub = mock(async () => ({ success: true, data: { notified: 0 } }));
+
+mock.module('../../src/services/notification.service.js', () => ({
+  notifyBookedTenantsOfPropertyChange: notifyTenantsStub,
+  notifyHostFollowers:                 mock(async () => ({ success: true, data: { notified: 0 } })),
+  notifyMatchingSavedSearches:         mock(async () => ({ success: true, data: { notified: 0 } })),
+  enqueueNotificationOutbox:           mock(async () => ({ success: true })),
+  shouldSendInApp:                     mock(async () => true),
+}));
+
+// savedSearch service is also dynamically imported — stub it to avoid import errors.
+mock.module('../../src/services/savedSearch.service.js', () => ({
+  notifyMatchingSavedSearches: mock(async () => ({ success: true })),
+}));
+
+const { updateProperty } = await import('../../src/services/property.service.js');
+
+// ─── Shared property row returned by both SELECT (before) and UPDATE ──────────
+
+const EXISTING_PROPERTY = {
+  id:             'prop-fan-out',
+  title:          'Loft',
+  slug:           'loft-city-abc123',
+  address:        '1 Main St',
+  city:           'Testville',
+  country:        'US',
+  status:         'available',
+  owner_id:       'host-1',
+  check_in_time:  '15:00',
+  check_out_time: '11:00',
+  min_nights:     1,
+  max_nights:     30,
+  max_guests:     4,
+  pets_allowed:   false,
+  smoking_allowed: false,
+  events_allowed:  false,
+  quiet_hours_start: null,
+  quiet_hours_end:   null,
+  additional_rules:  null,
+  amenities:         ['wifi'],
+  price_per_night:   100,
+  bedrooms:          1,
+  bathrooms:         1,
+  description:       'A nice loft',
+  property_type:     'apartment',
+  draft_status:      null,
+  moderation_state:  'approved',
+  deleted_at:        null,
+  average_rating:    null,
+  featured_until:    null,
+  on_chain_id:       null,
+  created_at:        '2026-01-01T00:00:00Z',
+  updated_at:        '2026-01-01T00:00:00Z',
+};
+
+describe('updateProperty — material-change fan-out gate', () => {
+  beforeEach(() => {
+    notifyTenantsStub.mockClear();
+    mockFromImpl.mockClear();
+
+    // Default: SELECT (before-snapshot) and UPDATE both succeed.
+    mockFromImpl.mockImplementation((table: string) => {
+      if (table === 'properties') {
+        const node: ChainNode = {};
+        const chainable = [
+          'select', 'update', 'insert',
+          'eq', 'neq', 'gte', 'in', 'order', 'limit', 'is', 'not',
+        ];
+        for (const m of chainable) {
+          node[m] = mock(() => node);
+        }
+        node['single'] = mock(async () => ({ data: { ...EXISTING_PROPERTY }, error: null }));
+        node['then']   = (resolve: (v: unknown) => unknown) =>
+          Promise.resolve({ data: { ...EXISTING_PROPERTY }, error: null }).then(resolve);
+        return node;
+      }
+      if (table === 'property_versions') {
+        return chain({ data: null, error: null });
+      }
+      return chain({ data: null, error: null });
+    });
+  });
+
+  it('does NOT call notifyBookedTenantsOfPropertyChange when only cosmetic fields change', async () => {
+    // description and title are not in MATERIAL_PROPERTY_FIELDS
+    const result = await updateProperty(
+      'prop-fan-out',
+      { description: 'Updated description', title: 'New Title' },
+      'host-1',
+    );
+
+    expect(result.success).toBe(true);
+
+    // Give the fire-and-forget dynamic import a tick to settle
+    await new Promise<void>((r) => setTimeout(r, 10));
+
+    expect(notifyTenantsStub).not.toHaveBeenCalled();
+  });
+
+  it('calls notifyBookedTenantsOfPropertyChange when a material field changes', async () => {
+    // check_in_time IS in MATERIAL_PROPERTY_FIELDS
+    const updatedProperty = { ...EXISTING_PROPERTY, check_in_time: '16:00' };
+
+    mockFromImpl.mockImplementation((table: string) => {
+      if (table === 'properties') {
+        let callCount = 0;
+        const node: ChainNode = {};
+        const chainable = [
+          'select', 'update', 'insert',
+          'eq', 'neq', 'gte', 'in', 'order', 'limit', 'is', 'not',
+        ];
+        for (const m of chainable) {
+          node[m] = mock(() => node);
+        }
+        node['single'] = mock(async () => {
+          callCount++;
+          // First .single() is the before-snapshot SELECT; second is the UPDATE result
+          const row = callCount === 1 ? EXISTING_PROPERTY : updatedProperty;
+          return { data: { ...row }, error: null };
+        });
+        node['then'] = (resolve: (v: unknown) => unknown) =>
+          Promise.resolve({ data: { ...updatedProperty }, error: null }).then(resolve);
+        return node;
+      }
+      if (table === 'property_versions') {
+        return chain({ data: null, error: null });
+      }
+      return chain({ data: null, error: null });
+    });
+
+    const result = await updateProperty(
+      'prop-fan-out',
+      { check_in_time: '16:00' },
+      'host-1',
+    );
+
+    expect(result.success).toBe(true);
+
+    // The dynamic import runs asynchronously — wait a tick before asserting
+    await new Promise<void>((r) => setTimeout(r, 50));
+
+    expect(notifyTenantsStub).toHaveBeenCalledTimes(1);
+    const callArgs = notifyTenantsStub.mock.calls[0][0] as Record<string, unknown>;
+    expect(callArgs.propertyId).toBe('prop-fan-out');
+    expect(Array.isArray(callArgs.changeSummary)).toBe(true);
+    // The summary must reference the changed field
+    const summary = callArgs.changeSummary as Array<{ field: string }>;
+    expect(summary.some((c) => c.field === 'check_in_time')).toBe(true);
+  });
+
+  it('does NOT fan-out when the payload is empty', async () => {
+    // updateProperty returns early for empty payloads, no notification fired
+    const result = await updateProperty('prop-fan-out', {}, 'host-1');
+
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/no fields/i);
+    expect(notifyTenantsStub).not.toHaveBeenCalled();
+  });
+
+  it('does NOT fan-out for a no-op update (all submitted values match current state)', async () => {
+    // Submitting the exact same check_in_time that is already stored
+    const result = await updateProperty(
+      'prop-fan-out',
+      { check_in_time: '15:00' }, // unchanged from EXISTING_PROPERTY
+      'host-1',
+    );
+
+    // Update may succeed (service writes to DB regardless)
+    if (result.success) {
+      await new Promise<void>((r) => setTimeout(r, 50));
+      // buildPropertyChangeSummary should produce zero changes → no fan-out
+      expect(notifyTenantsStub).not.toHaveBeenCalled();
+    }
+  });
+});

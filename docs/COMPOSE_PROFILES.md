@@ -11,6 +11,7 @@ connectivity after startup.
 | Profile | Command | Services | Ports |
 |---|---|---|---|
 | **Full-stack dev** | `docker compose up` (repo root) | web, api, redis | 3001, 3000, 6379 |
+| **Integration** | `docker compose -f docker-compose.yml -f docker-compose.integration.yml up -d --wait` | web, api, redis | 3001, 3000, 6379 |
 | **Backend dev only** | `docker compose up` (apps/backend) | api, redis | 3000, 6379 |
 | **Frontend dev only** | `docker compose up` (apps/web) | web | 3001 |
 | **Backend prod-like** | `docker compose -f apps/backend/docker-compose.prod.yml up -d` | api, redis | 3000 (redis internal only) |

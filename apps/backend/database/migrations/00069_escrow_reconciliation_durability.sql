@@ -251,3 +251,134 @@ CREATE TRIGGER trg_bookings_escrow_terminal_requires_evidence
   BEFORE INSERT OR UPDATE OF escrow_state, escrow_terminal_evidence_id ON bookings
   FOR EACH ROW
   EXECUTE FUNCTION bookings_escrow_terminal_requires_evidence();
+
+-- ---------------------------------------------------------------------------
+-- #957 / Issue 060: Safe fallback behavior for escrow-provider outages
+-- ---------------------------------------------------------------------------
+--
+-- During a Trustless Work / Stellar outage a booking reservation must be
+-- separable from escrow confirmation:
+--   * A booking may be reserved (hold) without any escrow confirmation. It is
+--     never marked paid/escrowed until verified evidence exists.
+--   * Unpaid holds expire according to a bounded policy and are released.
+--   * Only operations that are safe to defer are queued; each queued operation
+--     carries a stable idempotency key so recovery never duplicates work.
+--   * Provider availability and reconciliation state are surfaced to users and
+--     operators via explicit status fields.
+--
+-- Forward-only, additive, idempotent.
+
+-- Provider availability / circuit breaker state, observable by operators.
+CREATE TABLE IF NOT EXISTS escrow_provider_health (
+  provider TEXT PRIMARY KEY,
+  availability TEXT NOT NULL DEFAULT 'unknown',
+  circuit_state TEXT NOT NULL DEFAULT 'closed',
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_success_at TIMESTAMPTZ,
+  last_failure_at TIMESTAMPTZ,
+  last_error_class TEXT,
+  opened_at TIMESTAMPTZ,
+  next_probe_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT escrow_provider_health_availability_chk
+    CHECK (availability IN ('available', 'degraded', 'unavailable', 'unknown')),
+  CONSTRAINT escrow_provider_health_circuit_chk
+    CHECK (circuit_state IN ('closed', 'open', 'half_open'))
+);
+
+COMMENT ON TABLE escrow_provider_health IS
+  'Operational health signal for escrow providers (Trustless Work / Stellar) and circuit breaker state. #957';
+COMMENT ON COLUMN escrow_provider_health.availability IS
+  'available | degraded | unavailable | unknown. Surfaced to users and operators. #957';
+COMMENT ON COLUMN escrow_provider_health.circuit_state IS
+  'closed | open | half_open. Open circuit short-circuits synchronous provider calls. #957';
+
+-- Durable deferred operations queue. Only operations that are safe to defer
+-- (escrow create/release/refund, reconciliation) are enqueued here. Each row
+-- carries a stable idempotency key so recovery cannot duplicate work.
+CREATE TABLE IF NOT EXISTS escrow_deferred_operations (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  booking_id UUID NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+  operation_type TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  payload_fingerprint TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued',
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 8,
+  next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_error_class TEXT,
+  last_error_message TEXT,
+  correlation_id TEXT,
+  operation_id TEXT,
+  enqueued_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT escrow_deferred_operations_idempotency_key_uniq
+    UNIQUE (idempotency_key),
+  CONSTRAINT escrow_deferred_operations_type_chk
+    CHECK (operation_type IN ('create', 'release', 'refund', 'reconcile')),
+  CONSTRAINT escrow_deferred_operations_state_chk
+    CHECK (state IN ('queued', 'in_progress', 'succeeded', 'failed', 'abandoned'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_escrow_deferred_operations_due
+  ON escrow_deferred_operations (next_attempt_at)
+  WHERE state IN ('queued', 'in_progress');
+CREATE INDEX IF NOT EXISTS idx_escrow_deferred_operations_booking
+  ON escrow_deferred_operations (booking_id);
+
+COMMENT ON TABLE escrow_deferred_operations IS
+  'Durable queue of escrow operations safe to defer during provider outages; idempotency_key prevents duplicates on recovery. #957';
+COMMENT ON COLUMN escrow_deferred_operations.idempotency_key IS
+  'Stable idempotency key; UNIQUE so recovery never enqueues or executes the same operation twice. #957';
+COMMENT ON COLUMN escrow_deferred_operations.payload_fingerprint IS
+  'Hash of the deferred payload to detect divergent retries. #957';
+COMMENT ON COLUMN escrow_deferred_operations.state IS
+  'queued | in_progress | succeeded | failed | abandoned. #957';
+
+-- Reservation / hold and provider-status fields on bookings so a reservation
+-- never implies funds are held or escrowed.
+ALTER TABLE bookings
+  ADD COLUMN IF NOT EXISTS reservation_state TEXT NOT NULL DEFAULT 'none',
+  ADD COLUMN IF NOT EXISTS reservation_expires_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS reservation_released_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS escrow_provider_status TEXT NOT NULL DEFAULT 'unknown',
+  ADD COLUMN IF NOT EXISTS escrow_provider_status_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS escrow_deferred_operation_id UUID
+    REFERENCES escrow_deferred_operations(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS escrow_reconciliation_state TEXT NOT NULL DEFAULT 'none';
+
+COMMENT ON COLUMN bookings.reservation_state IS
+  'none | held | confirmed | expired | released. A held reservation does NOT imply funds are held or escrowed. #957';
+COMMENT ON COLUMN bookings.reservation_expires_at IS
+  'When an unpaid hold expires and is released according to policy. #957';
+COMMENT ON COLUMN bookings.reservation_released_at IS
+  'When the unpaid hold was released/expired. #957';
+COMMENT ON COLUMN bookings.escrow_provider_status IS
+  'unknown | pending | confirmed | deferred | unavailable. Surfaced to users; never implies paid/escrowed without evidence. #957';
+COMMENT ON COLUMN bookings.escrow_reconciliation_state IS
+  'none | pending | in_progress | reconciled | manual_review. Operator-facing reconciliation state. #957';
+
+-- Guard: a booking must never be marked paid/escrowed while the provider is
+-- unavailable or while escrow is only deferred. Prevents false paid state.
+CREATE OR REPLACE FUNCTION bookings_escrow_no_false_paid_state()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.escrow_provider_status = 'confirmed'
+     AND NEW.escrow_terminal_evidence_id IS NULL
+     AND NEW.escrow_state IS DISTINCT FROM 'funded'
+     AND NEW.escrow_state IS DISTINCT FROM 'in_progress'
+     AND NEW.escrow_state IS DISTINCT FROM 'released'
+     AND NEW.escrow_state IS DISTINCT FROM 'refunded' THEN
+    RAISE EXCEPTION
+      'escrow_provider_status confirmed requires verified escrow evidence (#957)';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_bookings_escrow_no_false_paid_state ON bookings;
+CREATE TRIGGER trg_bookings_escrow_no_false_paid_state
+  BEFORE INSERT OR UPDATE OF escrow_provider_status, escrow_state ON bookings
+  FOR EACH ROW
+  EXECUTE FUNCTION bookings_escrow_no_false_paid_state();

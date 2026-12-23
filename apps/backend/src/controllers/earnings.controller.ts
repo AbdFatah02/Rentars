@@ -14,7 +14,7 @@ import {
   parseDateRange,
   type DateRangeMetadata,
 } from '@/services/analytics/date-range.service.js';
-import { EARNINGS_METRIC_DEFINITIONS } from '@/services/analytics/metric-definitions.js';
+import { EARNINGS_METRIC_DEFINITIONS } from '@/services/analytics/host-metrics.js';
 
 const earningsService = new EarningsService();
 
@@ -29,9 +29,8 @@ function validateDateParams(
   timezone?: unknown,
 ): DateRangeMetadata | null {
   const parsed = parseDateRange({ from, to, timezone });
-  return parsed.success ? parsed.data : null;
+  return parsed.success ? parsed.data.meta : null;
 }
-======
 
 function parseCurrency(value: unknown): LedgerCurrency | null {
   if (value === undefined) return 'USDC';
@@ -70,6 +69,7 @@ export async function getHostEarnings(req: AuthRequest, res: Response): Promise<
   const result = await earningsService.getReconciledEarnings(hostId, {
     from: range.from,
     to: range.to,
+    timezone: range.timezone,
     currency: 'USDC',
   });
   if (!result.success) {
@@ -86,7 +86,6 @@ export async function getHostEarnings(req: AuthRequest, res: Response): Promise<
     },
   });
 }
-======
 
 /**
  * GET /api/v1/host/ledger?from=&to=&currency=USDC&page=1&limit=50
@@ -109,7 +108,7 @@ export async function getLedgerEntries(req: AuthRequest, res: Response): Promise
 
   const range = validateDateParams(from, to, timezone);
   if (!range) {
-    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD or ISO-8601)' });
+    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD)' });
     return;
   }
   const parsedCurrency = parseCurrency(currency);
@@ -123,7 +122,7 @@ export async function getLedgerEntries(req: AuthRequest, res: Response): Promise
 
   const result = await listLedgerEntries(
     hostId,
-    { from: range.from, to: range.to, currency: parsedCurrency },
+    { from: range.start, to: range.toInclusive, currency: parsedCurrency },
     page,
     limit,
   );
@@ -142,7 +141,6 @@ export async function getLedgerEntries(req: AuthRequest, res: Response): Promise
     },
   });
 }
-======
 
 /**
  * GET /api/v1/host/ledger/balance?from=&to=&currency=USDC
@@ -167,7 +165,7 @@ export async function getLedgerBalance(req: AuthRequest, res: Response): Promise
 
   const range = validateDateParams(from, to, timezone);
   if (!range) {
-    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD or ISO-8601)' });
+    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD)' });
     return;
   }
   const parsedCurrency = parseCurrency(currency);
@@ -178,7 +176,7 @@ export async function getLedgerBalance(req: AuthRequest, res: Response): Promise
 
   const result = await getHostLedgerBalance(
     hostId,
-    { from: range.from, to: range.to, currency: parsedCurrency },
+    { from: range.start, to: range.toInclusive, currency: parsedCurrency },
   );
 
   if (!result.success) {
@@ -195,7 +193,6 @@ export async function getLedgerBalance(req: AuthRequest, res: Response): Promise
     },
   });
 }
-======
 
 /**
  * GET /api/v1/host/ledger/reconcile?from=&to=&currency=USDC
@@ -219,7 +216,7 @@ export async function getReconciliationReport(req: AuthRequest, res: Response): 
 
   const range = validateDateParams(from, to, timezone);
   if (!range) {
-    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD or ISO-8601)' });
+    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD)' });
     return;
   }
   const parsedCurrency = parseCurrency(currency);
@@ -230,7 +227,7 @@ export async function getReconciliationReport(req: AuthRequest, res: Response): 
 
   const result = await reconcileHostLedger(
     hostId,
-    { from: range.from, to: range.to, currency: parsedCurrency },
+    { from: range.start, to: range.toInclusive, currency: parsedCurrency },
   );
 
   if (!result.success) {
@@ -247,10 +244,7 @@ export async function getReconciliationReport(req: AuthRequest, res: Response): 
     },
   });
 }
-======
 
-/**
- * POST /api/v1/admin/host/:hostId/ledger/adjustment
 /**
  * GET /api/v1/host/earnings/export?from=YYYY-MM-DD&to=YYYY-MM-DD&currency=USDC
  *
@@ -266,15 +260,16 @@ export async function getEarningsExport(req: AuthRequest, res: Response): Promis
     return;
   }
 
-  const { from, to, currency } = req.query as {
+  const { from, to, currency, timezone } = req.query as {
     from?: string;
     to?: string;
     currency?: string;
+    timezone?: string;
   };
 
-  const dates = validateDateParams(from, to);
+  const dates = validateDateParams(from, to, timezone);
   if (!dates) {
-    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD or ISO-8601)' });
+    res.status(422).json({ error: 'from and to are required (YYYY-MM-DD)' });
     return;
   }
   const parsedCurrency = parseCurrency(currency);
@@ -283,11 +278,14 @@ export async function getEarningsExport(req: AuthRequest, res: Response): Promis
     return;
   }
 
-  const filter = { ...dates, currency: parsedCurrency };
+  // Earnings take calendar dates in the requested timezone; the ledger takes the
+  // exact window bounds. Both come from the same parsed window.
+  const period = { from: dates.from, to: dates.to, timezone: dates.timezone, currency: parsedCurrency };
+  const ledgerFilter = { from: dates.start, to: dates.toInclusive, currency: parsedCurrency };
 
   const [summaryResult, entriesResult] = await Promise.all([
-    earningsService.getReconciledEarnings(hostId, filter),
-    listLedgerEntries(hostId, filter, 1, 1000),
+    earningsService.getReconciledEarnings(hostId, period),
+    listLedgerEntries(hostId, ledgerFilter, 1, 1000),
   ]);
 
   if (!summaryResult.success) {

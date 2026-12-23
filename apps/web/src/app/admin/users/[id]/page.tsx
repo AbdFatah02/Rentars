@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { UserModerationPanel } from '@/components/admin/UserModerationPanel';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
@@ -26,6 +27,8 @@ interface UserDetail {
     status: string;
     created_at: string;
     email_verified: boolean;
+    suspended_at?: string | null;
+    suspension_reason?: string | null;
   };
   bookings: Booking[];
 }
@@ -36,9 +39,9 @@ export default function AdminUserDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const loadDetail = useCallback(() => {
     const token = localStorage.getItem('token');
-    fetch(`${API_URL}/api/v1/admin/users/${id}`, {
+    return fetch(`${API_URL}/api/v1/admin/users/${id}`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((r) => r.json())
@@ -46,6 +49,10 @@ export default function AdminUserDetailPage() {
       .catch(() => setError('Failed to load user detail'))
       .finally(() => setLoading(false));
   }, [id]);
+
+  useEffect(() => {
+    loadDetail();
+  }, [loadDetail]);
 
   if (loading) return <p className="text-gray-500">Loading...</p>;
   if (error) return <p className="text-red-500">{error}</p>;
@@ -77,6 +84,14 @@ export default function AdminUserDetailPage() {
           <div><span className="text-gray-500">Joined:</span> {new Date(user.created_at).toLocaleDateString()}</div>
         </CardContent>
       </Card>
+
+      <UserModerationPanel
+        userId={user.id}
+        status={user.status ?? 'active'}
+        suspendedAt={user.suspended_at}
+        suspensionReason={user.suspension_reason}
+        onChanged={loadDetail}
+      />
 
       <section aria-labelledby="booking-history-title">
         <h2 id="booking-history-title" className="text-lg font-semibold text-gray-900 mb-3">

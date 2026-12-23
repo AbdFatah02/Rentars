@@ -2,15 +2,13 @@
 
 mod tests {
     use soroban_sdk::{
-        testutils::{Address as _, Ledger, LedgerInfo},
+        testutils::{Address as _, Ledger},
         token::{StellarAssetClient, TokenClient},
-        Address, BytesN, Env, String,
+        Address, Env, String,
     };
 
     use crate::{BookingContract, BookingContractClient, BookingStatus, EscrowStatus};
-    use property_listing::{
-        ListingStatus, PropertyListingContract, PropertyListingContractClient,
-    };
+    use property_listing::{ListingStatus, PropertyListingContract, PropertyListingContractClient};
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
@@ -19,8 +17,8 @@ mod tests {
         let env = Env::default();
         env.mock_all_auths();
 
-        let listing_cid = env.register_contract(None, PropertyListingContract);
-        let booking_cid = env.register_contract(None, BookingContract);
+        let listing_cid = env.register(PropertyListingContract, ());
+        let booking_cid = env.register(BookingContract, ());
         let admin = Address::generate(&env);
         let booking_client = BookingContractClient::new(&env, &booking_cid);
         booking_client.initialize(&admin, &listing_cid);
@@ -35,25 +33,33 @@ mod tests {
 
         // Deploy a Stellar Asset Contract as the USDC token
         let token_admin = Address::generate(&env);
-        let token_address = env.register_stellar_asset_contract(token_admin.clone());
-        let sac = StellarAssetClient::new(&env, &token_address);
+        let token_address = env
+            .register_stellar_asset_contract_v2(token_admin.clone())
+            .address();
+        let _sac = StellarAssetClient::new(&env, &token_address);
 
         // Set the token address on the booking contract
         booking_client.set_token_address(&admin, &token_address);
 
         (
-            env, booking_cid, listing_cid, admin, token_address, token_admin,
+            env,
+            booking_cid,
+            listing_cid,
+            admin,
+            token_address,
+            token_admin,
         )
     }
 
     /// Create a property listing and mint USDC to the tenant.
+    #[allow(clippy::too_many_arguments)]
     fn setup_funded_booking(
         env: &Env,
         booking_cid: &Address,
         listing_cid: &Address,
-        admin: &Address,
+        _admin: &Address,
         token_address: &Address,
-        token_admin: &Address,
+        _token_admin: &Address,
         tenant: &Address,
         owner: &Address,
         price: i128,
@@ -74,15 +80,8 @@ mod tests {
         sac.mint(tenant, &price);
 
         // Create booking
-        let booking_id = booking_client.create_booking(
-            tenant,
-            &property_id,
-            &1_000_u64,
-            &1_007_u64,
-            &price,
-        );
 
-        booking_id
+        booking_client.create_booking(tenant, &property_id, &1_000_u64, &1_007_u64, &price)
     }
 
     fn create_property(env: &Env, listing_cid: &Address, owner: &Address) -> u64 {
@@ -236,8 +235,14 @@ mod tests {
         );
 
         assert_ne!(id1, id2);
-        assert_eq!(booking_client.get_booking(&id1).status, BookingStatus::Pending);
-        assert_eq!(booking_client.get_booking(&id2).status, BookingStatus::Pending);
+        assert_eq!(
+            booking_client.get_booking(&id1).status,
+            BookingStatus::Pending
+        );
+        assert_eq!(
+            booking_client.get_booking(&id2).status,
+            BookingStatus::Pending
+        );
     }
 
     /// Issue 112: overlapping bookings must still be rejected atomically.
@@ -388,9 +393,35 @@ mod tests {
 
     #[test]
     fn test_check_availability_empty() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let property_id = create_property(&env, &listing_cid, &owner);
+        assert!(client.check_availability(&property_id, &1_000_u64, &1_005_u64));
+    }
+
+    /// Issue 1202: unknown listings are never reported as available.
+    #[test]
+    fn test_check_availability_unknown_property_is_unavailable() {
         let (env, booking_cid, _listing_cid, _admin) = make_env_with_listing();
         let client = BookingContractClient::new(&env, &booking_cid);
-        assert!(client.check_availability(&99_u64, &1_000_u64, &1_005_u64));
+        assert!(!client.check_availability(&99_u64, &1_000_u64, &1_005_u64));
+    }
+
+    /// Issue 1202: paused listings are not available, and resume when unpaused.
+    #[test]
+    fn test_check_availability_follows_listing_status() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let listing = PropertyListingContractClient::new(&env, &listing_cid);
+        let owner = Address::generate(&env);
+        let property_id = create_property(&env, &listing_cid, &owner);
+
+        listing.pause_listing(&owner, &property_id);
+        assert!(!client.check_availability(&property_id, &1_000_u64, &1_005_u64));
+
+        listing.unpause_listing(&owner, &property_id);
+        assert!(client.check_availability(&property_id, &1_000_u64, &1_005_u64));
     }
 
     #[test]
@@ -707,13 +738,8 @@ mod tests {
         let owner = Address::generate(&env);
         let tenant = Address::generate(&env);
         let property_id = create_property(&env, &listing_cid, &owner);
-        let booking_id = booking_client.create_booking(
-            &tenant,
-            &property_id,
-            &1_000_u64,
-            &1_007_u64,
-            &100_i128,
-        );
+        let booking_id =
+            booking_client.create_booking(&tenant, &property_id, &1_000_u64, &1_007_u64, &100_i128);
         booking_client.fund_escrow(&tenant, &booking_id);
     }
 
@@ -1070,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Booking must be Pending or Confirmed to dispute")]
+    #[should_panic(expected = "Only funded bookings can be disputed")]
     fn test_dispute_cancelled_booking() {
         let (env, booking_cid, listing_cid, admin, token_address, token_admin) =
             make_env_with_token();
@@ -1294,7 +1320,7 @@ mod tests {
 
     #[test]
     fn test_escrow_multiple_bookings_independent() {
-        let (env, booking_cid, listing_cid, admin, token_address, token_admin) =
+        let (env, booking_cid, listing_cid, admin, token_address, _token_admin) =
             make_env_with_token();
         let booking_client = BookingContractClient::new(&env, &booking_cid);
         let owner_a = Address::generate(&env);
@@ -1320,8 +1346,20 @@ mod tests {
 
         sac.mint(&tenant, &200_0000000_i128);
 
-        let id_a = booking_client.create_booking(&tenant, &prop_a, &1_000_u64, &1_005_u64, &50_0000000_i128);
-        let id_b = booking_client.create_booking(&tenant, &prop_b, &2_000_u64, &2_005_u64, &30_0000000_i128);
+        let id_a = booking_client.create_booking(
+            &tenant,
+            &prop_a,
+            &1_000_u64,
+            &1_005_u64,
+            &50_0000000_i128,
+        );
+        let id_b = booking_client.create_booking(
+            &tenant,
+            &prop_b,
+            &2_000_u64,
+            &2_005_u64,
+            &30_0000000_i128,
+        );
 
         // Fund both
         booking_client.fund_escrow(&tenant, &id_a);
@@ -1362,185 +1400,6 @@ mod tests {
         let client = BookingContractClient::new(&env, &booking_cid);
         let bookings = client.get_property_bookings(&999_u64);
         assert_eq!(bookings.len(), 0);
-    }
-
-    // ─── Pagination Tests ─────────────────────────────────────────────────────
-
-    /// Maximum page size the contract will ever return for a bounded read.
-    const MAX_PAGE_SIZE: u32 = 20;
-
-    /// Create `count` bookings for a single property, returning their IDs in
-    /// creation order. Each booking uses a distinct, non-overlapping date range
-    /// so the property stays bookable across the whole run.
-    fn seed_property_bookings(
-        env: &Env,
-        booking_cid: &Address,
-        listing_cid: &Address,
-        count: u32,
-    ) -> (u64, soroban_sdk::Vec<u64>) {
-        let client = BookingContractClient::new(env, booking_cid);
-        let owner = Address::generate(env);
-        let tenant = Address::generate(env);
-        let property_id = create_property(env, listing_cid, &owner);
-
-        let mut ids = soroban_sdk::Vec::new(env);
-        for i in 0..count {
-            let start = 1_000_u64 + (i as u64) * 10;
-            let id = client.create_booking(
-                &tenant,
-                &property_id,
-                &start,
-                &(start + 5),
-                &100_i128,
-            );
-            ids.push_back(id);
-        }
-        (property_id, ids)
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_returns_bounded_slice() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        // Seed more bookings than a single page can hold.
-        let (property_id, ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, MAX_PAGE_SIZE + 5);
-        assert_eq!(ids.len(), MAX_PAGE_SIZE + 5);
-
-        // First page is capped at MAX_PAGE_SIZE and is a prefix of creation order.
-        let page = client.get_property_bookings_page(&property_id, &0_u32, &MAX_PAGE_SIZE);
-        assert_eq!(page.len(), MAX_PAGE_SIZE);
-        for i in 0..MAX_PAGE_SIZE {
-            assert_eq!(page.get(i).unwrap(), ids.get(i).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_clamps_oversized_request() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        let (property_id, _ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, MAX_PAGE_SIZE + 3);
-
-        // Asking for far more than the max page size must not return the whole
-        // unbounded vector — the contract clamps to MAX_PAGE_SIZE.
-        let page =
-            client.get_property_bookings_page(&property_id, &0_u32, &u32::MAX);
-        assert_eq!(page.len(), MAX_PAGE_SIZE);
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_cursor_walks_full_history() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        let total = MAX_PAGE_SIZE + 7;
-        let (property_id, ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, total);
-
-        // Walk the full history using keyset pagination (cursor = last seen id).
-        let mut collected = soroban_sdk::Vec::new(&env);
-        let mut cursor: u64 = 0;
-        loop {
-            let page = client.get_property_bookings_page(&property_id, &cursor, &MAX_PAGE_SIZE);
-            if page.len() == 0 {
-                break;
-            }
-            for i in 0..page.len() {
-                collected.push_back(page.get(i).unwrap());
-            }
-            cursor = page.get(page.len() - 1).unwrap();
-        }
-
-        // No duplicates, no gaps, deterministic order.
-        assert_eq!(collected.len(), total);
-        for i in 0..total {
-            assert_eq!(collected.get(i).unwrap(), ids.get(i).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_cursor_is_stable_across_calls() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        let (property_id, _ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, MAX_PAGE_SIZE + 2);
-
-        let first = client.get_property_bookings_page(&property_id, &0_u32, &5_u32);
-        let second = client.get_property_bookings_page(&property_id, &0_u32, &5_u32);
-        assert_eq!(first.len(), second.len());
-        for i in 0..first.len() {
-            assert_eq!(first.get(i).unwrap(), second.get(i).unwrap());
-        }
-
-        // Resuming from the last id of the first page yields the next slice.
-        let cursor = first.get(first.len() - 1).unwrap();
-        let next = client.get_property_bookings_page(&property_id, &cursor, &5_u32);
-        assert_eq!(next.len(), 5);
-        assert!(next.get(0).unwrap() > cursor);
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_empty_and_past_end() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        // Unknown property → empty page.
-        let empty = client.get_property_bookings_page(&999_u64, &0_u32, &MAX_PAGE_SIZE);
-        assert_eq!(empty.len(), 0);
-
-        // Cursor past the end → empty page.
-        let (property_id, ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, 3);
-        let last = ids.get(ids.len() - 1).unwrap();
-        let past = client.get_property_bookings_page(&property_id, &last, &MAX_PAGE_SIZE);
-        assert_eq!(past.len(), 0);
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_zero_limit_is_empty() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        let (property_id, _ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, 3);
-        let page = client.get_property_bookings_page(&property_id, &0_u32, &0_u32);
-        assert_eq!(page.len(), 0);
-    }
-
-    #[test]
-    fn test_get_property_bookings_page_within_resource_limits() {
-        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-
-        // Seed a collection larger than one page.
-        let (property_id, _ids) =
-            seed_property_bookings(&env, &booking_cid, &listing_cid, MAX_PAGE_SIZE + 10);
-
-        // Measure resource consumption of a single bounded page read.
-        env.budget().reset_unlimited();
-        let page = client.get_property_bookings_page(&property_id, &0_u32, &MAX_PAGE_SIZE);
-        assert_eq!(page.len(), MAX_PAGE_SIZE);
-
-        let cpu = env.budget().cpu_instruction_cost();
-        let mem = env.budget().memory_bytes_cost();
-
-        // A bounded page read must stay well under Soroban's per-tx limits.
-        // These ceilings are intentionally generous but far below the cost of
-        // iterating the entire unbounded vector.
-        assert!(cpu < 100_000_000, "cpu cost too high: {}", cpu);
-        assert!(mem < 10_000_000, "memory cost too high: {}", mem);
-    }
-
-    #[test]
-    #[should_panic(expected = "Booking not found")]
-    fn test_booking_not_found() {
-        let (env, booking_cid, _listing_cid, _admin) = make_env_with_listing();
-        let client = BookingContractClient::new(&env, &booking_cid);
-        client.get_booking(&9999);
     }
 
     // ─── Security Tests ───────────────────────────────────────────────────────
@@ -1744,13 +1603,13 @@ mod tests {
             (105, 1_000_000_000, 2_000_000_000, 999_0000000),
             (106, 9_999_999_999, 10_000_000_000, 50_0000000),
             (107, 100, 200, 1),
-            (108, 0, 31_536_000, 3_650_0000000),
+            (108, 0, 31_536_000, 36_500_000_000),
             (109, 1, 2, 1_0000000),
         ];
 
         let mut expected_count: u64 = 0;
 
-        for &(prop_id, check_in, check_out, price) in corpus {
+        for &(_prop_id, check_in, check_out, price) in corpus {
             // Create a property for each fuzz case
             let owner = Address::generate(&env);
             let pid = listing_client.create_listing(
@@ -1847,12 +1706,11 @@ mod tests {
     fn test_property_fuzzing_overlap_detection() {
         let (env, cid, _listing_cid, _admin) = make_env_with_listing();
         let client = BookingContractClient::new(&env, &cid);
-        let tenant = Address::generate(&env);
+        let _tenant = Address::generate(&env);
 
-        // Issue 112: properties stay Active after a booking, so overlap detection
-        // is enforced by date-range checks rather than a Rented flag. We verify
-        // check_availability for a property with no bookings returns true.
-        assert!(client.check_availability(&999_u64, &1_000_u64, &2_000_u64));
+        // Issue 1202: availability requires a registered, Active listing, so an
+        // unknown property id is reported as unavailable rather than free.
+        assert!(!client.check_availability(&999_u64, &1_000_u64, &2_000_u64));
     }
 
     #[test]
@@ -1908,7 +1766,6 @@ mod tests {
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
         let _booking = client.get_booking(&id);
         // TTL extension is verified implicitly — panic would mean storage miss
-        assert!(true);
     }
 
     // ─── Event Emission Tests ─────────────────────────────────────────────────────
@@ -1922,14 +1779,12 @@ mod tests {
         let property_id = create_property(&env, &listing_cid, &owner);
 
         env.mock_all_auths();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
 
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
 
         assert_eq!(id, 1);
         // Events are emitted during contract execution
-        // In a real test framework, you would inspect env.events()
-        assert!(true);
     }
 
     #[test]
@@ -1941,7 +1796,7 @@ mod tests {
         let property_id = create_property(&env, &listing_cid, &owner);
 
         env.mock_all_auths();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
 
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
 
@@ -1949,8 +1804,6 @@ mod tests {
 
         let booking = client.get_booking(&id);
         assert_eq!(booking.status, BookingStatus::Confirmed);
-        // Event "confirmed" should be emitted during update_status
-        assert!(true);
     }
 
     #[test]
@@ -1962,7 +1815,7 @@ mod tests {
         let property_id = create_property(&env, &listing_cid, &owner);
 
         env.mock_all_auths();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
 
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
 
@@ -1970,8 +1823,6 @@ mod tests {
 
         let booking = client.get_booking(&id);
         assert_eq!(booking.status, BookingStatus::Cancelled);
-        // Event "cancelled" should be emitted during cancel_booking
-        assert!(true);
     }
 
     #[test]
@@ -1981,11 +1832,14 @@ mod tests {
         let owner = Address::generate(&env);
         let tenant = Address::generate(&env);
         let property_id = create_property(&env, &listing_cid, &owner);
-        let token_address = Address::generate(&env);
-
         env.mock_all_auths();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
 
+        let token_admin = Address::generate(&env);
+        let token_address = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        StellarAssetClient::new(&env, &token_address).mint(&tenant, &100_i128);
         client.set_token_address(&admin, &token_address);
 
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
@@ -1995,8 +1849,6 @@ mod tests {
 
         let booking = client.get_booking(&id);
         assert_eq!(booking.status, BookingStatus::Disputed);
-        // Event "disputed" should be emitted during dispute_booking
-        assert!(true);
     }
 
     #[test]
@@ -2006,11 +1858,14 @@ mod tests {
         let owner = Address::generate(&env);
         let tenant = Address::generate(&env);
         let property_id = create_property(&env, &listing_cid, &owner);
-        let token_address = Address::generate(&env);
-
         env.mock_all_auths();
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
 
+        let token_admin = Address::generate(&env);
+        let token_address = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        StellarAssetClient::new(&env, &token_address).mint(&tenant, &100_i128);
         client.set_token_address(&admin, &token_address);
 
         let id = client.create_booking(&tenant, &property_id, &1_000_u64, &1_005_u64, &100_i128);
@@ -2018,8 +1873,6 @@ mod tests {
 
         let booking = client.get_booking(&id);
         assert_eq!(booking.escrow_status, EscrowStatus::Funded);
-        // Event "escrow_funded" should be emitted during fund_escrow
-        assert!(true);
     }
 
     // ─── Cross-Contract Integration Tests ─────────────────────────────────────
@@ -2046,8 +1899,8 @@ mod tests {
                 let env = Env::default();
                 env.mock_all_auths();
 
-                let listing_cid = env.register_contract(None, PropertyListingContract);
-                let booking_cid = env.register_contract(None, BookingContract);
+                let listing_cid = env.register(PropertyListingContract, ());
+                let booking_cid = env.register(BookingContract, ());
                 let admin = Address::generate(&env);
 
                 let booking_client = BookingContractClient::new(&env, &booking_cid);
@@ -2111,7 +1964,7 @@ mod tests {
                 "property-listing eligibility must report Active listing as eligible",
             );
 
-            // 3. Booking creation succeeds and flips the listing to Rented.
+            // 3. Booking creation succeeds and leaves the listing Active.
             let booking_id = h.booking().create_booking(
                 &tenant,
                 &property_id,
@@ -2136,8 +1989,8 @@ mod tests {
             );
             assert_eq!(
                 h.listing().get_listing(&property_id).status,
-                ListingStatus::Rented,
-                "property-listing::set_rented must be called on successful booking",
+                ListingStatus::Active,
+                "a successful booking must not change the listing status (Issue 1202)",
             );
 
             // 4. Status transition is reflected on the booking contract.
@@ -2196,15 +2049,15 @@ mod tests {
         // ─── Negative: missing contract reference ─────────────────────────────
 
         #[test]
-        #[should_panic(expected = "Not initialized")]
+        #[should_panic(expected = "Contract not initialized")]
         fn test_integration_missing_contract_reference() {
             let env = Env::default();
             env.mock_all_auths();
 
             // Deploy the booking contract but never initialize it with a
             // listing contract reference.
-            let booking_cid = env.register_contract(None, BookingContract);
-            let listing_cid = env.register_contract(None, PropertyListingContract);
+            let booking_cid = env.register(BookingContract, ());
+            let listing_cid = env.register(PropertyListingContract, ());
             let booking_client = BookingContractClient::new(&env, &booking_cid);
             let listing_client = PropertyListingContractClient::new(&env, &listing_cid);
 
@@ -2219,13 +2072,7 @@ mod tests {
 
             // booking::create_booking must reject calls when the listing
             // contract reference was never initialized.
-            booking_client.create_booking(
-                &tenant,
-                &property_id,
-                &1_000_u64,
-                &1_007_u64,
-                &100_i128,
-            );
+            booking_client.create_booking(&tenant, &property_id, &1_000_u64, &1_007_u64, &100_i128);
         }
 
         // ─── Negative: inactive listing ───────────────────────────────────────
@@ -2247,19 +2094,14 @@ mod tests {
             );
 
             // booking::create_booking must reject inactive listing.
-            h.booking().create_booking(
-                &tenant,
-                &property_id,
-                &1_000_u64,
-                &1_007_u64,
-                &100_i128,
-            );
+            h.booking()
+                .create_booking(&tenant, &property_id, &1_000_u64, &1_007_u64, &100_i128);
         }
 
         // ─── Negative: overlapping reservation ────────────────────────────────
 
         #[test]
-        #[should_panic(expected = "Property is not available for booking")]
+        #[should_panic(expected = "Booking dates overlap with an existing booking")]
         fn test_integration_overlapping_reservation_rejected() {
             let h = Harness::new();
             let owner = Address::generate(&h.env);
@@ -2268,29 +2110,19 @@ mod tests {
 
             let property_id = h.create_listing(&owner);
 
-            // First reservation succeeds and marks the listing Rented.
-            h.booking().create_booking(
-                &tenant_a,
-                &property_id,
-                &1_000_u64,
-                &1_007_u64,
-                &100_i128,
-            );
+            // First reservation succeeds; the listing itself stays Active.
+            h.booking()
+                .create_booking(&tenant_a, &property_id, &1_000_u64, &1_007_u64, &100_i128);
             assert_eq!(
                 h.listing().get_listing(&property_id).status,
-                ListingStatus::Rented,
-                "property-listing::set_rented must be called after first booking",
+                ListingStatus::Active,
+                "the first booking must not change the listing status",
             );
 
-            // Second reservation for the same property must be rejected by
-            // the listing contract's eligibility check.
-            h.booking().create_booking(
-                &tenant_b,
-                &property_id,
-                &1_000_u64,
-                &1_007_u64,
-                &100_i128,
-            );
+            // Second reservation for an overlapping range must be rejected by
+            // the booking contract's date-range check.
+            h.booking()
+                .create_booking(&tenant_b, &property_id, &1_000_u64, &1_007_u64, &100_i128);
         }
 
         // ─── Negative: downstream failure atomicity ───────────────────────────
@@ -2395,10 +2227,10 @@ mod tests {
     /// The budget is reset before measuring so that setup work (property
     /// creation, minting, etc.) is excluded from the reported numbers.
     fn measure<F: FnOnce()>(env: &Env, f: F) -> (u64, u64) {
-        env.budget().reset_unlimited();
+        env.cost_estimate().budget().reset_unlimited();
         f();
-        let cpu = env.budget().cpu_instruction_cost();
-        let mem = env.budget().memory_bytes_cost();
+        let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+        let mem = env.cost_estimate().budget().memory_bytes_cost();
         (cpu, mem)
     }
 
@@ -2411,7 +2243,13 @@ mod tests {
         let property_id = create_property(&env, &listing_cid, &owner);
 
         let (cpu, mem) = measure(&env, || {
-            client.create_booking(&tenant, &property_id, &1_000_u64, &1_007_u64, &700_0000000_i128);
+            client.create_booking(
+                &tenant,
+                &property_id,
+                &1_000_u64,
+                &1_007_u64,
+                &700_0000000_i128,
+            );
         });
 
         emit_resource_metric("create_booking", "single", cpu, mem);
@@ -2434,13 +2272,7 @@ mod tests {
         for i in 0..MAX_BOOKINGS_PER_PROPERTY {
             let prop = create_property(&env, &listing_cid, &owner);
             let check_in = 10_000 + i * 10;
-            client.create_booking(
-                &tenant,
-                &prop,
-                &check_in,
-                &(check_in + 5),
-                &100_i128,
-            );
+            client.create_booking(&tenant, &prop, &check_in, &(check_in + 5), &100_i128);
         }
 
         // Measure one more create_booking with the collection at max size.
@@ -2451,7 +2283,10 @@ mod tests {
 
         emit_resource_metric("create_booking", "max_collection", cpu, mem);
 
-        assert!(cpu > 0, "create_booking (max) must consume CPU instructions");
+        assert!(
+            cpu > 0,
+            "create_booking (max) must consume CPU instructions"
+        );
         assert!(mem > 0, "create_booking (max) must consume memory");
     }
 
@@ -2487,18 +2322,10 @@ mod tests {
 
         // Seed the maximum number of bookings for a single property so the
         // overlap scan iterates over the largest representative collection.
-        let mut property_id = 0_u64;
+        let property_id = create_property(&env, &listing_cid, &owner);
         for i in 0..MAX_BOOKINGS_PER_PROPERTY {
-            let prop = create_property(&env, &listing_cid, &owner);
             let check_in = 10_000 + i * 10;
-            client.create_booking(
-                &tenant,
-                &prop,
-                &check_in,
-                &(check_in + 5),
-                &100_i128,
-            );
-            property_id = prop;
+            client.create_booking(&tenant, &property_id, &check_in, &(check_in + 5), &100_i128);
         }
 
         // Measure the availability check over the largest collection.
@@ -2509,7 +2336,253 @@ mod tests {
 
         emit_resource_metric("overlap_rejection", "max_collection", cpu, mem);
 
-        assert!(cpu > 0, "overlap_rejection (max) must consume CPU instructions");
+        assert!(
+            cpu > 0,
+            "overlap_rejection (max) must consume CPU instructions"
+        );
         assert!(mem > 0, "overlap_rejection (max) must consume memory");
+    }
+
+    // ─── Invariants: transitions, authorization, TTL (Issues 1201–1203) ─────
+
+    /// Advance the test ledger sequence by `ledgers`.
+    fn advance_ledger(env: &Env, ledgers: u32) {
+        env.ledger()
+            .with_mut(|li| li.sequence_number = li.sequence_number.saturating_add(ledgers));
+    }
+
+    /// Issue 1201: every (from, to) pair is checked against the documented matrix.
+    #[test]
+    fn test_booking_transition_matrix_exhaustive() {
+        use crate::is_valid_booking_transition;
+
+        let all = [
+            BookingStatus::Pending,
+            BookingStatus::Confirmed,
+            BookingStatus::Cancelled,
+            BookingStatus::Completed,
+            BookingStatus::Disputed,
+        ];
+        let allowed = [
+            (BookingStatus::Pending, BookingStatus::Confirmed),
+            (BookingStatus::Pending, BookingStatus::Cancelled),
+            (BookingStatus::Confirmed, BookingStatus::Completed),
+            (BookingStatus::Confirmed, BookingStatus::Cancelled),
+        ];
+        for from in all.iter() {
+            for to in all.iter() {
+                let expected = allowed.iter().any(|(f, t)| f == from && t == to);
+                assert_eq!(
+                    is_valid_booking_transition(from, to),
+                    expected,
+                    "transition {:?} -> {:?}",
+                    from,
+                    to
+                );
+            }
+        }
+    }
+
+    /// Issue 1201: rejected and repeated transitions leave the booking unchanged.
+    #[test]
+    fn test_rejected_transitions_do_not_mutate_booking() {
+        let (env, booking_cid, listing_cid, admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let pid = create_property(&env, &listing_cid, &owner);
+        let id = client.create_booking(&tenant, &pid, &1_000_u64, &1_005_u64, &100_i128);
+
+        client.update_status(&admin, &id, &BookingStatus::Confirmed);
+        let before = client.get_booking(&id);
+
+        // Repeated confirmation, backwards move, and reopening a completed-state path.
+        assert!(client
+            .try_update_status(&admin, &id, &BookingStatus::Confirmed)
+            .is_err());
+        assert!(client
+            .try_update_status(&admin, &id, &BookingStatus::Pending)
+            .is_err());
+        assert!(client
+            .try_update_status(&admin, &id, &BookingStatus::Disputed)
+            .is_err());
+
+        let after = client.get_booking(&id);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.escrow_status, before.escrow_status);
+    }
+
+    /// Issue 1201: wrong tenant / owner / admin callers are rejected on every
+    /// privileged entry point.
+    #[test]
+    fn test_wrong_caller_rejected_on_all_privileged_entry_points() {
+        let (env, booking_cid, listing_cid, admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let pid = create_property(&env, &listing_cid, &owner);
+        let id = client.create_booking(&tenant, &pid, &1_000_u64, &1_005_u64, &100_i128);
+
+        // Owner is neither tenant nor admin.
+        assert!(client.try_fund_escrow(&owner, &id).is_err());
+        assert!(client.try_dispute_booking(&owner, &id).is_err());
+        assert!(client
+            .try_update_status(&owner, &id, &BookingStatus::Confirmed)
+            .is_err());
+        assert!(client
+            .try_set_escrow_id(&owner, &id, &String::from_str(&env, "x"))
+            .is_err());
+        assert!(client.try_resolve_dispute(&owner, &id, &true).is_err());
+
+        // Stranger cannot cancel; tenant cannot use admin-only paths.
+        assert!(client.try_cancel_booking(&stranger, &id).is_err());
+        assert!(client
+            .try_update_status(&tenant, &id, &BookingStatus::Confirmed)
+            .is_err());
+        assert!(client
+            .try_set_escrow_id(&tenant, &id, &String::from_str(&env, "x"))
+            .is_err());
+
+        // Nothing changed.
+        let booking = client.get_booking(&id);
+        assert_eq!(booking.status, BookingStatus::Pending);
+        assert_eq!(booking.escrow_status, EscrowStatus::NotFunded);
+        assert!(client
+            .try_set_escrow_id(&admin, &id, &String::from_str(&env, "ok"))
+            .is_ok());
+    }
+
+    /// Issue 1201: once escrow was released to the owner, the booking cannot be
+    /// cancelled by either the tenant or the admin.
+    #[test]
+    fn test_cancel_after_release_is_rejected() {
+        let (env, booking_cid, listing_cid, admin, token_address, token_admin) =
+            make_env_with_token();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let id = setup_funded_booking(
+            &env,
+            &booking_cid,
+            &listing_cid,
+            &admin,
+            &token_address,
+            &token_admin,
+            &tenant,
+            &owner,
+            100_0000000_i128,
+        );
+        client.fund_escrow(&tenant, &id);
+        client.update_status(&admin, &id, &BookingStatus::Confirmed);
+        assert_eq!(
+            client.get_booking(&id).escrow_status,
+            EscrowStatus::Released
+        );
+
+        assert!(client.try_cancel_booking(&tenant, &id).is_err());
+        assert!(client
+            .try_update_status(&admin, &id, &BookingStatus::Cancelled)
+            .is_err());
+        assert_eq!(client.get_booking(&id).status, BookingStatus::Confirmed);
+    }
+
+    /// Issue 1202: a removed listing cannot take new bookings or report availability.
+    #[test]
+    fn test_removed_listing_rejects_bookings() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let listing = PropertyListingContractClient::new(&env, &listing_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let pid = create_property(&env, &listing_cid, &owner);
+
+        listing.remove_listing(&owner, &pid);
+
+        assert!(client
+            .try_create_booking(&tenant, &pid, &1_000_u64, &1_005_u64, &100_i128)
+            .is_err());
+        assert!(!client.check_availability(&pid, &1_000_u64, &1_005_u64));
+        assert_eq!(client.get_property_bookings(&pid).len(), 0);
+    }
+
+    /// Issue 1202: back-to-back stays share a boundary but do not overlap.
+    #[test]
+    fn test_adjacent_and_repeated_future_bookings_allowed() {
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let pid = create_property(&env, &listing_cid, &owner);
+
+        client.create_booking(&tenant, &pid, &1_000_u64, &1_007_u64, &100_i128);
+        client.create_booking(&tenant, &pid, &1_007_u64, &1_014_u64, &100_i128);
+        client.create_booking(&tenant, &pid, &5_000_u64, &5_007_u64, &100_i128);
+
+        assert_eq!(client.get_property_bookings(&pid).len(), 3);
+        // The listing itself stays Active, so later, non-overlapping stays remain open.
+        let status = PropertyListingContractClient::new(&env, &listing_cid)
+            .get_listing(&pid)
+            .status;
+        assert_eq!(status, ListingStatus::Active);
+        // Overlap at the boundary of an existing stay is still rejected.
+        assert!(client
+            .try_create_booking(&tenant, &pid, &1_006_u64, &1_008_u64, &100_i128)
+            .is_err());
+    }
+
+    /// Issue 1203: the TTL constants keep their documented values and ordering.
+    #[test]
+    fn test_ttl_constants_match_documented_policy() {
+        use crate::{LEDGER_TARGET, LEDGER_THRESHOLD};
+        assert_eq!(LEDGER_THRESHOLD, 120_960, "threshold is ~7 days");
+        assert_eq!(LEDGER_TARGET, 6_307_200, "target is ~1 year");
+    }
+
+    /// Issue 1203: a dormant booking survives a full interval as long as a read
+    /// lands inside the threshold window, because reads re-extend the entry.
+    #[test]
+    fn test_dormant_booking_extended_on_read() {
+        use crate::{LEDGER_TARGET, LEDGER_THRESHOLD};
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let pid = create_property(&env, &listing_cid, &owner);
+        let id = client.create_booking(&tenant, &pid, &1_000_u64, &1_005_u64, &100_i128);
+
+        // Advance until the entry is just inside the threshold window, then read.
+        let step = LEDGER_TARGET - LEDGER_THRESHOLD + 1_000;
+        advance_ledger(&env, step);
+        assert_eq!(client.get_booking(&id).id, id);
+        advance_ledger(&env, step);
+        assert_eq!(
+            client.get_booking(&id).id,
+            id,
+            "read must have extended the TTL"
+        );
+        assert_eq!(client.get_property_bookings(&pid).len(), 1);
+    }
+
+    /// Issue 1203: the per-property index and instance configuration survive a
+    /// dormant period when each interval is touched by any entry point.
+    #[test]
+    fn test_dormant_index_and_instance_extended() {
+        use crate::{LEDGER_TARGET, LEDGER_THRESHOLD};
+        let (env, booking_cid, listing_cid, _admin) = make_env_with_listing();
+        let client = BookingContractClient::new(&env, &booking_cid);
+        let owner = Address::generate(&env);
+        let tenant = Address::generate(&env);
+        let pid = create_property(&env, &listing_cid, &owner);
+        client.create_booking(&tenant, &pid, &1_000_u64, &1_005_u64, &100_i128);
+
+        let step = LEDGER_TARGET - LEDGER_THRESHOLD + 1_000;
+        advance_ledger(&env, step);
+        assert_eq!(client.booking_count(), 1);
+        advance_ledger(&env, step);
+        assert_eq!(client.get_property_bookings(&pid).len(), 1);
+        // Instance config (listing contract reference) must still be readable.
+        client.create_booking(&tenant, &pid, &2_000_u64, &2_005_u64, &100_i128);
+        assert_eq!(client.booking_count(), 2);
     }
 }

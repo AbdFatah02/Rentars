@@ -6,6 +6,8 @@ import {
   getUserReviews,
   getUserAverageRating,
   respondToReview,
+  editReviewResponse,
+  deleteReviewResponse,
   reportReview,
   reportReviewStructured,
   startModerationHandler,
@@ -26,6 +28,7 @@ import {
   resolveRepairTaskHandler,
   getReviewOnChainStatusHandler,
   retryOnChainSubmissionHandler,
+  getReviewEligibilityHandler,
 } from '../controllers/review.controller.js';
 import { validateBody } from '../validators/booking.validator.js';
 import {
@@ -38,15 +41,43 @@ import {
   rejectReviewSchema,
   resolveRepairTaskSchema,
   retryOnChainSubmissionSchema,
+  hostResponseSchema,
+  hostResponseEditSchema,
+  hostResponseModerationSchema,
 } from '../validators/review.validator.js';
 import { validatePagination } from '../validators/pagination.validator.js';
+import {
+  reviewCreateRateLimit,
+  reviewCreateTargetRateLimit,
+  reviewFlagRateLimit,
+  reviewFlagTargetRateLimit,
+  reviewResponseRateLimit,
+  reviewResponseTargetRateLimit,
+} from '../middleware/rateLimit.middleware.js';
 
 const router = Router();
 
 // ─── Public / tenant routes ───────────────────────────────────────────────────
 
 // POST /api/v1/reviews — submit a review (tenant only; service checks booking ownership)
-router.post('/', authenticate, validateBody(createReviewSchema), createReview);
+router.post(
+  '/',
+  authenticate,
+  reviewCreateRateLimit,
+  reviewCreateTargetRateLimit,
+  validateBody(createReviewSchema),
+  createReview,
+);
+
+// GET /api/v1/reviews/eligibility/:bookingId — review eligibility for a booking
+//
+// Returns the caller's eligibility state for the given booking, e.g.:
+//   { eligible: true, target: 'host' | 'property', windowEndsAt: ISO }
+//   { eligible: false, reason: 'BOOKING_NOT_FOUND' | 'NOT_PARTICIPANT' |
+//     'BOOKING_NOT_COMPLETED' | 'BOOKING_CANCELLED' | 'WINDOW_EXPIRED' |
+//     'ALREADY_REVIEWED', message: string }
+// The UI uses this to explain when a review is available or why it is not.
+router.get('/eligibility/:bookingId', authenticate, getReviewEligibilityHandler);
 
 // GET /api/v1/reviews/property/:id — list approved reviews for a property
 router.get('/property/:id', validatePagination, getPropertyReviews);
@@ -61,14 +92,43 @@ router.get('/user/:id/average', getUserAverageRating);
 //
 // Rules (enforced jointly by route + service):
 //   - Only authenticated users with role 'host' may attempt a response.
-//   - The service further checks that the caller is the current property owner.
+//   - The service further checks that the caller is the current property owner
+//     (or an explicitly authorized admin/moderator acting on their behalf).
 //   - One visible response per review; edits are allowed within the 48-hour
 //     edit window; removed responses cannot be edited.
+//   - Response content is validated (length + sanitization) at the API boundary.
+//   - Failed edits never overwrite a previously valid response.
 
-// POST /api/v1/reviews/:id/response — host submits or edits their response
-router.post('/:id/response', authenticate, requireRole('host', 'admin'), respondToReview);
+// POST /api/v1/reviews/:id/response — host submits a response to a review
+router.post(
+  '/:id/response',
+  authenticate,
+  requireRole('host', 'admin'),
+  reviewResponseRateLimit,
+  reviewResponseTargetRateLimit,
+  validateBody(hostResponseSchema),
+  respondToReview,
+);
 
-// GET /api/v1/reviews/:id/response/history — full edit history (admin only)
+// PATCH /api/v1/reviews/:id/response — host edits their existing response
+router.patch(
+  '/:id/response',
+  authenticate,
+  requireRole('host', 'admin'),
+  reviewResponseTargetRateLimit,
+  validateBody(hostResponseEditSchema),
+  editReviewResponse,
+);
+
+// DELETE /api/v1/reviews/:id/response — host removes their own response
+router.delete(
+  '/:id/response',
+  authenticate,
+  requireRole('host', 'admin'),
+  deleteReviewResponse,
+);
+
+// GET /api/v1/reviews/:id/response/history — full edit history (admin/moderator)
 router.get(
   '/:id/response/history',
   authenticate,
@@ -81,16 +141,31 @@ router.patch(
   '/:id/response/moderate',
   authenticate,
   requireRole('admin', 'moderator'),
+  validateBody(hostResponseModerationSchema),
   moderateHostResponseHandler,
 );
 
 // ─── Reporting ────────────────────────────────────────────────────────────────
 
 // POST /api/v1/reviews/:id/flag — legacy flag (any authenticated user)
-router.post('/:id/flag', authenticate, validateBody(flagReviewSchema), reportReview);
+router.post(
+  '/:id/flag',
+  authenticate,
+  reviewFlagRateLimit,
+  reviewFlagTargetRateLimit,
+  validateBody(flagReviewSchema),
+  reportReview,
+);
 
 // POST /api/v1/reviews/:id/report — structured report with policy reason code
-router.post('/:id/report', authenticate, validateBody(reportReviewSchema), reportReviewStructured);
+router.post(
+  '/:id/report',
+  authenticate,
+  reviewFlagRateLimit,
+  reviewFlagTargetRateLimit,
+  validateBody(reportReviewSchema),
+  reportReviewStructured,
+);
 
 // ─── Appeals ─────────────────────────────────────────────────────────────────
 
@@ -178,6 +253,31 @@ router.get('/sync/repair-queue', authenticate, requireRole('admin'), getRepairQu
 
 // POST /api/v1/reviews/sync/reconcile
 router.post('/sync/reconcile', authenticate, requireRole('admin'), reconcileReviewsHandler);
+
+// ─── Rating summary reconciliation (admin / moderator) ────────────────────────
+//
+// Rules (enforced jointly by route + service):
+//   - Aggregates (count + average) are derived from the canonical eligible
+//     review set; recalculation is idempotent and repairs drift.
+//   - Every contribution-changing transition (hide/restore/edit/delete)
+//     invalidates cached summaries.
+
+// POST /api/v1/reviews/ratings/reconcile — rebuild rating aggregates for all properties
+router.post(
+  '/ratings/reconcile',
+  authenticate,
+  requireRole('admin', 'moderator'),
+  reconcileReviewsHandler,
+);
+
+// POST /api/v1/reviews/ratings/repair/:id/resolve — resolve a rating repair task
+router.post(
+  '/ratings/repair/:id/resolve',
+  authenticate,
+  requireRole('admin', 'moderator'),
+  validateBody(resolveRepairTaskSchema),
+  resolveRepairTaskHandler,
+);
 
 // POST /api/v1/reviews/sync/repair/:id/resolve
 router.post(

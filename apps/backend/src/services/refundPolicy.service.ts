@@ -26,6 +26,30 @@ export interface RefundPolicyConfig {
   partialRefundPct: number;
 }
 
+/**
+ * Version identifier for a resolved refund policy configuration. Two configs
+ * that produce the same thresholds share a version, so persisted refund
+ * calculations can be traced back to the exact policy that produced them.
+ */
+export type RefundPolicyVersion = string;
+
+export interface RefundCalculationMetadata {
+  /** Stable version identifier of the policy used for this calculation. */
+  policyVersion: RefundPolicyVersion;
+  /** When the calculation was performed (ISO 8601). */
+  calculatedAt: string;
+  /** The cancellation timestamp the calculation was based on (ISO 8601). */
+  cancelledAt: string;
+  /** The check-in timestamp the calculation was based on (ISO 8601). */
+  checkIn: string;
+  /** Hours between cancellation and check-in at calculation time. */
+  hoursUntilCheckIn: number;
+  /** Refund fraction applied (0..1). */
+  refundPct: number;
+  /** Tier resolved for this calculation. */
+  tier: RefundTierId;
+}
+
 export interface RefundComputation {
   /** Which tier the cancellation fell into. */
   tier: RefundTierId;
@@ -39,6 +63,10 @@ export interface RefundComputation {
   hoursUntilCheckIn: number;
   /** The policy configuration that produced this result. */
   policy: RefundPolicyConfig;
+  /** Version identifier of the policy that produced this result. */
+  policyVersion: RefundPolicyVersion;
+  /** Calculation metadata for persistence and auditability. */
+  metadata: RefundCalculationMetadata;
 }
 
 const DEFAULT_REFUND_POLICY: RefundPolicyConfig = {
@@ -74,6 +102,15 @@ export function getRefundPolicyConfig(): RefundPolicyConfig {
     noRefundHours: parseHours(process.env.REFUND_NO_REFUND_HOURS, DEFAULT_REFUND_POLICY.noRefundHours),
     partialRefundPct: parsePct(process.env.REFUND_PARTIAL_PCT, DEFAULT_REFUND_POLICY.partialRefundPct),
   };
+}
+
+/**
+ * Derive a deterministic version identifier for a refund policy configuration.
+ * The version changes whenever any threshold changes, allowing persisted
+ * refund calculations to be linked to the exact policy that produced them.
+ */
+export function getRefundPolicyVersion(config: RefundPolicyConfig): RefundPolicyVersion {
+  return `v1:full=${config.fullRefundHours}h;none=${config.noRefundHours}h;pct=${config.partialRefundPct}`;
 }
 
 /**
@@ -130,6 +167,7 @@ export function computeRefund(params: {
   }
 
   const policy = config ?? getRefundPolicyConfig();
+  const policyVersion = getRefundPolicyVersion(policy);
   const hoursUntilCheckIn = (checkInDate.getTime() - cancelDate.getTime()) / (1000 * 60 * 60);
   const tier = resolveRefundTier(hoursUntilCheckIn, policy);
 
@@ -143,5 +181,15 @@ export function computeRefund(params: {
     totalPrice,
     hoursUntilCheckIn,
     policy,
+    policyVersion,
+    metadata: {
+      policyVersion,
+      calculatedAt: new Date().toISOString(),
+      cancelledAt: cancelDate.toISOString(),
+      checkIn: checkInDate.toISOString(),
+      hoursUntilCheckIn,
+      refundPct,
+      tier,
+    },
   };
 }

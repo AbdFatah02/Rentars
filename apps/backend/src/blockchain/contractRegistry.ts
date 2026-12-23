@@ -46,6 +46,10 @@ import {
   NETWORK_PASSPHRASE,
   PROPERTY_LISTING_CONTRACT_ID,
   REVIEW_CONTRACT_ID,
+  STELLAR_NETWORK,
+  assertValidStellarConfig,
+  getNetworkIdentity,
+  type StellarNetwork,
 } from './config.js';
 
 // ─── ABI version constants (single source; keep in sync with ABI JSON files) ─
@@ -130,8 +134,8 @@ export interface ContractRegistryValidationError {
 
 // ─── Build the registry from environment ─────────────────────────────────────
 
-function resolveNetwork(): 'testnet' | 'mainnet' {
-  return env.STELLAR_NETWORK;
+function resolveNetwork(): StellarNetwork {
+  return STELLAR_NETWORK;
 }
 
 function resolveEnvironment(): string {
@@ -275,11 +279,11 @@ export function validateContractRegistry(
     }
 
     // Network must agree with the backend's configured network.
-    if (entry.network !== env.STELLAR_NETWORK) {
+    if (entry.network !== STELLAR_NETWORK) {
       errors.push({
         contract: key,
         field: 'network',
-        message: `Registry network '${entry.network}' does not match STELLAR_NETWORK='${env.STELLAR_NETWORK}'.`,
+        message: `Registry network '${entry.network}' does not match STELLAR_NETWORK='${STELLAR_NETWORK}'.`,
       });
     }
 
@@ -443,6 +447,10 @@ export function verifyDeployedContracts(): ContractVerificationResult[] {
 export function assertContractRegistryValid(
   strict = env.NODE_ENV === 'production',
 ): void {
+  // Centralized network configuration (RPC endpoint, passphrase, contract IDs)
+  // must be valid before the registry is trusted.
+  assertValidStellarConfig();
+
   const errors = validateContractRegistry(strict);
   const mismatches = verifyDeployedContracts().filter((r) => !r.ok);
 
@@ -499,12 +507,18 @@ export interface PublicContractInfo {
 }
 
 export function getPublicContractInfo(): PublicContractInfo[] {
+  // Ensure the centralized network/contract configuration is valid before
+  // exposing registry data to API consumers.
+  assertValidStellarConfig();
+
+  const network = getNetworkIdentity();
+
   return Object.values(CONTRACT_REGISTRY).map((e) => ({
     name: e.name,
     contractId: e.contractId,
     abiVersion: e.abiVersion,
     wasmHash: e.wasmHash,
-    network: e.network,
+    network: network.network,
     deployedAt: e.deployedAt,
     compatibleApps: e.compatibleApps,
     sourceCommit: e.sourceCommit,
@@ -515,6 +529,16 @@ export function getPublicContractInfo(): PublicContractInfo[] {
     upgradeable: e.upgradeable,
     upgradeAuthority: e.upgradeAuthority,
   }));
+}
+
+/**
+ * Validated network identity for the backend, derived from the centralized
+ * Stellar configuration.  Used by /stellar/network so the frontend can compare
+ * the user's wallet network against the backend transaction network.
+ */
+export function getValidatedNetworkIdentity(): ReturnType<typeof getNetworkIdentity> {
+  assertValidStellarConfig();
+  return getNetworkIdentity();
 }
 
 // ─── Cross-contract compatibility checks ─────────────────────────────────────
@@ -607,3 +631,24 @@ export function validateCrossContractCompatibility(): ContractRegistryValidation
 
   return errors;
 }
+
+// ─── Load-time validation ─────────────────────────────────────────────────────
+
+/**
+ * Validate the registry as soon as this module is loaded so that a
+ * misconfigured network or contract address fails fast rather than surfacing
+ * later in a wallet or payment flow.  In production the check is strict and
+ * throws; in other environments hard errors (invalid contract IDs, network
+ * mismatches, inconsistent upgrade policy) still throw, while advisory fields
+ * (WASM hash, source commit) only warn.
+ */
+(function validateRegistryAtLoad(): void {
+  const strict = env.NODE_ENV === 'production';
+  const errors = validateContractRegistry(strict);
+  if (errors.length > 0) {
+    const summary = errors
+      .map((e) => `  - [${e.contract}.${e.field}] ${e.message}`)
+      .join('\n');
+    throw new Error(`[contract-registry] Invalid contract registry configuration:\n${summary}`);
+  }
+})();

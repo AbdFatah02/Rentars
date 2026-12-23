@@ -15,6 +15,10 @@ import {
   markSent,
   markFailed,
   isEmailSuppressed,
+  classifyDeliveryError,
+  computeNextRetryAt,
+  markDeadLetter,
+  buildDedupKey,
 } from './emailDelivery.service.js';
 
 // ─── Data shapes ──────────────────────────────────────────────────────────────
@@ -28,7 +32,11 @@ export type BookingEmailData = {
   totalPrice: number;
   checkInTime?: string;
   checkOutTime?: string;
-  /** Signed per-recipient URL for preference management (optional). */
+  /**
+   * Signed per-recipient URL for preference management (optional).
+   * Must point to the confirmation page (GET-safe, no state change) so
+   * email scanners that prefetch links cannot trigger preference changes.
+   */
   preferencesUrl?: string;
 };
 
@@ -78,7 +86,11 @@ export interface DetailedBookingEmailData {
   /** Public host contact note — what the host has shared about contact policy. */
   hostContactPolicy?: string;
 
-  /** Signed per-recipient preference management URL. */
+  /**
+   * Signed per-recipient preference management URL.
+   * Must point to the confirmation page (GET-safe, no state change) so
+   * email scanners that prefetch links cannot trigger preference changes.
+   */
   preferencesUrl?: string;
 }
 
@@ -131,6 +143,7 @@ async function send(
   isSecurityEmail = false,
   isEssential = false,
   notificationId?: string,
+  dedupKey?: string,
 ): Promise<void> {
   // ── Suppression check ───────────────────────────────────────────────────────
   const suppressed = await isEmailSuppressed(to, templateKey, isSecurityEmail);
@@ -142,6 +155,7 @@ async function send(
       notificationId,
       isSecurityEmail,
       isEssential,
+      dedupKey: dedupKey ?? buildDedupKey({ channel: 'email', notificationId, templateKey, recipient: to }),
     }).then(async (r) => {
       if (r.success && r.data) {
         await markFailed(r.data.id, 'SUPPRESSED', 'Recipient is on the suppression list');
@@ -164,6 +178,7 @@ async function send(
     notificationId,
     isSecurityEmail,
     isEssential,
+    dedupKey: dedupKey ?? buildDedupKey({ channel: 'email', notificationId, templateKey, recipient: to }),
   }).catch(() => null);
 
   const logId = logResult?.success ? logResult.data?.id : null;
@@ -179,17 +194,52 @@ async function send(
       await markSent(logId, providerMessageId).catch(() => { /* non-critical */ });
     }
   } catch (err) {
-    const errorMessage = err instanceof Error ? err.message : String(err);
+    const classification = classifyDeliveryError(err);
+    const errorCode = classification.code;
+    const errorMessage = classification.message;
     if (logId) {
-      // Schedule one retry in 15 minutes
-      const nextRetry = new Date(Date.now() + 15 * 60_000).toISOString();
-      await markFailed(logId, 'SMTP_ERROR', errorMessage, nextRetry).catch(() => { /* non-critical */ });
+      if (classification.retryable) {
+        const nextRetry = computeNextRetryAt(1);
+        await markFailed(logId, errorCode, errorMessage, nextRetry).catch(() => { /* non-critical */ });
+        console.warn(
+          `[EmailService] Transient delivery failure logId=${logId} template=${templateKey} code=${errorCode} retryAt=${nextRetry}`,
+        );
+      } else {
+        await markFailed(logId, errorCode, errorMessage).catch(() => { /* non-critical */ });
+        await markDeadLetter(logId, errorCode, errorMessage).catch(() => { /* non-critical */ });
+        console.error(
+          `[EmailService] Permanent delivery failure logId=${logId} template=${templateKey} code=${errorCode} deadLetter=true`,
+        );
+      }
     }
     throw err; // re-throw so callers can handle
   }
 }
 
 // ─── Shared template fragments ────────────────────────────────────────────────
+
+/**
+ * Builds the footer preference/unsubscribe link block.
+ *
+ * The link is intentionally a plain GET link to a confirmation page — the
+ * confirmation page must require an explicit user action (POST) before any
+ * preference is changed. This keeps email clients that prefetch links from
+ * unintentionally unsubscribing recipients.
+ *
+ * The token is only ever placed in the query string of the confirmation URL
+ * (never in a one-click action URL) and the URL is HTML-escaped.
+ */
+function preferencesFooterHtml(preferencesUrl?: string): string {
+  if (!preferencesUrl) return '';
+  const safeUrl = escapeHtml(preferencesUrl);
+  return `
+    <p style="margin:24px 0 0;padding-top:16px;border-top:1px solid #E5E7EB;
+              font-size:12px;color:#6B7280;line-height:1.6;">
+      You are receiving this email because of your Rentars account activity.
+      <a href="${safeUrl}" style="color:#2563EB;">Manage your email preferences</a>
+      (opens a confirmation page — no changes are made until you confirm).
+    </p>`;
+}
 
 function bookingDetailsHtml(data: BookingEmailData): string {
   return `
@@ -464,7 +514,17 @@ export const emailService = {
           This link expires in 24 hours. If you did not create a Rentars account, you can safely ignore this email.
         </p>`,
     });
-    await send(data.to, 'Verify your Rentars email', html, text, 'verification', true, true);
+    await send(
+      data.to,
+      'Verify your Rentars email',
+      html,
+      text,
+      'verification',
+      true,
+      true,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'verification', recipient: data.to, token: data.token }),
+    );
   },
 
   async sendBookingCreated(data: BookingEmailData): Promise<void> {
@@ -477,7 +537,8 @@ export const emailService = {
       ${bookingDetailsHtml(data)}
       <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">
         You'll receive another email once the host confirms your stay.
-      </p>`;
+      </p>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Received — Rentars',
@@ -486,7 +547,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, 'Booking Received — Rentars', html, text, 'booking_created');
+    await send(
+      data.to,
+      'Booking Received — Rentars',
+      html,
+      text,
+      'booking_created',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_created', recipient: data.to, checkIn: data.checkIn, checkOut: data.checkOut }),
+    );
   },
 
   async sendBookingConfirmed(data: BookingEmailData): Promise<void> {
@@ -497,7 +568,8 @@ export const emailService = {
         has been <strong style="color:#16A34A;">confirmed</strong> by the host!
       </p>
       ${bookingDetailsHtml(data)}
-      <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">Safe travels, and enjoy your stay.</p>`;
+      <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">Safe travels, and enjoy your stay.</p>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Confirmed — Rentars',
@@ -506,7 +578,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, 'Booking Confirmed by Host — Rentars', html, text, 'booking_confirmed');
+    await send(
+      data.to,
+      'Booking Confirmed by Host — Rentars',
+      html,
+      text,
+      'booking_confirmed',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_confirmed', recipient: data.to, checkIn: data.checkIn, checkOut: data.checkOut }),
+    );
   },
 
   async sendBookingCancelled(data: BookingEmailData): Promise<void> {
@@ -520,7 +602,8 @@ export const emailService = {
       <p style="margin:16px 0 0;font-size:14px;color:#6B7280;">
         If you did not request this cancellation or have questions, please
         <a href="${escapeHtml(supportUrl)}" style="color:#2563EB;">contact support</a>.
-      </p>`;
+      </p>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Cancelled — Rentars',
@@ -529,7 +612,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, 'Booking Cancelled — Rentars', html, text, 'booking_cancelled');
+    await send(
+      data.to,
+      'Booking Cancelled — Rentars',
+      html,
+      text,
+      'booking_cancelled',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_cancelled', recipient: data.to, checkIn: data.checkIn, checkOut: data.checkOut }),
+    );
   },
 
   /**
@@ -574,7 +667,8 @@ export const emailService = {
           and will be released to the host at the end of your stay.
           If you have any issues, contact support before the escrow is released.
         </p>
-      </div>`;
+      </div>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'Booking Confirmed — Rentars',
@@ -583,7 +677,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.to, `Booking Confirmed: ${data.propertyTitle} — Rentars`, html, text, 'booking_detailed');
+    await send(
+      data.to,
+      `Booking Confirmed: ${data.propertyTitle} — Rentars`,
+      html,
+      text,
+      'booking_detailed',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'booking_detailed', recipient: data.to, bookingId: data.bookingId }),
+    );
   },
 
   /**
@@ -609,7 +713,8 @@ export const emailService = {
           The tenant's payment of <strong>${data.totalPrice.toFixed(2)} USDC</strong>
           is held in escrow and will be released to you after the stay is completed.
         </p>
-      </div>`;
+      </div>
+      ${preferencesFooterHtml(data.preferencesUrl)}`;
 
     const { html, text } = renderEmail({
       title: 'New Booking — Rentars',
@@ -618,7 +723,17 @@ export const emailService = {
       preferencesUrl: data.preferencesUrl,
     });
 
-    await send(data.hostEmail, `New Booking: ${data.propertyTitle} — Rentars`, html, text, 'host_booking_notification');
+    await send(
+      data.hostEmail,
+      `New Booking: ${data.propertyTitle} — Rentars`,
+      html,
+      text,
+      'host_booking_notification',
+      false,
+      false,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'host_booking_notification', recipient: data.hostEmail, bookingId: data.bookingId }),
+    );
   },
 
   async sendPasswordResetEmail(data: PasswordResetEmailData): Promise<void> {
@@ -641,6 +756,16 @@ export const emailService = {
           This link expires in 60 minutes. If you did not request a reset, you can safely ignore this email.
         </p>`,
     });
-    await send(data.to, 'Reset your Rentars password', html, text, 'password_reset', true, true);
+    await send(
+      data.to,
+      'Reset your Rentars password',
+      html,
+      text,
+      'password_reset',
+      true,
+      true,
+      undefined,
+      buildDedupKey({ channel: 'email', templateKey: 'password_reset', recipient: data.to, token: data.token }),
+    );
   },
 };

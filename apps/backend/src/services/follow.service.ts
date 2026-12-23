@@ -18,6 +18,8 @@ export interface HostFollow {
   follower_id: string;
   host_id: string;
   created_at: string;
+  /** True when the follow already existed (idempotent repeat). */
+  alreadyFollowing?: boolean;
 }
 
 /** Minimal host profile returned when listing followed hosts. */
@@ -37,6 +39,78 @@ export interface FollowerSummary {
   display_name: string | null;
   avatar_url: string | null;
   followed_at: string;
+}
+
+/**
+ * Privacy policy for the follow graph:
+ *  - A user's "following" list is private and only readable by that user.
+ *  - A host's "followers" list is private and only readable by that host.
+ *  - Follower counts are exposed only to the owner of the list.
+ *
+ * Pagination options for list queries. Ordering is always stable
+ * (`created_at DESC, id DESC`) so cursor/offset pagination never skips or
+ * duplicates rows when follows happen concurrently.
+ */
+export interface ListPagination {
+  /** Maximum number of rows to return (default 50, max 200). */
+  limit?: number;
+  /** Number of rows to skip (default 0). */
+  offset?: number;
+}
+
+export interface PaginatedResult<T> {
+  items: T[];
+  /** Total number of rows available (for the owner only). */
+  total: number;
+  limit: number;
+  offset: number;
+  /** True when more rows exist beyond this page. */
+  has_more: boolean;
+}
+
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 200;
+
+function normalizePagination(pagination?: ListPagination): { limit: number; offset: number } {
+  const rawLimit = pagination?.limit ?? DEFAULT_LIMIT;
+  const rawOffset = pagination?.offset ?? 0;
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(Math.max(Math.trunc(rawLimit), 1), MAX_LIMIT)
+    : DEFAULT_LIMIT;
+  const offset = Number.isFinite(rawOffset) ? Math.max(Math.trunc(rawOffset), 0) : 0;
+  return { limit, offset };
+}
+
+/**
+ * Determine whether a host account is active (not disabled/deleted).
+ * Returns `false` when the profile is missing or marked disabled.
+ */
+async function isHostActive(hostId: string): Promise<ServiceResponse<boolean>> {
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('id, is_disabled, deleted_at')
+    .eq('id', hostId)
+    .maybeSingle();
+
+  if (error) return { success: false, error: error.message };
+  if (!data) return { success: true, data: false };
+
+  const row = data as Record<string, unknown>;
+  const disabled = row.is_disabled === true;
+  const deleted = row.deleted_at != null;
+  if (disabled || deleted) return { success: true, data: false };
+
+  // Admin suspension and account deletion are recorded on the users row. A
+  // suspended or deleted host must not accept follows or receive fan-out.
+  const { data: account, error: accountError } = await supabase
+    .from('users')
+    .select('status')
+    .eq('id', hostId)
+    .maybeSingle();
+
+  if (accountError) return { success: false, error: accountError.message };
+  const status = (account as { status?: string } | null)?.status;
+  return { success: true, data: status !== 'suspended' && status !== 'deleted' };
 }
 
 // ─── Follow / Unfollow ────────────────────────────────────────────────────────
@@ -67,17 +141,15 @@ export async function followHost(
   followerId = trimmedFollowerId;
   hostId = trimmedHostId;
 
-  // Verify the target user exists (prevents ghost follows)
-  const { data: target, error: targetErr } = await supabase
-    .from('profiles')
-    .select('id')
-    .eq('id', hostId)
-    .maybeSingle();
+  // Verify the target user exists and is active (prevents ghost follows and
+  // follows of disabled/deleted hosts).
+  const active = await isHostActive(hostId);
+  if (!active.success) return { success: false, error: active.error };
+  if (!active.data) return { success: false, error: 'Host not found' };
 
-  if (targetErr) return { success: false, error: targetErr.message };
-  if (!target) return { success: false, error: 'Host not found' };
-
-  // Upsert — ON CONFLICT DO NOTHING keeps the operation idempotent
+  // Upsert — ON CONFLICT DO NOTHING keeps the operation idempotent. The unique
+  // constraint on (follower_id, host_id) guarantees no duplicate rows even
+  // under concurrent requests.
   const { data, error } = await supabase
     .from('host_follows')
     .upsert(
@@ -87,7 +159,22 @@ export async function followHost(
     .select()
     .maybeSingle();
 
-  if (error) return { success: false, error: error.message };
+  if (error) {
+    // 23505 = unique_violation: a concurrent request inserted the row first.
+    // Treat as success and return the existing relationship.
+    if ((error as { code?: string }).code === '23505') {
+      const { data: existing, error: fetchErr } = await supabase
+        .from('host_follows')
+        .select('*')
+        .eq('follower_id', followerId)
+        .eq('host_id', hostId)
+        .maybeSingle();
+
+      if (fetchErr) return { success: false, error: fetchErr.message };
+      if (existing) return { success: true, data: { ...(existing as HostFollow), alreadyFollowing: true } };
+    }
+    return { success: false, error: error.message };
+  }
 
   // If the row already existed upsert returns null data with ignoreDuplicates
   if (!data) {
@@ -97,10 +184,11 @@ export async function followHost(
       .select('*')
       .eq('follower_id', followerId)
       .eq('host_id', hostId)
-      .single();
+      .maybeSingle();
 
     if (fetchErr) return { success: false, error: fetchErr.message };
-    return { success: true, data: existing as HostFollow };
+    if (!existing) return { success: false, error: 'Follow relationship not found' };
+    return { success: true, data: { ...(existing as HostFollow), alreadyFollowing: true } };
   }
 
   return { success: true, data: data as HostFollow };
@@ -118,38 +206,108 @@ export async function unfollowHost(
   followerId: string,
   hostId: string,
 ): Promise<ServiceResponse<void>> {
-  if (!followerId || !hostId) {
+  const trimmedFollowerId = (followerId ?? '').trim();
+  const trimmedHostId = (hostId ?? '').trim();
+
+  if (!trimmedFollowerId || !trimmedHostId) {
     return { success: false, error: 'follower_id and host_id are required' };
   }
 
+  // Deleting a non-existent row is a no-op, so repeated unfollows are safe.
   const { error } = await supabase
     .from('host_follows')
     .delete()
-    .eq('follower_id', followerId)
-    .eq('host_id', hostId);
+    .eq('follower_id', trimmedFollowerId)
+    .eq('host_id', trimmedHostId);
 
   if (error) return { success: false, error: error.message };
   return { success: true };
 }
 
-// ─── Queries ──────────────────────────────────────────────────────────────────
-
 /**
- * List all hosts that `followerId` is currently following.
+ * Remove all follow relationships involving a user.
  *
- * Joins to the `profiles` table to return display names and avatars.
- * Results are ordered by follow date descending (most recently followed first).
+ * Called during account lifecycle cleanup (account deletion or host
+ * deactivation) so no orphaned or inaccessible relationships remain.
+ * Removes both rows where the user is the follower and rows where the user
+ * is the followed host.
+ *
+ * @param userId - The account being removed or disabled.
  */
-export async function getFollowedHosts(
-  followerId: string,
-): Promise<ServiceResponse<HostSummary[]>> {
-  if (!followerId) {
-    return { success: false, error: 'follower_id is required' };
+export async function removeAllFollowsForUser(
+  userId: string,
+): Promise<ServiceResponse<{ removed: number }>> {
+  const trimmed = (userId ?? '').trim();
+  if (!trimmed) {
+    return { success: false, error: 'user_id is required' };
   }
 
   const { data, error } = await supabase
     .from('host_follows')
+    .delete()
+    .or(`follower_id.eq.${trimmed},host_id.eq.${trimmed}`)
+    .select('id');
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: { removed: (data ?? []).length } };
+}
+
+/**
+ * Clean up follows pointing at a host that has been disabled.
+ *
+ * Disabled hosts must not retain follower relationships (they would be
+ * inaccessible and skew counts). Idempotent.
+ */
+export async function removeFollowersForDisabledHost(
+  hostId: string,
+): Promise<ServiceResponse<{ removed: number }>> {
+  const trimmed = (hostId ?? '').trim();
+  if (!trimmed) {
+    return { success: false, error: 'host_id is required' };
+  }
+
+  const { data, error } = await supabase
+    .from('host_follows')
+    .delete()
+    .eq('host_id', trimmed)
+    .select('id');
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: { removed: (data ?? []).length } };
+}
+
+// ─── Queries ──────────────────────────────────────────────────────────────────
+
+/**
+ * List hosts that `followerId` is currently following.
+ *
+ * PRIVATE: only the owner (`requesterId === followerId`) may read this list.
+ * Results are paginated with a stable ordering (`created_at DESC, id DESC`).
+ */
+export async function getFollowedHosts(
+  followerId: string,
+  requesterId: string,
+  pagination?: ListPagination,
+): Promise<ServiceResponse<PaginatedResult<HostSummary>>> {
+  const trimmedFollowerId = (followerId ?? '').trim();
+  const trimmedRequesterId = (requesterId ?? '').trim();
+
+  if (!trimmedFollowerId) {
+    return { success: false, error: 'follower_id is required' };
+  }
+  if (!trimmedRequesterId) {
+    return { success: false, error: 'requester_id is required' };
+  }
+  if (trimmedRequesterId !== trimmedFollowerId) {
+    return { success: false, error: 'Forbidden: follow lists are private' };
+  }
+
+  const { limit, offset } = normalizePagination(pagination);
+
+  const { data, error, count } = await supabase
+    .from('host_follows')
     .select(`
+      id,
       host_id,
       created_at,
       profiles!host_follows_host_id_fkey (
@@ -157,9 +315,11 @@ export async function getFollowedHosts(
         display_name,
         avatar_url
       )
-    `)
-    .eq('follower_id', followerId)
-    .order('created_at', { ascending: false });
+    `, { count: 'exact' })
+    .eq('follower_id', trimmedFollowerId)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) return { success: false, error: error.message };
 
@@ -173,27 +333,49 @@ export async function getFollowedHosts(
     };
   });
 
-  return { success: true, data: hosts };
+  const total = count ?? hosts.length;
+  return {
+    success: true,
+    data: {
+      items: hosts,
+      total,
+      limit,
+      offset,
+      has_more: offset + hosts.length < total,
+    },
+  };
 }
 
 /**
- * List all followers of a given host.
+ * List followers of a given host.
  *
- * Intended for the host's dashboard.  Returns follower profiles ordered by
- * follow date descending.
- *
- * @param hostId - The host whose follower list to retrieve.
+ * PRIVATE: only the host themselves (`requesterId === hostId`) may read this
+ * list. Results are paginated with a stable ordering (`created_at DESC, id DESC`).
  */
 export async function getHostFollowers(
   hostId: string,
-): Promise<ServiceResponse<FollowerSummary[]>> {
-  if (!hostId) {
+  requesterId: string,
+  pagination?: ListPagination,
+): Promise<ServiceResponse<PaginatedResult<FollowerSummary>>> {
+  const trimmedHostId = (hostId ?? '').trim();
+  const trimmedRequesterId = (requesterId ?? '').trim();
+
+  if (!trimmedHostId) {
     return { success: false, error: 'host_id is required' };
   }
+  if (!trimmedRequesterId) {
+    return { success: false, error: 'requester_id is required' };
+  }
+  if (trimmedRequesterId !== trimmedHostId) {
+    return { success: false, error: 'Forbidden: follower lists are private' };
+  }
 
-  const { data, error } = await supabase
+  const { limit, offset } = normalizePagination(pagination);
+
+  const { data, error, count } = await supabase
     .from('host_follows')
     .select(`
+      id,
       follower_id,
       created_at,
       profiles!host_follows_follower_id_fkey (
@@ -201,9 +383,11 @@ export async function getHostFollowers(
         display_name,
         avatar_url
       )
-    `)
-    .eq('host_id', hostId)
-    .order('created_at', { ascending: false });
+    `, { count: 'exact' })
+    .eq('host_id', trimmedHostId)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(offset, offset + limit - 1);
 
   if (error) return { success: false, error: error.message };
 
@@ -217,7 +401,50 @@ export async function getHostFollowers(
     };
   });
 
-  return { success: true, data: followers };
+  const total = count ?? followers.length;
+  return {
+    success: true,
+    data: {
+      items: followers,
+      total,
+      limit,
+      offset,
+      has_more: offset + followers.length < total,
+    },
+  };
+}
+
+/**
+ * Return the follower count for a host.
+ *
+ * PRIVATE: only the host themselves may read their follower count.
+ * Counts are computed from the authoritative `host_follows` table so they
+ * stay accurate after concurrent follow/unfollow actions.
+ */
+export async function getHostFollowerCount(
+  hostId: string,
+  requesterId: string,
+): Promise<ServiceResponse<number>> {
+  const trimmedHostId = (hostId ?? '').trim();
+  const trimmedRequesterId = (requesterId ?? '').trim();
+
+  if (!trimmedHostId) {
+    return { success: false, error: 'host_id is required' };
+  }
+  if (!trimmedRequesterId) {
+    return { success: false, error: 'requester_id is required' };
+  }
+  if (trimmedRequesterId !== trimmedHostId) {
+    return { success: false, error: 'Forbidden: follower counts are private' };
+  }
+
+  const { count, error } = await supabase
+    .from('host_follows')
+    .select('id', { count: 'exact', head: true })
+    .eq('host_id', trimmedHostId);
+
+  if (error) return { success: false, error: error.message };
+  return { success: true, data: count ?? 0 };
 }
 
 /**
@@ -255,14 +482,21 @@ export async function isFollowing(
 export async function getHostFollowerIds(
   hostId: string,
 ): Promise<ServiceResponse<string[]>> {
-  if (!hostId) {
+  const trimmedHostId = (hostId ?? '').trim();
+  if (!trimmedHostId) {
     return { success: false, error: 'host_id is required' };
   }
+
+  // Internal fan-out helper: only active hosts should have followers notified.
+  const active = await isHostActive(trimmedHostId);
+  if (!active.success) return { success: false, error: active.error };
+  if (!active.data) return { success: true, data: [] };
 
   const { data, error } = await supabase
     .from('host_follows')
     .select('follower_id')
-    .eq('host_id', hostId);
+    .eq('host_id', trimmedHostId)
+    .order('id', { ascending: true });
 
   if (error) return { success: false, error: error.message };
 

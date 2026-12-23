@@ -14,7 +14,6 @@ The `property-listing` contract is the source of truth for property ownership an
 Key responsibilities:
 - Mint new property listings with auto-incremented IDs
 - Enforce owner-only mutations (update fields, change status)
-- Expose a `set_rented` entry point for atomic cross-contract calls from the booking contract
 - Prevent double-bookings by tracking `Active / Inactive / Rented` status on-chain
 
 ---
@@ -149,15 +148,12 @@ Changes the status of a listing. Owner-only.
 
 ---
 
-### `set_rented`
+### `set_rented` (removed: Issues 1202, 1204)
 
-```rust
-pub fn set_rented(env: Env, id: u64)
-```
-
-Marks a listing as `Rented`. **No owner auth required.**
-
-This entry point is exclusively for cross-contract calls from the booking contract. When the booking contract calls `set_rented`, Soroban's cross-contract invocation model satisfies authorization automatically.
+`set_rented` has been removed. It was unauthenticated and flipped a listing to
+`Rented`, which blocked all future non-overlapping bookings. Booking
+availability is now decided by the booking contract's date-range checks, and
+the listing status reflects owner intent only (`Active` / `Inactive` / `Removed`).
 
 **Errors:**
 - `"Listing not found"` — ID does not exist
@@ -208,9 +204,8 @@ All entries use persistent storage. Every write is immediately followed by `exte
 |------------------------------------------|------------------------------------------------------------|
 | `"price_per_night must be positive"`     | `price_per_night <= 0` in `create_listing`/`update_listing`|
 | `"title must not be empty"`              | `title.len() == 0` in `create_listing`/`update_listing`    |
-| `"Listing not found"`                    | `get_listing`, `update_listing`, `update_status`, `set_rented` with unknown ID |
+| `"Listing not found"`                    | `get_listing`, `update_listing`, `update_status` with unknown ID |
 | `"Unauthorized"`                         | `update_listing` or `update_status` called by non-owner    |
-| `"Property is not available for booking"`| `set_rented` called on a non-`Active` listing              |
 
 ---
 
@@ -245,13 +240,7 @@ The frontend reads listing data primarily from Supabase for performance. On-chai
 
 ### Cross-Contract Integration (Booking Contract)
 
-The booking contract calls `set_rented(property_id)` as part of `create_booking`. This is an atomic operation within the same Soroban transaction:
-
-```
-create_booking (booking contract)
-  └─► get_listing(property_id)   → verify Active status
-  └─► [persist booking]
-  └─► set_rented(property_id)    → flip status to Rented
-```
-
-The `set_rented` function intentionally skips owner auth — the booking contract has already verified the tenant's authorization before invoking it.
+The booking contract reads the listing with `get_listing(property_id)` and
+requires `ListingStatus::Active` before it records a reservation. It never
+writes to the listing, so a successful booking leaves the listing `Active` and
+later non-overlapping stays remain possible.

@@ -25,6 +25,10 @@ import {
   getStatus,
   getTimeline,
   retryPayment,
+  getRefundStatus,
+  requestRefund,
+  getReceipt,
+  getReceiptDownloadUrl,
 } from '@/controllers/payment.controller.js';
 import { handlePaymentCallback } from '@/controllers/paymentCallback.controller.js';
 
@@ -111,5 +115,41 @@ router.get('/:id/timeline', bookingRateLimiter, getTimeline);
  * Retry a failed or timed-out payment safely (double-spend protected).
  */
 router.post('/:id/retry', bookingRateLimiter, retryPayment);
+
+/**
+ * GET /api/v1/payments/:id/refund/status
+ *
+ * Retry-safe refund status endpoint. Returns the persisted refund lifecycle
+ * (request, calculation, provider transaction, current status, final amount)
+ * for the booking associated with the payment intent. Accessible only to the
+ * booking's tenant and host; provider-reported states are never surfaced as
+ * completed refunds — only ledger-verified state may indicate completion.
+ */
+router.get('/:id/refund/status', bookingRateLimiter, getRefundStatus);
+
+/**
+ * POST /api/v1/payments/:id/refund
+ *
+ * Request a refund for the payment intent. Idempotent and retry-safe: repeated
+ * requests cannot exceed the remaining refundable (captured) balance.
+ */
+router.post('/:id/refund', bookingRateLimiter, requestRefund);
+
+/**
+ * GET /api/v1/payments/:id/receipt
+ *
+ * Return the immutable receipt snapshot for the booking's completed payment.
+ * Only available once the relevant transaction reaches its documented state
+ * and only to authorized booking participants.
+ */
+router.get('/:id/receipt', bookingRateLimiter, getReceipt);
+
+/**
+ * GET /api/v1/payments/:id/receipt/download
+ *
+ * Issue a short-lived signed URL for downloading the receipt PDF. The signed
+ * URL is scoped to the requesting participant and expires quickly.
+ */
+router.get('/:id/receipt/download', bookingRateLimiter, getReceiptDownloadUrl);
 
 export default router;

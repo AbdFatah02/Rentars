@@ -143,6 +143,7 @@ export const RETENTION_POLICY: ReadonlyArray<{
   { class: 'account_deletions',      table: 'account_deletions',      window: '30 days',  protected: 'pending records' },
   { class: 'soft_deleted_properties', table: 'properties',            window: '180 days', protected: 'legal holds, disputed bookings, booking history' },
   { class: 'payments_failed',        table: 'payments',               window: '90 days',  protected: 'legal holds, disputed bookings, confirmed payments' },
+  { class: 'moderation_evidence',    table: 'moderation_evidence',    window: '180 days', protected: 'legal holds, open reports' },
 ];
 
 /**
@@ -163,6 +164,7 @@ function windows() {
     softDeletedPropertiesDays:   env.RETENTION_SOFT_DELETED_PROPERTIES_DAYS,
     accountDeletionsClosedDays:  env.RETENTION_ACCOUNT_DELETIONS_CLOSED_DAYS,
     auditLogsDays:               env.RETENTION_AUDIT_LOGS_DAYS,
+    moderationEvidenceDays:      env.RETENTION_MODERATION_EVIDENCE_DAYS ?? 180,
   };
 }
 
@@ -915,6 +917,62 @@ async function purgeFailedPaymentIntents(
 }
 
 /**
+ * Purge message report evidence past the retention window.
+ * Policy: closed reports (status in resolved/dismissed) older than
+ * RETENTION_MESSAGE_REPORTS_DAYS days are removed together with their
+ * separately-stored evidence.  Open reports (pending/reviewing) are never
+ * touched, and any report covered by an active legal hold is skipped.
+ */
+async function purgeMessageReports(
+  batchSize: number,
+  dryRun: boolean,
+  maxBatches: number,
+): Promise<RetentionJobResult> {
+  const label = 'message_reports';
+  try {
+    const heldIds = await getHeldIds(label);
+    const cutoff = daysAgo(windows().messageReportsDays);
+
+    const fetchIds = async (): Promise<string[]> => {
+      let q = supabase
+        .from('message_reports')
+        .select('id')
+        .in('status', ['resolved', 'dismissed'])
+        .lt('created_at', cutoff)
+        .limit(batchSize);
+      if (heldIds.size > 0) {
+        q = q.not('id', 'in', `(${buildHoldExclusion(heldIds).join(',')})`);
+      }
+      const { data, error } = await q;
+      if (error) throw new Error(error.message);
+      return (data ?? []).map((r: { id: string }) => r.id);
+    };
+
+    let countQuery = supabase
+      .from('message_reports')
+      .select('id', { count: 'exact', head: true })
+      .in('status', ['resolved', 'dismissed'])
+      .lt('created_at', cutoff);
+    if (heldIds.size > 0) {
+      countQuery = countQuery.not('id', 'in', `(${buildHoldExclusion(heldIds).join(',')})`);
+    }
+
+    const { count: eligible } = await countQuery;
+    const eligibleCount = eligible ?? 0;
+    const heldSkipped = heldIds.size;
+
+    if (eligibleCount === 0) {
+      return { class: label, deleted: 0, eligible: 0, retained: heldSkipped, held_skipped: heldSkipped, failed: false, batches: 0, has_more: false };
+    }
+
+    const { deleted, batches, has_more } = await runBatchedDelete(label, batchSize, maxBatches, dryRun, fetchIds);
+    return { class: label, deleted, eligible: eligibleCount, retained: heldSkipped, held_skipped: heldSkipped, failed: false, batches, has_more };
+  } catch (err) {
+    return { class: label, deleted: 0, eligible: 0, retained: 0, held_skipped: 0, failed: true, batches: 0, has_more: false, error: String(err) };
+  }
+}
+
+/**
  * Purge audit-log entries past the retention window.
  *
  * Audit logs are append-only and cannot be deleted through ordinary
@@ -965,6 +1023,103 @@ async function purgeAuditLogs(
   }
 }
 
+/**
+ * Purge expired moderation evidence.
+ *
+ * Policy: evidence rows older than RETENTION_MODERATION_EVIDENCE_DAYS days
+ * are removed.  Evidence that is still referenced by an open report
+ * (status in 'open'/'under_review') is retained regardless of age, and any
+ * row covered by an active legal hold is skipped.
+ *
+ * Cleanup is batched and idempotent: each invocation deletes at most
+ * `batchSize` rows, and a retry simply picks up the next eligible batch.
+ * Every outcome (deleted / retained / held) is written to audit_logs so the
+ * cleanup itself is auditable.
+ */
+async function purgeModerationEvidence(
+  batchSize: number,
+  dryRun: boolean,
+  maxBatches: number,
+): Promise<RetentionJobResult> {
+  const label = 'moderation_evidence';
+  try {
+    const heldIds = await getHeldIds(label);
+    const cutoff = daysAgo(windows().moderationEvidenceDays);
+
+    // Reports that are still open must keep their evidence.
+    const { data: openReports } = await supabase
+      .from('reports')
+      .select('id')
+      .in('status', ['pending', 'under_review', 'escalated']);
+
+    const openReportIds = new Set(
+      (openReports ?? []).map((r: { id: string }) => r.id),
+    );
+
+    const excludeIds = new Set([...heldIds]);
+
+    const fetchIds = async (): Promise<string[]> => {
+      let q = supabase
+        .from('moderation_evidence')
+        .select('id')
+        .lt('created_at', cutoff)
+        .limit(batchSize);
+      if (openReportIds.size > 0) {
+        q = q.not('report_id', 'in', `(${[...openReportIds].join(',')})`);
+      }
+      if (excludeIds.size > 0) {
+        q = q.not('id', 'in', `(${[...excludeIds].join(',')})`);
+      }
+      const { data, error } = await q;
+      if (error) throw new Error(error.message);
+      return (data ?? []).map((r: { id: string }) => r.id);
+    };
+
+    let countQuery = supabase
+      .from('moderation_evidence')
+      .select('id', { count: 'exact', head: true })
+      .lt('created_at', cutoff);
+    if (openReportIds.size > 0) {
+      countQuery = countQuery.not('report_id', 'in', `(${[...openReportIds].join(',')})`);
+    }
+    if (excludeIds.size > 0) {
+      countQuery = countQuery.not('id', 'in', `(${[...excludeIds].join(',')})`);
+    }
+
+    const { count: eligible } = await countQuery;
+    const eligibleCount = eligible ?? 0;
+    const heldSkipped = heldIds.size;
+    const retained = heldSkipped + openReportIds.size;
+
+    if (eligibleCount === 0) {
+      return { class: label, deleted: 0, eligible: 0, retained, held_skipped: heldSkipped, failed: false, batches: 0, has_more: false };
+    }
+
+    const { deleted, batches, has_more } = await runBatchedDelete(label, batchSize, maxBatches, dryRun, fetchIds);
+
+    // Record the cleanup outcome in the audit log (skipped in dry-run mode).
+    if (!dryRun) {
+      await supabase.from('audit_logs').insert({
+        action: 'moderation_evidence.retention_cleanup',
+        entity_type: label,
+        metadata: {
+          deleted,
+          eligible: eligibleCount,
+          retained,
+          held_skipped: heldSkipped,
+          batches,
+          has_more,
+          cutoff,
+        },
+      });
+    }
+
+    return { class: label, deleted, eligible: eligibleCount, retained, held_skipped: heldSkipped, failed: false, batches, has_more };
+  } catch (err) {
+    return { class: label, deleted: 0, eligible: 0, retained: 0, held_skipped: 0, failed: true, batches: 0, has_more: false, error: String(err) };
+  }
+}
+
 // ─── Orchestrator ─────────────────────────────────────────────────────────────
 
 /**
@@ -986,6 +1141,7 @@ export async function runRetentionJobs(
 ): Promise<RetentionRunSummary> {
   const dryRun    = options.dryRun ?? false;
   const batchSize = options.batchSize ?? env.RETENTION_BATCH_SIZE ?? DEFAULT_BATCH_SIZE;
+  const maxBatches = options.maxBatches ?? env.RETENTION_MAX_BATCHES ?? DEFAULT_MAX_BATCHES;
   const startedAt = new Date().toISOString();
   const t0 = Date.now();
 
@@ -1004,6 +1160,7 @@ export async function runRetentionJobs(
     purgePropertyViews(batchSize, dryRun),
     purgeExpiredDataExports(batchSize, dryRun),
     purgeClosedAccountDeletions(batchSize, dryRun),
+    purgeModerationEvidence(batchSize, dryRun, maxBatches),
     purgeAuditLogs(batchSize, dryRun),
   ]);
 
@@ -1016,6 +1173,7 @@ export async function runRetentionJobs(
   const elapsed_ms      = Date.now() - t0;
   const total_deleted   = results.reduce((s, r) => s + r.deleted, 0);
   const total_eligible  = results.reduce((s, r) => s + r.eligible, 0);
+  const total_retained  = results.reduce((s, r) => s + r.retained, 0);
   const total_held_skipped = results.reduce((s, r) => s + r.held_skipped, 0);
   const failed_classes  = results.filter((r) => r.failed).map((r) => r.class);
 
@@ -1026,6 +1184,7 @@ export async function runRetentionJobs(
     results,
     total_deleted,
     total_eligible,
+    total_retained,
     total_held_skipped,
     failed_classes,
   };
@@ -1039,6 +1198,7 @@ export async function runRetentionJobs(
     elapsed_ms,
     total_deleted,
     total_eligible,
+    total_retained,
     total_held_skipped,
     failed_classes,
     per_class: results.map((r) => ({

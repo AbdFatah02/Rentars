@@ -5,6 +5,14 @@ import {
   getBookingWithEscrow,
 } from './bookingContract.js';
 import { EscrowError } from './errors.js';
+import { getNetworkConfig, validateNetworkConfig } from './networkConfig.js';
+import {
+  CircuitBreaker,
+  CircuitOpenError,
+  withBoundedRetry,
+  type CircuitBreakerOptions,
+  type RetryOptions,
+} from './resilience.js';
 
 // ─── Interfaces ───────────────────────────────────────────────────────────────
 
@@ -176,15 +184,56 @@ export interface EscrowTransitionResult {
 
 // ─── Client ───────────────────────────────────────────────────────────────────
 
+export interface TrustlessWorkClientOptions {
+  /** Override the circuit breaker configuration (defaults to bounded policy). */
+  circuitBreaker?: Partial<CircuitBreakerOptions>;
+  /** Override the retry configuration (defaults to bounded policy). */
+  retry?: Partial<RetryOptions>;
+  /** Network identity the client is bound to; defaults to centralized config. */
+  network?: 'testnet' | 'mainnet' | 'local';
+}
+
 export class TrustlessWorkClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
+  private readonly network: 'testnet' | 'mainnet' | 'local';
+  private readonly breaker: CircuitBreaker;
+  private readonly retryOptions: RetryOptions;
   /** Event IDs already applied, for replay protection. */
   private readonly appliedEventIds = new Set<string>();
 
-  constructor(baseUrl: string, apiKey: string) {
-    this.baseUrl = baseUrl.replace(/\/$/, '');
+  constructor(
+    baseUrl: string,
+    apiKey: string,
+    options: TrustlessWorkClientOptions = {},
+  ) {
+    const normalized = baseUrl.replace(/\/$/, '');
+    if (!/^https?:\/\/[^\s/]+/i.test(normalized)) {
+      throw new EscrowError(
+        `Invalid Trustless Work API URL: "${baseUrl}". Expected an http(s) endpoint.`,
+        500,
+      );
+    }
+    this.baseUrl = normalized;
     this.apiKey = apiKey;
+    this.network = options.network ?? getNetworkConfig().network;
+    this.breaker = new CircuitBreaker({
+      name: 'trustless-work',
+      failureThreshold: 5,
+      resetTimeoutMs: 30_000,
+      ...options.circuitBreaker,
+    });
+    this.retryOptions = {
+      maxAttempts: 3,
+      baseDelayMs: 200,
+      maxDelayMs: 2_000,
+      ...options.retry,
+    };
+  }
+
+  /** Current circuit breaker state for operational health reporting. */
+  getProviderHealth(): { state: string; failures: number; openedAt?: number } {
+    return this.breaker.snapshot();
   }
 
   private async request<T>(
@@ -197,6 +246,7 @@ export class TrustlessWorkClient {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${this.apiKey}`,
+      'X-Stellar-Network': this.network,
     };
     if (context) {
       // Idempotency + correlation headers. These are non-secret identifiers.
@@ -207,26 +257,51 @@ export class TrustlessWorkClient {
         headers['X-Request-Id'] = context.requestId;
       }
     }
-    const response = await fetch(url, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
 
-    if (!response.ok) {
-      let message = `TrustlessWork API error: ${response.status} ${response.statusText}`;
-      try {
-        const errorBody = (await response.json()) as { message?: string };
-        if (errorBody.message) {
-          message = errorBody.message;
+    const isIdempotent = method === 'GET' || Boolean(context?.operationKey);
+
+    const execute = async (): Promise<T> => {
+      const response = await fetch(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+
+      if (!response.ok) {
+        let message = `TrustlessWork API error: ${response.status} ${response.statusText}`;
+        try {
+          const errorBody = (await response.json()) as { message?: string };
+          if (errorBody.message) {
+            message = errorBody.message;
+          }
+        } catch {
+          // ignore JSON parse errors on error responses
         }
-      } catch {
-        // ignore JSON parse errors on error responses
+        // 5xx and 429 are transient; 4xx (except 429) are definitive.
+        const transient = response.status >= 500 || response.status === 429;
+        const err = new EscrowError(message, response.status);
+        (err as EscrowError & { transient?: boolean }).transient = transient;
+        throw err;
       }
-      throw new EscrowError(message, response.status);
-    }
 
-    return response.json() as Promise<T>;
+      return response.json() as Promise<T>;
+    };
+
+    try {
+      return await this.breaker.execute(() =>
+        isIdempotent
+          ? withBoundedRetry(execute, this.retryOptions)
+          : execute(),
+      );
+    } catch (err) {
+      if (err instanceof CircuitOpenError) {
+        throw new EscrowError(
+          'Trustless Work provider is unavailable (circuit open). Escrow state is unconfirmed; do not retry payment until provider recovers.',
+          503,
+        );
+      }
+      throw err;
+    }
   }
 
   /**
@@ -576,7 +651,13 @@ export class TrustlessWorkClient {
 
 // ─── Singleton ────────────────────────────────────────────────────────────────
 
-export const trustlessWorkClient = new TrustlessWorkClient(
-  process.env.TRUSTLESS_WORK_API_URL ?? 'https://api.trustlesswork.com',
-  process.env.TRUSTLESS_WORK_API_KEY ?? '',
-);
+function createDefaultTrustlessWorkClient(): TrustlessWorkClient {
+  const config = getNetworkConfig();
+  validateNetworkConfig(config);
+  const baseUrl = process.env.TRUSTLESS_WORK_API_URL ?? config.trustlessWorkApiUrl;
+  return new TrustlessWorkClient(baseUrl, process.env.TRUSTLESS_WORK_API_KEY ?? '', {
+    network: config.network,
+  });
+}
+
+export const trustlessWorkClient = createDefaultTrustlessWorkClient();

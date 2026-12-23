@@ -85,6 +85,19 @@ export const PropertySearchResultSchema = z.object({
   status: PropertyStatusSchema,
   is_featured: z.boolean().optional(),
   featured_until: z.string().datetime().nullable().optional(),
+  /**
+   * True when the coordinates shown on the map are approximate (public tier,
+   * city-level geocode, or low-accuracy browser fix). Consumers must render
+   * an "approximate location" indicator and must not treat the position as a
+   * residential pinpoint.
+   */
+  is_location_approximate: z.boolean().optional(),
+  /** Approximate latitude exposed to public-tier viewers (replaces exact latitude). */
+  approximate_latitude: z.number().optional(),
+  /** Approximate longitude exposed to public-tier viewers (replaces exact longitude). */
+  approximate_longitude: z.number().optional(),
+  /** Radius of the uncertainty circle in metres, present when is_location_approximate is true. */
+  location_radius_m: z.number().optional(),
   created_at: z.string().datetime().optional(),
   updated_at: z.string().datetime().optional(),
 });

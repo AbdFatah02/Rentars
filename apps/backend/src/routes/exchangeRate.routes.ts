@@ -16,6 +16,8 @@ import {
   getExchangeRates,
   refreshExchangeRates,
   SUPPORTED_DISPLAY_CURRENCIES,
+  classifyProviderError,
+  type ExchangeRateFreshness,
 } from '@/services/exchangeRate.service.js';
 import { authenticate } from '@/middleware/auth.middleware.js';
 import { requireAdmin } from '@/middleware/admin.middleware.js';
@@ -116,16 +118,30 @@ router.get('/', async (_req: Request, res: Response): Promise<void> => {
   // trust their own clock when disclosing staleness to users.
   const rateAgeMs = Math.max(0, Date.now() - rates.fetched_at);
 
+  // Explicit freshness classification: fresh | stale | indicative.
+  // "indicative" means the rate is only suitable for display, never for a
+  // payment-critical quote.
+  const freshness: ExchangeRateFreshness =
+    rates.freshness ?? (rates.stale ? 'stale' : 'fresh');
+  const indicative = freshness !== 'fresh';
+
   res.json({
     base: rates.base,
     rates: rates.rates,
     fetched_at: rates.fetched_at,
     expires_at: rates.expires_at,
     stale: rates.stale ?? false,
+    freshness,
+    // True when the rate may only be shown as an indicative conversion.
+    indicative,
+    // Whether this rate is approved for payment-critical quote creation.
+    quote_eligible: freshness === 'fresh',
     // Rate source for support and user-facing disclosure.
     source: rates.source ?? 'unknown',
     // Age of the rates in milliseconds at the time of this response.
     rate_age_ms: rateAgeMs,
+    // Classified provider failure (null when the last fetch succeeded).
+    provider_error: rates.provider_error ?? null,
     // Precision metadata so UI/API/DB/contract agree on minor units.
     base_precision: USDC_DECIMAL_PRECISION,
     precision: buildPrecisionMap(),
@@ -142,6 +158,8 @@ router.get('/', async (_req: Request, res: Response): Promise<void> => {
 router.post('/refresh', authenticate, requireAdmin, async (_req: Request, res: Response): Promise<void> => {
   try {
     const fresh = await refreshExchangeRates();
+    const freshness: ExchangeRateFreshness =
+      fresh.freshness ?? (fresh.stale ? 'stale' : 'fresh');
     res.json({
       message: 'Exchange rates refreshed successfully',
       base: fresh.base,
@@ -149,12 +167,21 @@ router.post('/refresh', authenticate, requireAdmin, async (_req: Request, res: R
       expires_at: fresh.expires_at,
       source: fresh.source ?? 'unknown',
       stale: fresh.stale ?? false,
+      freshness,
+      indicative: freshness !== 'fresh',
+      quote_eligible: freshness === 'fresh',
+      rate_age_ms: Math.max(0, Date.now() - fresh.fetched_at),
+      provider_error: fresh.provider_error ?? null,
       base_precision: USDC_DECIMAL_PRECISION,
       precision: buildPrecisionMap(),
       rounding: ROUNDING_BEHAVIOR,
     });
   } catch (err) {
-    res.status(502).json({ error: `Failed to refresh exchange rates: ${String(err)}` });
+    const classified = classifyProviderError(err);
+    res.status(502).json({
+      error: `Failed to refresh exchange rates: ${String(err)}`,
+      provider_error: classified,
+    });
   }
 });
 

@@ -25,16 +25,93 @@ DROP POLICY IF EXISTS users_update_own ON users;
 CREATE POLICY users_update_own ON users
   FOR UPDATE USING (auth.uid() = id) WITH CHECK (auth.uid() = id);
 
--- ─── messages — participants only ────────────────────────────────────────────
+-- ─── messages — booking participants only ────────────────────────────────────
+-- Authorization is derived from the booking row in trusted storage, never from
+-- a message thread ID or any client-supplied participant identifier. A user is
+-- an eligible participant only when they are the booking's tenant or host and
+-- their account is still active (deleted accounts lose access). Moderators and
+-- unrelated users are not participants and are denied. Because the policies
+-- filter rows rather than raising errors, unauthorized reads return zero rows
+-- and unauthorized writes fail without disclosing whether a thread exists.
 ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
 
+-- Helper: is the authenticated user an eligible participant of a booking?
+-- SECURITY DEFINER so the lookup is not itself subject to RLS recursion, and
+-- STABLE so it can be inlined into policy predicates.
+CREATE OR REPLACE FUNCTION is_booking_participant(p_booking_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM bookings b
+    JOIN users u ON u.id = auth.uid()
+    WHERE b.id = p_booking_id
+      AND (b.tenant_id = auth.uid() OR b.host_id = auth.uid())
+      AND u.deleted_at IS NULL
+  );
+$$;
+
+REVOKE ALL ON FUNCTION is_booking_participant(UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION is_booking_participant(UUID) TO authenticated;
+
+-- Read: only messages belonging to a booking the caller participates in.
 DROP POLICY IF EXISTS messages_select_participant ON messages;
 CREATE POLICY messages_select_participant ON messages
-  FOR SELECT USING (auth.uid() = sender_id OR auth.uid() = recipient_id);
+  FOR SELECT USING (
+    is_booking_participant(booking_id)
+    AND (auth.uid() = sender_id OR auth.uid() = recipient_id)
+  );
 
+-- Send: caller must be an eligible participant and the authenticated actor
+-- (request-body identities cannot override auth.uid()).
 DROP POLICY IF EXISTS messages_insert_sender ON messages;
 CREATE POLICY messages_insert_sender ON messages
-  FOR INSERT WITH CHECK (auth.uid() = sender_id);
+  FOR INSERT WITH CHECK (
+    is_booking_participant(booking_id)
+    AND auth.uid() = sender_id
+  );
+
+-- Read state: participants may only update their own read markers, and only
+-- for messages in a booking they participate in.
+DROP POLICY IF EXISTS messages_update_read_state ON messages;
+CREATE POLICY messages_update_read_state ON messages
+  FOR UPDATE USING (
+    is_booking_participant(booking_id)
+    AND (auth.uid() = sender_id OR auth.uid() = recipient_id)
+  )
+  WITH CHECK (
+    is_booking_participant(booking_id)
+    AND (auth.uid() = sender_id OR auth.uid() = recipient_id)
+  );
+
+-- Attachments: inherit the same booking-participant scope as their message.
+ALTER TABLE message_attachments ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS message_attachments_select_participant ON message_attachments;
+CREATE POLICY message_attachments_select_participant ON message_attachments
+  FOR SELECT USING (
+    EXISTS (
+      SELECT 1 FROM messages m
+      WHERE m.id = message_attachments.message_id
+        AND is_booking_participant(m.booking_id)
+        AND (auth.uid() = m.sender_id OR auth.uid() = m.recipient_id)
+    )
+  );
+
+DROP POLICY IF EXISTS message_attachments_insert_participant ON message_attachments;
+CREATE POLICY message_attachments_insert_participant ON message_attachments
+  FOR INSERT WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM messages m
+      WHERE m.id = message_attachments.message_id
+        AND is_booking_participant(m.booking_id)
+        AND auth.uid() = m.sender_id
+    )
+  );
 
 -- ─── reviews — authenticated read, author writes ────────────────────────────
 ALTER TABLE reviews ENABLE ROW LEVEL SECURITY;
@@ -138,6 +215,25 @@ CREATE POLICY property_versions_select_owner ON property_versions
     SELECT 1 FROM properties p
     WHERE p.id = property_versions.property_id AND p.owner_id = auth.uid()
   ));
+
+-- ─── host_follows — private relationships, follower-owned writes ─────────────
+-- Privacy policy: follow relationships are private. A row is readable only by
+-- the follower who created it or by the host being followed; inserts and
+-- deletes are restricted to the follower. Hosts cannot enumerate their
+-- followers directly with a client key.
+ALTER TABLE host_follows ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS host_follows_select_party ON host_follows;
+CREATE POLICY host_follows_select_party ON host_follows
+  FOR SELECT USING (auth.uid() = follower_id OR auth.uid() = host_id);
+
+DROP POLICY IF EXISTS host_follows_insert_follower ON host_follows;
+CREATE POLICY host_follows_insert_follower ON host_follows
+  FOR INSERT WITH CHECK (auth.uid() = follower_id);
+
+DROP POLICY IF EXISTS host_follows_delete_follower ON host_follows;
+CREATE POLICY host_follows_delete_follower ON host_follows
+  FOR DELETE USING (auth.uid() = follower_id);
 
 -- ─── Server-managed sensitive tables — no client policy (service-role only) ──
 -- RLS is enabled so anon/authenticated keys are denied by default. Backend

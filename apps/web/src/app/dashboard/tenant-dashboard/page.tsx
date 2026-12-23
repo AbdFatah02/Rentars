@@ -6,6 +6,8 @@ import BookingHistory from '@/components/dashboard/BookingHistory';
 import { getBookingActions, type BookingActionContext } from '@/lib/bookingActionMatrix';
 import Analytics from '@/components/dashboard/Analytics';
 import NotificationSystem from '@/components/dashboard/NotificationSystem';
+import { useRealtimeReconnect } from '@/hooks/useRealtimeReconnect';
+import { useAccountChange } from '@/hooks/useAccountChange';
 import { BookingListSkeleton, EmptyState, ErrorState, SkeletonRegion } from '@/components/ui';
 import WalletTransaction from './components/WalletTransaction';
 import BookingPreferences from './components/BookingPreferences';
@@ -20,6 +22,19 @@ export default function TenantDashboard() {
   const order = (searchParams.get('order') as BookingOrder) ?? 'desc';
 
   const { bookings, isLoading, error, refetch } = useDashboard(20, statusFilter, sort, order);
+
+  // Reconcile against authoritative server state after a realtime reconnect
+  // (missed events / duplicates are resolved by the refetch, not replayed).
+  // Realtime failures never block this page: the refetch is best-effort and
+  // normal API-driven usage continues regardless of channel health.
+  useRealtimeReconnect(() => {
+    void refetch();
+  });
+
+  // Clear stale account-scoped state when the signed-in account changes.
+  useAccountChange(() => {
+    void refetch();
+  });
 
   const hasActiveFilters = statusFilter !== null;
   const hasBookings = bookings.length > 0;
@@ -94,7 +109,7 @@ export default function TenantDashboard() {
           </div>
           <div className="flex items-center gap-3">
             <ExportBookingsButton bookings={formattedBookings} />
-            <NotificationSystem />
+            <NotificationSystem onReconnect={() => void refetch()} />
           </div>
         </div>
 

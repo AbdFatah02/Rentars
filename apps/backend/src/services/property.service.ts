@@ -554,6 +554,9 @@ export async function updateProperty(
     cache.del(`property:${id}`),
     cache.del('properties:all'),
     cache.del('properties:featured'),
+    // Status/visibility may have changed (pause, publish, hide, etc.); saved
+    // wishlists must not keep serving stale listing details or actions (#972).
+    invalidateWishlistCachesForProperty(id),
   ]);
 
   // Fan-out new-property notifications when a draft is published
@@ -798,7 +801,11 @@ function activeBookingsRefusal(): ServiceResponse<void> {
   };
 }
 
-/** Clear every cache entry that can still serve a deleted listing. */
+/**
+ * Clear every cache entry that can still serve a deleted listing, including
+ * the wishlist caches of every user who saved it (#972). Wishlist pages must
+ * not keep serving stale listing details or actions after a status change.
+ */
 async function invalidatePropertyCaches(propertyId: string): Promise<void> {
   await Promise.all([
     cache.del(`property:${propertyId}`),
@@ -810,7 +817,49 @@ async function invalidatePropertyCaches(propertyId: string): Promise<void> {
     ...Array.from({ length: FEATURED_CAP }, (_, i) =>
       cache.del(`properties:featured:${i + 1}`),
     ),
+    invalidateWishlistCachesForProperty(propertyId),
   ]);
+}
+
+/**
+ * Invalidate the wishlist cache of every user who has saved the given property.
+ *
+ * Called after any status transition that can change whether a saved listing
+ * is still accessible (soft delete, pause, moderation hide/unhide, restore,
+ * visibility change). Failures are logged and swallowed so cache hygiene never
+ * blocks the underlying status write.
+ */
+async function invalidateWishlistCachesForProperty(propertyId: string): Promise<void> {
+  try {
+    const { data, error } = await supabase
+      .from('wishlists')
+      .select('user_id')
+      .eq('property_id', propertyId);
+
+    if (error) {
+      console.warn('[invalidateWishlistCachesForProperty] lookup failed:', error.message);
+      return;
+    }
+
+    const userIds = [
+      ...new Set(
+        ((data ?? []) as Array<{ user_id: string | null }>)
+          .map((row) => row.user_id)
+          .filter((id): id is string => !!id),
+      ),
+    ];
+
+    if (userIds.length === 0) return;
+
+    await Promise.all(
+      userIds.flatMap((userId) => [
+        cache.del(`wishlist:${userId}`),
+        cache.del(`wishlist:${userId}:count`),
+      ]),
+    );
+  } catch (err) {
+    console.warn('[invalidateWishlistCachesForProperty] failed:', err);
+  }
 }
 
 /**
@@ -936,6 +985,7 @@ export async function setFeatured(
     ...Array.from({ length: FEATURED_CAP }, (_, i) =>
       cache.del(`properties:featured:${i + 1}`),
     ),
+    invalidateWishlistCachesForProperty(propertyId),
   ]);
 
   return { success: true, data: data as Property };
@@ -972,6 +1022,7 @@ export async function clearFeatured(
     ...Array.from({ length: FEATURED_CAP }, (_, i) =>
       cache.del(`properties:featured:${i + 1}`),
     ),
+    invalidateWishlistCachesForProperty(propertyId),
   ]);
 
   return { success: true, data: data as Property };
@@ -1884,6 +1935,7 @@ export async function publishDraft(
     cache.del(`property:${propertyId}`),
     cache.del('properties:all'),
     cache.del('properties:featured'),
+    invalidateWishlistCachesForProperty(propertyId),
   ]);
 
   return { success: true, data: updated as Property };
@@ -2132,6 +2184,19 @@ export async function bulkModerateProperties(
   }
   if (!actorId) {
     return { success: false, error: 'Actor ID is required', statusCode: 400 };
+  }
+
+  // A listing selected twice would be moderated against itself in one request.
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (seenIds.has(item.id)) {
+      return {
+        success: false,
+        error: 'Each listing may appear only once in a bulk request',
+        statusCode: 400,
+      };
+    }
+    seenIds.add(item.id);
   }
 
   const results: BulkModerationResult[] = [];

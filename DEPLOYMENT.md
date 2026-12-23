@@ -291,7 +291,52 @@ STELLAR_NETWORK=testnet
 STELLAR_RPC_URL=https://soroban-testnet.stellar.org
 ```
 
-If the frontend needs any contract metadata or network endpoints, ensure it is configured through the backend API or Vercel environment values.
+#### 3.5.1 Single supported network/contract environment contract
+
+Backend and frontend must derive Stellar network identity from **one** supported
+environment contract — there are no hardcoded network defaults anywhere in the
+code. The supported contract is:
+
+| Variable | Required | Allowed values |
+|---|---|---|
+| `STELLAR_NETWORK` | yes | `testnet` or `mainnet` (case-insensitive; normalized to lowercase) |
+| `STELLAR_RPC_URL` | yes | `https://soroban-testnet.stellar.org` for `testnet`, `https://soroban-mainnet.stellar.org` for `mainnet` |
+| `PROPERTY_LISTING_CONTRACT_ID` | yes | a valid Soroban contract ID (`C...`, 56-char StrKey) |
+| `BOOKING_CONTRACT_ID` | yes | a valid Soroban contract ID (`C...`, 56-char StrKey) |
+| `REVIEW_CONTRACT_ID` | yes | a valid Soroban contract ID (`C...`, 56-char StrKey) |
+
+Rules enforced by the backend at startup:
+
+- **Missing or malformed values fail startup.** A missing `STELLAR_NETWORK`, an
+  unsupported network name, a missing or non-HTTPS `STELLAR_RPC_URL`, or a
+  contract ID that is not a valid `C...` StrKey causes the process to exit
+  non-zero with an explicit error naming the offending variable. The backend
+  never falls back to a default network or RPC URL.
+- **Network/RPC pairing is validated.** `STELLAR_RPC_URL` must match the
+  configured `STELLAR_NETWORK` (testnet RPC with `testnet`, mainnet RPC with
+  `mainnet`). A testnet/mainnet mismatch is a startup failure.
+- **Registry comparison.** When `deployments/<network>/registry.json` exists,
+  startup compares the configured contract IDs against the registry and fails on
+  any mismatch (see §3.6.5).
+- **Local development.** Local development uses the same contract with
+  `STELLAR_NETWORK=testnet` and the testnet RPC URL; there is no separate
+  "local" network mode. Developers who need an isolated network must run a local
+  Soroban RPC and set `STELLAR_RPC_URL` explicitly, and the backend will still
+  require the RPC URL to be paired with the configured network name.
+
+The frontend receives the authoritative network identity from the backend
+(`GET /api/v1/config/network`, which returns `{ network, rpcUrl, horizonUrl }`)
+rather than relying on `NEXT_PUBLIC_*` values alone. Before signing any
+transaction, the wallet flow compares the user's wallet network against the
+backend-reported network and **refuses to sign** on a mismatch, surfacing an
+explicit "wrong network" error to the user. `NEXT_PUBLIC_STELLAR_NETWORK` and
+`NEXT_PUBLIC_SOROBAN_RPC_URL` remain supported for build-time display, but the
+backend value is authoritative for payment operations.
+
+Payment operations (booking payment, escrow funding, refunds) are refused with
+an explicit error whenever the configured network, RPC URL, or contract IDs fail
+validation, or when the wallet network does not match the backend network.
+=======
 
 ### 3.6 Deployment manifests and the contract registry
 
@@ -425,13 +470,26 @@ production. Populate the following values:
 - `REDIS_URL` — Redis connection string (shared by all instances; see §4.3)
 - `TRUSTED_PROXY_HOPS` — number of trusted proxy hops for client IP resolution (default `0`; see §4.4)
 - `TRUSTED_PROXY_CIDRS` — optional comma-separated CIDRs of trusted proxies (recommended; see §4.4)
-- `STELLAR_NETWORK` — `testnet` or `mainnet`
-- `STELLAR_RPC_URL` — Soroban RPC URL
-- `PROPERTY_LISTING_CONTRACT_ID` — on-chain contract ID
-- `BOOKING_CONTRACT_ID` — on-chain contract ID
-- `REVIEW_CONTRACT_ID` — on-chain contract ID
+- `STELLAR_NETWORK` — `testnet` or `mainnet` (required; no default)
+- `STELLAR_RPC_URL` — Soroban RPC URL, must match `STELLAR_NETWORK` (required; no default)
+- `PROPERTY_LISTING_CONTRACT_ID` — on-chain contract ID (required; validated as `C...` StrKey)
+- `BOOKING_CONTRACT_ID` — on-chain contract ID (required; validated as `C...` StrKey)
+- `REVIEW_CONTRACT_ID` — on-chain contract ID (required; validated as `C...` StrKey)
 - `TRUSTLESS_WORK_API_URL` — escrow API URL
 - `TRUSTLESS_WORK_API_KEY` — escrow API key
+- `ESCROW_HOLD_TTL_MINUTES` — how long an unpaid booking hold is reserved before release (default `30`)
+- `ESCROW_PROVIDER_TIMEOUT_MS` — per-call timeout for escrow provider requests (default `10000`)
+- `ESCROW_PROVIDER_RETRY_MAX` — bounded retry attempts for idempotent escrow calls (default `3`)
+- `ESCROW_CIRCUIT_BREAKER_THRESHOLD` — consecutive provider failures before the circuit opens (default `5`)
+- `ESCROW_CIRCUIT_BREAKER_COOLDOWN_MS` — how long the circuit stays open before a half-open probe (default `60000`)
+
+Startup validation (see §3.5.1) runs before the server begins accepting traffic:
+missing or malformed Stellar values, a network/RPC mismatch, or a contract ID
+that does not match the network registry causes the process to exit non-zero
+with an explicit error. Test and production deployments must use distinct
+`STELLAR_NETWORK`, RPC URL, and contract ID sets; reusing a testnet contract ID
+with `STELLAR_NETWORK=mainnet` (or vice versa) is rejected at boot.
+=======
 - `GEOCODING_API_KEY` — optional geocoding API key
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM` — optional email settings
 
@@ -575,7 +633,75 @@ Rate-limit responses include a `Retry-After` header (seconds) and a JSON body
 with a `retryAfter` field so clients can back off safely. Do not expose internal
 counter keys or raw IPs in these responses.
 
-### 4.5 Backend startup commands
+### 4.5 Escrow provider outage fallback and reconciliation
+
+Trustless Work (escrow) and Stellar RPC are external dependencies that can be
+unavailable. During an outage the backend must never imply that funds are held
+or escrowed, and must not encourage duplicate payment attempts.
+
+#### 4.5.1 Booking actions during an outage
+
+| Action | Available during outage? | Behavior |
+|---|---|---|
+| Browse listings, search, view property | Yes | Unaffected |
+| Create a booking **hold** (reservation) | Yes | Booking is created in `pending_payment` with an expiry; no escrow is implied |
+| Pay / fund escrow | No | Blocked with an explicit `503` and `provider_unavailable` error; no charge is attempted |
+| Confirm booking as paid | No | Never set from client input; only set by verified provider callback |
+| Cancel a hold | Yes | Releases the hold immediately |
+| View booking status | Yes | Shows `pending_payment` plus provider availability and reconciliation state |
+
+Booking reservation is separated from escrow confirmation: creating a booking
+reserves the dates for a bounded hold window but does **not** mark the booking
+paid or escrowed. Only a verified escrow confirmation (provider callback or
+reconciled status check) transitions a booking to `confirmed`/`escrowed`.
+
+#### 4.5.2 Hold expiry policy
+
+- An unpaid hold expires after `ESCROW_HOLD_TTL_MINUTES` (default `30`).
+- Expired holds are released automatically by a scheduled sweep and the dates
+  become bookable again.
+- A hold that expires while a payment is in flight is not released until the
+  in-flight operation is reconciled; if reconciliation confirms success, the
+  booking is confirmed, otherwise the hold is released.
+- Users see the hold expiry time on the booking and are told that no funds are
+  held until escrow confirmation succeeds.
+
+#### 4.5.3 Bounded retries and circuit breaker
+
+Escrow provider calls use a bounded retry policy consistent with the existing
+retry helpers: at most `ESCROW_PROVIDER_RETRY_MAX` attempts with exponential
+backoff and a per-call timeout of `ESCROW_PROVIDER_TIMEOUT_MS`. After
+`ESCROW_CIRCUIT_BREAKER_THRESHOLD` consecutive failures the circuit opens for
+`ESCROW_CIRCUIT_BREAKER_COOLDOWN_MS`; while open, payment operations fail fast
+with `provider_unavailable` instead of hanging. A half-open probe after the
+cooldown closes the circuit on success.
+
+#### 4.5.4 Deferred operations and reconciliation
+
+Only operations that are safe to defer are queued: escrow status checks and
+confirmation callbacks. Payment initiation is never queued or auto-retried in a
+way that could create a second charge.
+
+- Deferred operations are persisted durably (database-backed outbox) with a
+  unique idempotency key per booking/payment intent so recovery cannot
+  duplicate them.
+- On recovery, the reconciler replays pending operations in order, using the
+  idempotency key to skip anything already applied.
+- **Timeout after success:** if a provider call times out but the provider
+  actually succeeded, reconciliation queries the provider by idempotency key and
+  confirms the booking rather than retrying the charge.
+- Reconciliation state (`pending`, `reconciling`, `confirmed`, `failed`,
+  `released`) is stored on the booking and exposed to users and operators.
+
+#### 4.5.5 Operational health signal
+
+`GET /health/deep` reports escrow provider availability and circuit state
+(`connected`, `degraded`, `unavailable`) alongside reconciliation backlog size.
+Operators alert on `unavailable` and on a growing reconciliation backlog; users
+see provider availability and reconciliation state on the booking page.
+
+### 4.6 Backend startup commands
+=======
 
 Local development (backend listens on `PORT=3000`):
 
@@ -1207,8 +1333,10 @@ curl https://ops.rentars.app/rollback-decisions | jq '.[] | {timestamp, gate, de
 Expose and monitor the backend health endpoint:
 
 - `GET /health` — returns service health and version info
-- `GET /health/deep` — includes database, Redis, contract connectivity checks
+- `GET /health/deep` — includes database, Redis, contract connectivity checks, escrow provider availability/circuit state, and reconciliation backlog size
 - `GET /health-gates` — returns current status of all rollout health gates
+- `GET /api/v1/config/network` — returns the authoritative Stellar network identity (`network`, `rpcUrl`, `horizonUrl`) for wallet comparison
+=======
 
 For Docker or hosted environments, configure uptime checks and automatic restarts if health checks fail.
 
@@ -1267,8 +1395,11 @@ Set alerts for health gates:
 - `REDIS_URL` or database connectivity errors
 - Spike in API 500 responses
 - Contract initialization failures
+- Escrow provider unavailable or circuit breaker open
+- Reconciliation backlog growing or stuck operations
 - Unexpected drops in booking or listing traffic
 - Rollback triggered (manual notification to on-call)
+=======
 
 ### 8.7 Platform-specific monitoring
 
@@ -1413,6 +1544,10 @@ To confirm this guide is accurate, verify:
 18. ✅ Manifests are integrity-checked, and mainnet manifests are operator-signed with keys kept outside CI
 19. ✅ Backend startup and the verification command detect mismatched configured contract IDs
 20. ✅ Deployment manifests never contain wallet secret material
+21. ✅ Backend and frontend derive Stellar network identity from one supported environment contract; missing/malformed values and testnet/mainnet mismatches fail startup
+22. ✅ Wallet flow verifies the user's network matches the backend transaction network before signing
+23. ✅ Escrow provider outage never produces a false paid/escrowed state; unpaid holds expire per policy and deferred operations reconcile without duplication
+=======
 
 If all checks are satisfied, deployment automation is production-ready for
 staging/testnet. Mainnet remains gated behind the approval process in section 6

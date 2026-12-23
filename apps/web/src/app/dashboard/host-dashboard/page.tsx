@@ -1,9 +1,11 @@
 'use client';
 
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Plus } from 'lucide-react';
 import { useHostDashboard } from '@/hooks/useHostDashboard';
+import { useRealTimeUpdates } from '@/hooks/useRealTimeUpdates';
+import { useAuth } from '@/contexts/AuthContext';
 import DashboardSummaryCards from '@/components/dashboard/DashboardSummaryCards';
 import HostPropertiesTable from '@/components/dashboard/HostPropertiesTable';
 import { useBookingActionPolicy } from '@/lib/bookings/useBookingActionPolicy';
@@ -46,6 +48,81 @@ export default function HostDashboard() {
     updatePropertyStatus,
   } = useHostDashboard();
 
+  // Realtime reconciliation: track the last processed event id so replays
+  // after a reconnect are de-duplicated, and refresh authoritative resources
+  // once the channel comes back. A failed realtime channel must never block
+  // normal API-driven usage of the dashboard.
+  const { user } = useAuth();
+  const accountId = user?.id ?? null;
+  const lastEventIdRef = useRef<string | null>(null);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const accountIdRef = useRef<string | null>(accountId);
+
+  const reconcileAuthoritativeState = useCallback(() => {
+    // Re-fetch persisted state so the UI converges after a disconnect.
+    refetchSummary();
+    refetchProperties();
+  }, [refetchSummary, refetchProperties]);
+
+  const handleRealtimeEvent = useCallback(
+    (event: { id?: string; type?: string }) => {
+      const eventId = event?.id;
+      if (eventId) {
+        if (seenEventIdsRef.current.has(eventId)) {
+          // Duplicate delivery (e.g. replay after reconnect) — ignore.
+          return;
+        }
+        seenEventIdsRef.current.add(eventId);
+        lastEventIdRef.current = eventId;
+        // Bound the dedupe set so long-lived sessions don't leak memory.
+        if (seenEventIdsRef.current.size > 500) {
+          const oldest = seenEventIdsRef.current.values().next().value;
+          if (oldest !== undefined) {
+            seenEventIdsRef.current.delete(oldest);
+          }
+        }
+      }
+
+      const type = event?.type ?? '';
+      if (
+        type.startsWith('booking') ||
+        type.startsWith('notification') ||
+        type.startsWith('property')
+      ) {
+        reconcileAuthoritativeState();
+      }
+    },
+    [reconcileAuthoritativeState]
+  );
+
+  const { status: realtimeStatus } = useRealTimeUpdates({
+    channels: ['host-dashboard'],
+    lastEventId: lastEventIdRef.current ?? undefined,
+    onEvent: handleRealtimeEvent,
+    onReconnect: reconcileAuthoritativeState,
+    enabled: Boolean(accountId),
+  });
+
+  // Clean up subscriptions and dedupe state on unmount or account change so
+  // stale account data is never carried across sessions.
+  useEffect(() => {
+    if (accountIdRef.current !== accountId) {
+      accountIdRef.current = accountId;
+      lastEventIdRef.current = null;
+      seenEventIdsRef.current.clear();
+      if (accountId) {
+        reconcileAuthoritativeState();
+      }
+    }
+  }, [accountId, reconcileAuthoritativeState]);
+
+  useEffect(() => {
+    return () => {
+      lastEventIdRef.current = null;
+      seenEventIdsRef.current.clear();
+    };
+  }, []);
+
   // Derive host-role booking action availability from the shared action
   // matrix so the same booking state yields the same actions as tenant views.
   // Backend services remain authoritative for authorization.
@@ -76,6 +153,15 @@ export default function HostDashboard() {
             <p className="text-gray-600 dark:text-gray-400 mt-1">
               Manage your properties and earnings
             </p>
+            {realtimeStatus === 'reconnecting' && (
+              <p
+                role="status"
+                aria-live="polite"
+                className="text-xs text-amber-600 dark:text-amber-400 mt-1"
+              >
+                Reconnecting live updates… data will refresh automatically.
+              </p>
+            )}
           </div>
           <div className="flex items-center gap-3">
             <ExportReportButton />
@@ -211,7 +297,7 @@ export default function HostDashboard() {
               properties={properties}
               total={totalProperties}
               page={propertiesPage}
-              totalPages={inventoryTotalPages}
+              totalPages={Math.max(1, Math.ceil(totalProperties / propertiesLimit))}
               onStatusChange={updatePropertyStatus}
               getBookingActions={getActionsForBooking}
               getBookingUnavailableReason={getUnavailableReason}

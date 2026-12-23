@@ -34,9 +34,8 @@ can only be mutated by its owner.
 - `update_listing(env, caller, id, title, description, price_per_night)` —
   updates mutable fields. Requires `caller == listing.owner`.
 - `update_status(env, caller, id, status)` — owner-only status change.
-- `set_rented(env, id)` — marks a listing as `Rented` without owner auth.
-  Intended for cross-contract calls from the booking contract. Panics if the
-  listing is not currently `Active`.
+- `set_rented` — removed (Issue 1204). Listings are no longer marked `Rented`;
+  date-range checks in the booking contract decide availability.
 - `get_listing(env, id) -> PropertyListing` — read-only query.
 - `listing_count(env) -> u64` — total listings ever created.
 
@@ -55,9 +54,8 @@ tracking, and per-property booking indexes.
 1. **Verify availability** — calls `get_listing(property_id)` and asserts the
    returned status is `ListingStatus::Active`. Bookings on inactive or
    already-rented properties are rejected.
-2. **Mark as rented** — after persisting the booking, calls `set_rented(id)` on
-   the property-listing contract to atomically flip the property status to
-   `Rented`, preventing double-bookings across contract boundaries.
+2. **Availability** — the booking is recorded only when its date range does not overlap an
+   existing non-cancelled booking. The listing status is not changed (Issue 1202).
 
 #### On-chain types
 
@@ -133,7 +131,7 @@ and is not at risk of expiry between writes.
 ### Entries covered per contract
 
 #### `property-listing`
-- `Listing(id)` — on `create_listing`, `update_listing`, `update_status`, `set_rented`
+- `Listing(id)` — on `create_listing`, `update_listing`, `update_status`
 - `ListingCount` — on every `create_listing`
 
 #### `booking`
@@ -217,6 +215,5 @@ export function hashProperty(property: CanonicalProperty): string {
 2. `listing.owner == caller` — the on-chain record's owner must equal the
    supplied address.
 
-`set_rented` is intentionally owner-free — it is designed to be called by the
-booking contract as part of an atomic booking flow. The booking contract itself
-has already verified the tenant's auth before invoking `set_rented`.
+Listing status changes are owner-authorised only; `set_rented` was removed, so no
+contract-to-contract path changes listing status.

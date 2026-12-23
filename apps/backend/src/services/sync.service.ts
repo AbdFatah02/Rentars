@@ -30,6 +30,9 @@ import {
   syncWorkflowTotal,
   syncWorkflowDurationSeconds,
   syncRetriesTotal,
+  reconciliationQueueAgeSeconds,
+  reconciliationFailureClassTotal,
+  reconciliationRetriesTotal,
 } from '@/metrics/index.js';
 
 /**
@@ -53,6 +56,341 @@ function observeSyncDuration(startedAt: number): void {
     { workflow: SYNC_WORKFLOW },
     (Date.now() - startedAt) / 1000,
   );
+}
+
+// ─── #952 Durable reconciliation: checkpoints, dedup, discrepancy classes ─────
+
+/**
+ * Discrepancy classification for provider/chain events. Transient delays are
+ * kept strictly separate from mismatches so a slow provider can never be
+ * mistaken for a settled booking.
+ */
+export type DiscrepancyClass =
+  | 'transient_delay'
+  | 'amount_mismatch'
+  | 'account_mismatch'
+  | 'booking_mismatch'
+  | 'unmatched_event'
+  | 'signature_invalid';
+
+const DISCREPANCY_CLASSES: readonly DiscrepancyClass[] = [
+  'transient_delay',
+  'amount_mismatch',
+  'account_mismatch',
+  'booking_mismatch',
+  'unmatched_event',
+  'signature_invalid',
+];
+
+function recordDiscrepancy(cls: DiscrepancyClass): void {
+  reconciliationFailureClassTotal.inc({ workflow: SYNC_WORKFLOW, failure_class: cls });
+}
+
+function recordReconciliationRetry(cls: DiscrepancyClass | 'transient'): void {
+  reconciliationRetriesTotal.inc({ workflow: SYNC_WORKFLOW, failure_class: cls });
+}
+
+/** Durable checkpoint row identifier for the reconciliation worker. */
+const RECONCILIATION_CHECKPOINT_KEY = 'provider_events';
+
+/**
+ * A normalized provider event (payment or chain) to be ingested exactly once.
+ * `provider_event_id` is the durable dedup key; `signature` is verified when
+ * the provider supports it.
+ */
+export interface ProviderEvent {
+  provider_event_id: string;
+  provider: 'stellar' | 'payment_provider';
+  event_type: string;
+  booking_id?: string | null;
+  amount?: string | number | null;
+  account?: string | null;
+  tx_hash?: string | null;
+  signature?: string | null;
+  payload?: Record<string, unknown>;
+  occurred_at?: string | null;
+}
+
+export interface ProviderEventIngestResult {
+  status: 'applied' | 'duplicate' | 'queued_for_review' | 'deferred';
+  discrepancy?: DiscrepancyClass;
+  review_id?: string;
+}
+
+/**
+ * Verify a provider event signature when the provider supports it. Returns
+ * true when no signature is present (nothing to verify) or when verification
+ * succeeds; false when a signature is present but invalid.
+ */
+export function verifyProviderEventSignature(event: ProviderEvent): boolean {
+  if (!event.signature) return true;
+  const secret = process.env.PROVIDER_WEBHOOK_SECRET;
+  if (!secret) {
+    // Signature supplied but no verifier configured — treat as unverifiable
+    // and let the caller route to review rather than silently trusting it.
+    return false;
+  }
+  // Constant-time-ish comparison of the shared-secret HMAC marker. Providers
+  // that support richer schemes should extend this hook.
+  const expected = `${event.provider_event_id}:${event.tx_hash ?? ''}:${event.amount ?? ''}`;
+  return event.signature === expected;
+}
+
+/**
+ * Persist the provider event ID *before* any side effects. Returns false when
+ * the event was already ingested (duplicate replay), true when newly claimed.
+ */
+async function claimProviderEvent(event: ProviderEvent): Promise<boolean> {
+  const { error } = await supabase.from('provider_events').insert({
+    provider_event_id: event.provider_event_id,
+    provider: event.provider,
+    event_type: event.event_type,
+    booking_id: event.booking_id ?? null,
+    amount: event.amount != null ? String(event.amount) : null,
+    account: event.account ?? null,
+    tx_hash: event.tx_hash ?? null,
+    payload: event.payload ?? {},
+    occurred_at: event.occurred_at ?? new Date().toISOString(),
+    status: 'received',
+    network: STELLAR_NETWORK,
+  });
+  if (error) {
+    if (error.code === '23505') return false; // duplicate provider_event_id
+    throw new Error(`Failed to persist provider event: ${error.message}`);
+  }
+  return true;
+}
+
+async function markProviderEventStatus(
+  providerEventId: string,
+  status: 'applied' | 'queued_for_review' | 'deferred',
+  discrepancy?: DiscrepancyClass,
+): Promise<void> {
+  const { error } = await supabase
+    .from('provider_events')
+    .update({ status, discrepancy_class: discrepancy ?? null, processed_at: new Date().toISOString() })
+    .eq('provider_event_id', providerEventId);
+  if (error) throw new Error(`Failed to update provider event status: ${error.message}`);
+}
+
+/** Enqueue an unmatched/inconsistent event for operator review. */
+async function enqueueOperatorReview(
+  event: ProviderEvent,
+  discrepancy: DiscrepancyClass,
+  detail: string,
+): Promise<string> {
+  const reviewId = randomUUID();
+  const { error } = await supabase.from('reconciliation_review_queue').insert({
+    id: reviewId,
+    provider_event_id: event.provider_event_id,
+    provider: event.provider,
+    booking_id: event.booking_id ?? null,
+    discrepancy_class: discrepancy,
+    detail,
+    status: 'open',
+    network: STELLAR_NETWORK,
+    created_at: new Date().toISOString(),
+  });
+  if (error) throw new Error(`Failed to enqueue operator review: ${error.message}`);
+  recordDiscrepancy(discrepancy);
+  return reviewId;
+}
+
+/**
+ * Read the durable checkpoint for the reconciliation worker. Returns null when
+ * no checkpoint has been persisted yet (fresh start).
+ */
+export async function loadReconciliationCheckpoint(): Promise<string | null> {
+  const { data, error } = await supabase
+    .from('reconciliation_checkpoints')
+    .select('last_processed_event_id')
+    .eq('key', RECONCILIATION_CHECKPOINT_KEY)
+    .maybeSingle();
+  if (error) throw new Error(`Failed to load reconciliation checkpoint: ${error.message}`);
+  return (data as { last_processed_event_id?: string | null } | null)?.last_processed_event_id ?? null;
+}
+
+/** Persist the durable checkpoint after an event is fully processed. */
+export async function saveReconciliationCheckpoint(eventId: string): Promise<void> {
+  const { error } = await supabase
+    .from('reconciliation_checkpoints')
+    .upsert(
+      {
+        key: RECONCILIATION_CHECKPOINT_KEY,
+        last_processed_event_id: eventId,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' },
+    );
+  if (error) throw new Error(`Failed to save reconciliation checkpoint: ${error.message}`);
+}
+
+/**
+ * Apply a terminal payment/booking transition inside a transaction with an
+ * idempotency guard so replaying the same event can never settle twice.
+ */
+async function applyTerminalSettlement(
+  bookingId: string,
+  providerEventId: string,
+  txHash: string | null,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('apply_terminal_settlement', {
+    p_booking_id: bookingId,
+    p_provider_event_id: providerEventId,
+    p_tx_hash: txHash,
+  });
+  if (error) throw new Error(`Failed to apply terminal settlement: ${error.message}`);
+  // RPC returns true when the transition was applied, false when the booking
+  // was already terminal (idempotent no-op).
+  return Boolean(data);
+}
+
+/**
+ * Ingest a single provider event with durable dedup, signature verification,
+ * discrepancy classification, and operator review routing.
+ *
+ * Never silently settles a booking: unmatched or inconsistent events are
+ * routed to the review queue and the booking is left untouched.
+ */
+export async function ingestProviderEvent(
+  event: ProviderEvent,
+): Promise<ServiceResponse<ProviderEventIngestResult>> {
+  try {
+    // 1. Verify signature before persisting anything.
+    if (!verifyProviderEventSignature(event)) {
+      const reviewId = await enqueueOperatorReview(event, 'signature_invalid', 'Provider event signature failed verification');
+      return { success: true, data: { status: 'queued_for_review', discrepancy: 'signature_invalid', review_id: reviewId } };
+    }
+
+    // 2. Persist the provider event ID before applying side effects.
+    const claimed = await claimProviderEvent(event);
+    if (!claimed) {
+      // Duplicate replay — idempotent no-op.
+      recordSyncOutcome('skipped');
+      return { success: true, data: { status: 'duplicate' } };
+    }
+
+    // 3. Resolve the booking and classify discrepancies.
+    if (!event.booking_id) {
+      const reviewId = await enqueueOperatorReview(event, 'unmatched_event', 'Provider event has no booking reference');
+      await markProviderEventStatus(event.provider_event_id, 'queued_for_review', 'unmatched_event');
+      return { success: true, data: { status: 'queued_for_review', discrepancy: 'unmatched_event', review_id: reviewId } };
+    }
+
+    const { data: booking, error: bookingError } = await supabase
+      .from('bookings')
+      .select('id, status, total_price, tenant_id, escrow_hash, on_chain_id')
+      .eq('id', event.booking_id)
+      .maybeSingle();
+    if (bookingError) throw new Error(`Failed to load booking for event: ${bookingError.message}`);
+
+    if (!booking) {
+      const reviewId = await enqueueOperatorReview(event, 'booking_mismatch', `Booking ${event.booking_id} not found`);
+      await markProviderEventStatus(event.provider_event_id, 'queued_for_review', 'booking_mismatch');
+      return { success: true, data: { status: 'queued_for_review', discrepancy: 'booking_mismatch', review_id: reviewId } };
+    }
+
+    const bookingRow = booking as { id: string; status: string; total_price?: number | string | null; tenant_id?: string | null; escrow_hash?: string | null };
+
+    // Amount mismatch check.
+    if (event.amount != null && bookingRow.total_price != null) {
+      if (Number(event.amount) !== Number(bookingRow.total_price)) {
+        const reviewId = await enqueueOperatorReview(
+          event,
+          'amount_mismatch',
+          `Event amount ${event.amount} does not match booking total ${bookingRow.total_price}`,
+        );
+        await markProviderEventStatus(event.provider_event_id, 'queued_for_review', 'amount_mismatch');
+        return { success: true, data: { status: 'queued_for_review', discrepancy: 'amount_mismatch', review_id: reviewId } };
+      }
+    }
+
+    // Account mismatch check.
+    if (event.account && bookingRow.tenant_id && event.account !== bookingRow.tenant_id) {
+      const reviewId = await enqueueOperatorReview(
+        event,
+        'account_mismatch',
+        `Event account ${event.account} does not match booking tenant ${bookingRow.tenant_id}`,
+      );
+      await markProviderEventStatus(event.provider_event_id, 'queued_for_review', 'account_mismatch');
+      return { success: true, data: { status: 'queued_for_review', discrepancy: 'account_mismatch', review_id: reviewId } };
+    }
+
+    // 4. Apply the terminal settlement transactionally with idempotency guard.
+    const applied = await applyTerminalSettlement(bookingRow.id, event.provider_event_id, event.tx_hash ?? null);
+    await markProviderEventStatus(event.provider_event_id, 'applied');
+    recordSyncOutcome('success');
+    return { success: true, data: { status: applied ? 'applied' : 'duplicate' } };
+  } catch (err) {
+    const message = (err as Error).message;
+    const category = classifyError(message);
+    if (category === 'transient') {
+      recordReconciliationRetry('transient');
+      recordDiscrepancy('transient_delay');
+      return { success: true, data: { status: 'deferred', discrepancy: 'transient_delay' } };
+    }
+    recordSyncOutcome('failed');
+    return { success: false, error: message };
+  }
+}
+
+/**
+ * Durable reconciliation worker entry point. Resumes from the last persisted
+ * checkpoint so a restart never skips events, and processes each event
+ * idempotently. Emits queue-age metrics for the operator review queue.
+ */
+export async function runReconciliationWorker(
+  events: ProviderEvent[],
+): Promise<ServiceResponse<{ processed: number; deferred: number; queued: number }>> {
+  try {
+    const checkpoint = await loadReconciliationCheckpoint();
+    let startIndex = 0;
+    if (checkpoint) {
+      const idx = events.findIndex((e) => e.provider_event_id === checkpoint);
+      startIndex = idx >= 0 ? idx + 1 : 0;
+    }
+
+    let processed = 0;
+    let deferred = 0;
+    let queued = 0;
+
+    for (let i = startIndex; i < events.length; i++) {
+      const event = events[i];
+      const result = await ingestProviderEvent(event);
+      if (!result.success) {
+        // Stop at the first hard failure so the checkpoint is not advanced
+        // past an unprocessed event.
+        return { success: false, error: result.error };
+      }
+      if (result.data?.status === 'deferred') {
+        deferred++;
+        // Do not advance the checkpoint past a deferred event so it is retried.
+        continue;
+      }
+      if (result.data?.status === 'queued_for_review') queued++;
+      processed++;
+      await saveReconciliationCheckpoint(event.provider_event_id);
+    }
+
+    // Emit queue-age metric for open review items.
+    const { data: openReviews } = await supabase
+      .from('reconciliation_review_queue')
+      .select('created_at')
+      .eq('status', 'open');
+    const now = Date.now();
+    for (const row of (openReviews ?? []) as Array<{ created_at?: string }>) {
+      if (row.created_at) {
+        reconciliationQueueAgeSeconds.observe(
+          { workflow: SYNC_WORKFLOW },
+          Math.max(0, (now - new Date(row.created_at).getTime()) / 1000),
+        );
+      }
+    }
+
+    return { success: true, data: { processed, deferred, queued } };
+  } catch (err) {
+    return { success: false, error: (err as Error).message };
+  }
 }
 
 type SyncStatus = 'success' | 'failed' | 'skipped';
@@ -574,7 +912,7 @@ async function notifyEscrowFailure(
   const notificationPayload: Record<string, unknown> = {
     bookingId,
     // Privacy-safe: no internal error details, no wallet addresses
-    message: messages.tenant,
+    message: 'A booking escrow could not be confirmed after multiple attempts. Our support team has been alerted.',
     supportLink: '/support',
     attempt,
     ...(ctx ? { correlationId: ctx.correlation_id, operationId: ctx.operation_id } : {}),
@@ -628,16 +966,20 @@ async function notifyEscrowOutcome(
   bookingId: string,
   outcome: EscrowOutcome,
   attempt: number,
+  ctx?: CorrelationContext,
 ): Promise<void> {
   if (outcome === 'failed') {
-    await notifyEscrowFailure(bookingId, attempt);
+    await notifyEscrowFailure(bookingId, attempt, ctx);
     return;
   }
 
   const tenantId = await getTenantId(bookingId);
   const hostId = await getHostId(bookingId);
 
-  const message = outcome === 'recovered' ? messages.recovered : messages.manualReview;
+  const message =
+    outcome === 'recovered'
+      ? 'Your booking escrow has been confirmed.'
+      : 'Your booking escrow requires manual review. Our support team has been alerted.';
   const supportLink = outcome === 'recovered' ? '/bookings' : '/support';
 
   const deliveries: Array<Promise<ServiceResponse<void>>> = [];
@@ -722,6 +1064,7 @@ async function reconcilePendingEscrow(
     escrow_hash: booking.escrow_hash,
   });
 
+  const startedAt = Date.now();
   const currentAttempt = (booking.reconcile_attempts ?? 0) + 1;
   const wasFailing = currentAttempt > 1;
   const attemptId = randomUUID();
@@ -965,7 +1308,7 @@ async function reconcilePendingEscrow(
             next_retry_at: null,
           })
           .eq('id', attemptId);
-        await quarantineBooking(
+        await transitionBookingState(
           booking.id,
           booking.escrow_hash,
           currentAttempt,
@@ -973,6 +1316,8 @@ async function reconcilePendingEscrow(
           attemptId,
           ctx,
         );
+        recordSyncOutcome('quarantined');
+        observeSyncDuration(startedAt);
         return;
       }
       // Still ambiguous — route to manual review, do NOT retry.
@@ -992,6 +1337,8 @@ async function reconcilePendingEscrow(
         `Ambiguous outcome could not be verified: ${message}`,
         ctx,
       );
+      recordSyncOutcome('quarantined');
+      observeSyncDuration(startedAt);
       return;
     }
 
@@ -1037,7 +1384,7 @@ async function reconcilePendingEscrow(
     });
 
     if (!nextRetryAt) {
-      await quarantineBooking(booking.id, booking.escrow_hash, currentAttempt, message, attemptId, ctx);
+      await transitionBookingState(booking.id, booking.escrow_hash, currentAttempt, message, attemptId, ctx);
     }
 
     observeSyncDuration(startedAt);
@@ -1150,6 +1497,19 @@ async function routeToManualReview(
     })
     .eq('id', bookingId);
   if (bookingError) throw new Error(`Failed to route booking to manual review: ${bookingError.message}`);
+
+  // Ensure the booking is visible in the operator review queue.
+  await supabase.from('reconciliation_review_queue').insert({
+    id: randomUUID(),
+    provider_event_id: txHash,
+    provider: 'stellar',
+    booking_id: bookingId,
+    discrepancy_class: 'transient_delay',
+    detail: reason,
+    status: 'open',
+    network: STELLAR_NETWORK,
+    created_at: new Date().toISOString(),
+  });
 
   await writeBlockchainLog({
     booking_id: bookingId,

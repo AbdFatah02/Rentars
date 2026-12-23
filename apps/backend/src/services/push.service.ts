@@ -7,6 +7,15 @@ import { createHmac, createSign, randomBytes } from 'node:crypto';
 import { supabase } from '../config/supabase.js';
 import type { ServiceResponse } from './index.js';
 import type { NotificationType } from './notification.service.js';
+import {
+  classifyProviderError,
+  createDeliveryAttempt,
+  markDeliveryAttemptFailed,
+  markDeliveryAttemptSucceeded,
+  scheduleDeliveryRetry,
+  deadLetterDeliveryAttempt,
+  type DeliveryClassification,
+} from './delivery-attempt.service.js';
 
 export interface PushSubscriptionKeys {
   p256dh: string;
@@ -37,10 +46,35 @@ export interface PushPayload {
 
 const VAPID_TOKEN_EXPIRATION_HOURS = 12;
 
+/**
+ * HTTP status codes returned by push providers that mean the subscription is
+ * permanently invalid and must never be retried. 404/410 are the canonical
+ * "gone" responses; 400/401/403 indicate malformed or rejected credentials.
+ */
+const TERMINAL_PUSH_STATUSES = new Set([400, 401, 403, 404, 410]);
+
+export function isTerminalPushStatus(status: number): boolean {
+  return TERMINAL_PUSH_STATUSES.has(status);
+}
+
+/**
+ * Redact a push endpoint so it can be safely written to logs. Endpoints embed
+ * a provider-issued capability token in the path, so only the origin is kept.
+ */
+export function redactPushEndpoint(endpoint: string): string {
+  try {
+    return `${new URL(endpoint).origin}/…`;
+  } catch {
+    return '[invalid-endpoint]';
+  }
+}
+
 export async function savePushSubscription(
   userId: string,
   subscription: PushSubscription
 ): Promise<ServiceResponse<StoredPushSubscription>> {
+  const endpoint = subscription.endpoint.trim();
+
   // A browser push endpoint can only ever belong to one account at a time.
   // If this endpoint is currently owned by a different user (e.g. a previous
   // login on this device/browser that never explicitly unsubscribed), drop
@@ -49,19 +83,21 @@ export async function savePushSubscription(
   const { error: reassignError } = await supabase
     .from('push_subscriptions')
     .delete()
-    .eq('endpoint', subscription.endpoint)
+    .eq('endpoint', endpoint)
     .neq('user_id', userId);
 
   if (reassignError) return { success: false, error: reassignError.message };
 
   // Only persist the fields required to send a push — never store anything
-  // beyond endpoint + keys.
+  // beyond endpoint + keys. Upserting on the endpoint makes duplicate
+  // registration (e.g. repeated enable clicks or browser renewal) idempotent:
+  // the existing row is refreshed in place rather than duplicated.
   const { data, error } = await supabase
     .from('push_subscriptions')
     .upsert(
       {
         user_id: userId,
-        endpoint: subscription.endpoint,
+        endpoint,
         p256dh: subscription.keys.p256dh,
         auth: subscription.keys.auth,
       },
@@ -71,6 +107,34 @@ export async function savePushSubscription(
     .single();
 
   if (error) return { success: false, error: error.message };
+  return { success: true, data: data as StoredPushSubscription };
+}
+
+/**
+ * Renew/refresh an existing subscription's keys. Browsers may rotate the
+ * p256dh/auth keys for the same endpoint; this updates them in place while
+ * preserving ownership. Returns the refreshed row, or a failure if the
+ * endpoint is not registered for the user.
+ */
+export async function refreshPushSubscription(
+  userId: string,
+  subscription: PushSubscription
+): Promise<ServiceResponse<StoredPushSubscription>> {
+  const endpoint = subscription.endpoint.trim();
+
+  const { data, error } = await supabase
+    .from('push_subscriptions')
+    .update({
+      p256dh: subscription.keys.p256dh,
+      auth: subscription.keys.auth,
+    })
+    .eq('user_id', userId)
+    .eq('endpoint', endpoint)
+    .select()
+    .maybeSingle();
+
+  if (error) return { success: false, error: error.message };
+  if (!data) return { success: false, error: 'Subscription not found for user' };
   return { success: true, data: data as StoredPushSubscription };
 }
 
@@ -86,6 +150,17 @@ export async function removeAllPushSubscriptionsForUser(
 
   if (error) return { success: false, error: error.message };
   return { success: true };
+}
+
+/**
+ * Logout / account-deletion hook: detaches all push subscriptions for the
+ * user so the device stops receiving notifications for that account. Safe to
+ * call even when the user has no subscriptions.
+ */
+export async function detachPushSubscriptionsOnLogout(
+  userId: string
+): Promise<ServiceResponse<void>> {
+  return removeAllPushSubscriptionsForUser(userId);
 }
 
 export async function getUserPushSubscriptions(
@@ -167,10 +242,31 @@ async function checkPushPreferences(
   return true;
 }
 
+/**
+ * Classify a Web Push provider response. 410/404 mean the subscription is
+ * permanently gone; 429 and 5xx (plus network errors/timeouts) are transient.
+ */
+export function classifyPushResponse(status: number): DeliveryClassification {
+  if (status === 410 || status === 404) return 'permanent';
+  if (status === 429 || status >= 500) return 'transient';
+  if (status >= 400) return 'permanent';
+  return 'success';
+}
+
+function maskEndpoint(endpoint: string): string {
+  try {
+    const url = new URL(endpoint);
+    return `${url.protocol}//${url.host}/…`;
+  } catch {
+    return '[invalid-endpoint]';
+  }
+}
+
 export async function sendPushToUser(
   userId: string,
   payload: PushPayload,
-  notificationType?: NotificationType
+  notificationType?: NotificationType,
+  dedupeKey?: string
 ): Promise<ServiceResponse<number>> {
   const hasPreference = await checkPushPreferences(userId, notificationType);
   if (!hasPreference) {
@@ -197,8 +293,28 @@ export async function sendPushToUser(
   let sent = 0;
 
   for (const sub of subscriptions) {
+    const attemptKey = dedupeKey ? `${dedupeKey}:push:${sub.id}` : undefined;
+    const attempt = await createDeliveryAttempt({
+      channel: 'push',
+      userId,
+      recipient: maskEndpoint(sub.endpoint),
+      dedupeKey: attemptKey,
+      payload: { title: payload.title, url: payload.url },
+    });
+
+    if (!attempt.success) {
+      console.error(`[PushService] Could not record delivery attempt: ${attempt.error}`);
+      continue;
+    }
+
+    // A duplicate attempt (already delivered or in-flight) must not resend.
+    if (attempt.data?.skipped) continue;
+
     const authorization = buildVapidToken(sub.endpoint);
-    if (!authorization) continue;
+    if (!authorization) {
+      await deadLetterDeliveryAttempt(attempt.data.id, 'vapid_token_failed');
+      continue;
+    }
 
     try {
       const res = await fetch(sub.endpoint, {
@@ -211,13 +327,25 @@ export async function sendPushToUser(
         body,
       });
 
-      if (res.status === 410 || res.status === 404) {
+      if (isTerminalPushStatus(res.status)) {
+        // Permanent provider rejection — delete so retries stop.
         await removePushSubscription(userId, sub.endpoint);
+        console.warn(
+          `[PushService] Removed invalid subscription (${res.status}) for user ${userId} at ${redactPushEndpoint(sub.endpoint)}`
+        );
       } else if (res.ok) {
         sent++;
+      } else {
+        console.warn(
+          `[PushService] Transient push failure (${res.status}) for user ${userId} at ${redactPushEndpoint(sub.endpoint)}`
+        );
       }
     } catch (err) {
-      console.error(`[PushService] Failed to send push to ${sub.endpoint}:`, err);
+      // Never log the raw endpoint or keys — only the redacted origin.
+      const message = err instanceof Error ? err.message : 'unknown error';
+      console.error(
+        `[PushService] Failed to send push to ${redactPushEndpoint(sub.endpoint)}: ${message}`
+      );
     }
   }
 

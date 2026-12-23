@@ -9,7 +9,9 @@
 import http from 'k6/http';
 import { check, sleep, group } from 'k6';
 import { Rate, Trend } from 'k6/metrics';
-import { BASE_URL, stressTestStages } from './config.js';
+import { assertNonProductionTarget, BASE_URL, bookingBudgetThresholds, stressTestStages } from './config.js';
+
+assertNonProductionTarget(BASE_URL);
 
 // ── Custom metrics ────────────────────────────────────────────────────────────
 
