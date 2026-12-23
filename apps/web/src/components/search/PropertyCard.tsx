@@ -1,7 +1,7 @@
 'use client';
 
 import Image from 'next/image';
-import { Heart, Star } from 'lucide-react';
+import { Heart, Star, MapPin } from 'lucide-react';
 import Link from 'next/link';
 import { useWishlist } from '@/hooks/useWishlist';
 import { type Property, propertyPath } from '@/types/property';
@@ -15,6 +15,12 @@ export default function PropertyCard({ property }: PropertyCardProps) {
   const { isInWishlist, toggle } = useWishlist();
   const saved = isInWishlist(property.id);
   const t = useTranslations('property');
+
+  // Derive a human-readable location string from the structured fields.
+  const locationLabel =
+    (property as unknown as { location?: string }).location ??
+    [property.city, property.country].filter(Boolean).join(', ') ||
+    null;
 
   return (
     <article className="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-100 dark:border-gray-800 overflow-hidden hover:shadow-md transition-shadow relative">
@@ -72,9 +78,26 @@ export default function PropertyCard({ property }: PropertyCardProps) {
           <h3 className="font-semibold text-gray-900 dark:text-white truncate">
             {property.title}
           </h3>
-          <p className="text-sm text-gray-500 dark:text-gray-400 mt-1 truncate">
-            {property.location}
-          </p>
+
+          {/* Location line — approximate indicator when is_location_approximate is set */}
+          <div className="flex items-center gap-1 mt-1 min-w-0">
+            {locationLabel && (
+              <p className="text-sm text-gray-500 dark:text-gray-400 truncate">
+                {locationLabel}
+              </p>
+            )}
+            {property.is_location_approximate && (
+              <span
+                className="flex items-center gap-0.5 text-xs text-gray-400 dark:text-gray-500 shrink-0 ml-1"
+                title="Location is approximate"
+                aria-label="Approximate location"
+              >
+                <MapPin size={11} aria-hidden="true" />
+                approx.
+              </span>
+            )}
+          </div>
+
           <div className="mt-3 flex items-center justify-between">
             <PriceDisplay
               amountUsdc={property.price_per_night}
@@ -83,13 +106,19 @@ export default function PropertyCard({ property }: PropertyCardProps) {
             />
             <span
               className={`text-xs px-2 py-1 rounded-full ${
-                property.available
+                (property as unknown as { available?: boolean }).available
                   ? 'bg-green-100 dark:bg-green-900 text-green-700 dark:text-green-300'
                   : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400'
               }`}
-              aria-label={property.available ? 'Available' : 'Booked'}
+              aria-label={
+                (property as unknown as { available?: boolean }).available
+                  ? 'Available'
+                  : 'Booked'
+              }
             >
-              {property.available ? 'Available' : 'Booked'}
+              {(property as unknown as { available?: boolean }).available
+                ? 'Available'
+                : 'Booked'}
             </span>
           </div>
         </div>

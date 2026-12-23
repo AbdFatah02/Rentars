@@ -2,6 +2,7 @@ import { supabase } from '@/config/supabase.js';
 import type { ServiceResponse } from './index.js';
 import { RESERVING_BOOKING_STATUSES } from '@/utils/bookingStatus.js';
 import { toDay } from '@/utils/availabilityRange.js';
+import { isPendingHoldExpired } from './calendarIntervals.service.js';
 
 export interface AvailabilityRange {
   id: string;
