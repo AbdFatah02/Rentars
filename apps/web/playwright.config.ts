@@ -81,6 +81,18 @@ export default defineConfig({
         viewport: { width: 1440, height: 900 },
       },
     },
+    ...(fullMatrix
+      ? [
+          {
+            name: 'firefox-desktop',
+            use: { ...devices['Desktop Firefox'] },
+          },
+          {
+            name: 'webkit-desktop',
+            use: { ...devices['Desktop Safari'] },
+          },
+        ]
+      : []),
   ],
   webServer: {
     command: process.env.CI ? 'yarn start' : 'yarn dev',

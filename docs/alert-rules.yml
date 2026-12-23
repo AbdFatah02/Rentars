@@ -68,8 +68,8 @@ groups:
             The API health probe success rate is consuming error budget at ≥ 14×
             the allowed pace over the last 1 h. At this rate the full 28-day budget
             is exhausted in approximately 2 h. Investigate immediately.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#2-journey-j1--availability-platform-uptime"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#2-journey-j1--availability-platform-uptime"
           tested_on: ""   # fill in after staging test
 
       # Medium burn: 6× over 6 h — exhausts 100% in ≈ 4.5 h.
@@ -95,8 +95,8 @@ groups:
             Availability is consuming error budget at ≥ 6× the allowed pace over
             6 h. Full budget exhaustion in ≈ 4.5 h if rate continues. Page and
             investigate.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#2-journey-j1--availability-platform-uptime"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#2-journey-j1--availability-platform-uptime"
           tested_on: ""
 
       # Slow burn: 1× over 3 d — on pace to exhaust budget by end of window.
@@ -123,8 +123,8 @@ groups:
             Availability is consuming error budget at ≥ 1× the allowed rate over 3 d.
             No immediate action required but a ticket should be created before the
             budget drops below 50%. Review recent deploys and dependency health.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#2-journey-j1--availability-platform-uptime"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#2-journey-j1--availability-platform-uptime"
           tested_on: ""
 
       # Health check deep failure — database or Redis returning not-ok.
@@ -144,7 +144,7 @@ groups:
           description: >
             All health probes are failing. API is unreachable or the database/Redis
             dependency check is reporting an error. This is a P1 or P0 event.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#1-api-outage--service-down"
           tested_on: ""
 
 
@@ -180,8 +180,8 @@ groups:
           description: >
             Search routes are returning 5xx at a rate that consumes the full
             28-day error budget in ≈ 2 h. Page Backend On-Call immediately.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#3-journey-j2--property-search"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#3-journey-j2--property-search"
           tested_on: ""
 
       # Availability slow burn: 1× over 3 d → ticket.
@@ -206,7 +206,7 @@ groups:
           description: >
             Search availability is consuming error budget at ≥ 1× the allowed
             rate over 3 d. Investigate before budget drops to Yellow state.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
           tested_on: ""
 
       # Latency critical: p99 > 2 s sustained for 5 min.
@@ -231,7 +231,7 @@ groups:
             minutes. SLO target is p99 ≤ 500 ms for 95% of requests. At 2 s the
             user experience is unacceptable. Check DB query plans, Redis cache
             hit rate, and concurrent connection pool usage.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
           tested_on: ""
 
       # Latency warning: p99 > 500 ms sustained for 30 min → ticket.
@@ -256,7 +256,7 @@ groups:
             Search p99 has exceeded the 500 ms SLO threshold for 30 min. No
             immediate page but a ticket is required. Common causes: missing
             index, cold cache, or increased data volume.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
           tested_on: ""
 
       # Cache health: hit rate below 50% for 15 min → info.
@@ -280,7 +280,7 @@ groups:
             the last 15 min. This can precede a latency degradation. Check Redis
             memory usage and eviction policy. No page required; investigate during
             business hours.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
           tested_on: ""
 
 
@@ -321,8 +321,8 @@ groups:
             28-day error budget in ≈ 2 h. Page Backend On-Call and concurrently
             notify Finance Owner. 409 (conflict) and 429 (rate-limit) are
             excluded from this calculation.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#4-journey-j3--booking-creation"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#4-journey-j3--booking-creation"
           tested_on: ""
 
       # Availability slow burn: 1× over 3 d → ticket.
@@ -344,7 +344,7 @@ groups:
           slack_channel: "#ops-alerts"
         annotations:
           summary: "J3 Booking: availability slow burn — create ticket"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
           tested_on: ""
 
       # Latency critical: p99 > 5 s sustained for 5 min.
@@ -369,7 +369,7 @@ groups:
             SLO target is ≤ 3 000 ms for 95% of requests. At 5 s the escrow
             call is likely timing out. Check Stellar RPC and Trustless Work API
             response times.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
           tested_on: ""
 
       # Latency warning: p99 > 3 s sustained for 30 min → ticket.
@@ -390,7 +390,7 @@ groups:
           slack_channel: "#ops-alerts"
         annotations:
           summary: "J3 Booking: p99 latency > 3 s for 30 min — create ticket"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
           tested_on: ""
 
       # Escrow creation failure spike — fires immediately (for: 0m).
@@ -411,7 +411,7 @@ groups:
             Bookings are being created without escrows, leaving them in an
             indeterminate payment state. Page Finance Owner AND Backend On-Call.
             Check Trustless Work API status and Stellar account XLM balance.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
           tested_on: ""
 
       # Double-booking detection (P0 — pages Incident Commander).
@@ -438,8 +438,8 @@ groups:
             or data-integrity violation. Page Incident Commander immediately.
             Verify by querying bookings for overlapping confirmed date ranges.
             All new booking creation should be paused until confirmed safe.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#4-journey-j3--booking-creation"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#4-journey-j3--booking-creation"
           tested_on: ""
 
 
@@ -472,8 +472,8 @@ groups:
             in the last 5 minutes. Financial records may be in an inconsistent
             state. Page Finance Owner and check Trustless Work API and Stellar
             network status. Run the reconciliation job manually after the incident.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#5-journey-j4--payment-reconciliation-escrow"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#5-journey-j4--payment-reconciliation-escrow"
           tested_on: ""
 
       # Payment failure spike.
@@ -492,7 +492,7 @@ groups:
             covers all payment state machine transitions. Page Finance Owner.
             Check the payment.service.ts state machine logs and Supabase for
             bookings in unexpected states.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
           tested_on: ""
 
       # Reconciliation fast burn: 14× over 1 h.
@@ -515,7 +515,7 @@ groups:
           pagerduty_policy: rentars-finance
         annotations:
           summary: "J4 Reconciliation: fast burn ≥ 14× (SLO 99.5%)"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
           tested_on: ""
 
       # Reconciliation slow burn: 1× over 3 d → ticket.
@@ -534,7 +534,7 @@ groups:
           slack_channel: "#ops-alerts"
         annotations:
           summary: "J4 Reconciliation: slow burn — create ticket"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
           tested_on: ""
 
       # Orphaned escrow (P0) — this requires a DB-side check.
@@ -559,8 +559,8 @@ groups:
             a booking in an unrecoverable state without manual intervention.
             Page Finance Owner AND Incident Commander. Follow runbook §3
             reconciliation recovery steps immediately.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#5-journey-j4--payment-reconciliation-escrow"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#3-payment--escrow-failure"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#5-journey-j4--payment-reconciliation-escrow"
           implementation_risk: "Risk #6 in SLO.md §10.4 — counter not yet emitted"
           tested_on: ""
 
@@ -603,8 +603,8 @@ groups:
             is 98%. Notify Email/Comms Owner and check SMTP provider status.
             Note: this is a proxy metric — add notifications_sent_total counter
             to notification.service.ts to get a direct signal (SLO.md §10.4 risk #1).
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#2-high-error-rate-5xx-spike"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#6-journey-j5--notification-delivery"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#2-high-error-rate-5xx-spike"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#6-journey-j5--notification-delivery"
           implementation_risk: "Proxy metric — see SLO.md §10.4 risk #1"
           tested_on: ""
 
@@ -624,7 +624,7 @@ groups:
           slack_channel: "#ops-alerts"
         annotations:
           summary: "J5 Notifications: email delivery slow burn ≥ 6× — create ticket"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#2-high-error-rate-5xx-spike"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#2-high-error-rate-5xx-spike"
           implementation_risk: "Proxy metric — see SLO.md §10.4 risk #1"
           tested_on: ""
 
@@ -659,8 +659,8 @@ groups:
             Escrow operations and sync will be failing. Page Backend On-Call AND
             Contracts Lead. Check Stellar network status at https://status.stellar.org
             and the configured STELLAR_RPC_URL reachability.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
-          slo_doc: "https://github.com/Mansa147/Rentars/blob/main/docs/SLO.md#7-journey-j6--blockchain-sync-lag"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          slo_doc: "https://github.com/Rentars/Rentars/blob/main/docs/SLO.md#7-journey-j6--blockchain-sync-lag"
           tested_on: ""
 
       # RPC fast burn: 14× over 1 h.
@@ -686,7 +686,7 @@ groups:
             Stellar RPC call reliability is consuming the error budget at ≥ 14×
             the allowed rate over 1 h. The full 28-day budget is exhausted in
             ≈ 2 h. Page Backend On-Call and Contracts Lead.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
           tested_on: ""
 
       # RPC slow burn: 1× over 3 d → ticket.
@@ -708,7 +708,7 @@ groups:
           slack_channel: "#ops-alerts"
         annotations:
           summary: "J6 Sync: RPC reliability slow burn — create ticket"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
           tested_on: ""
 
       # Booking sync staleness: no successful sync for > 10 min (600 s).
@@ -732,7 +732,7 @@ groups:
             booking sync for more than 10 minutes. Booking status may be stale
             on-chain. Page Backend On-Call. Check sync.service.ts logs and
             Stellar RPC connectivity.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
           implementation_risk: "Requires gauge emission in sync.service.ts — see SLO.md §10.4 risk #2"
           tested_on: ""
 
@@ -749,7 +749,7 @@ groups:
           slack_channel: "#ops-alerts"
         annotations:
           summary: "J6 Sync: booking sync lag > 2 min for 15 min — create ticket"
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
           implementation_risk: "Requires gauge emission in sync.service.ts — see SLO.md §10.4 risk #2"
           tested_on: ""
 
@@ -782,7 +782,7 @@ groups:
             Investigate for memory leaks, large in-memory operations, or
             insufficient container memory limit. Consider an emergency restart if
             heap reaches 95% before the root cause is identified.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#10-memory-or-cpu-exhaustion"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#10-memory-or-cpu-exhaustion"
           tested_on: ""
 
       # 5xx error rate > 1% of total requests over 5 min.
@@ -806,7 +806,7 @@ groups:
             5 minutes. This is the general error-rate alarm; check journey-specific
             alerts for more context. Identify the failing route(s) using the
             http_errors_total route label.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#2-high-error-rate-5xx-spike"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#2-high-error-rate-5xx-spike"
           tested_on: ""
 
       # 4xx error rate > 10% of total requests over 5 min (possible attack).
@@ -829,7 +829,7 @@ groups:
             More than 10% of requests are returning 4xx. This may indicate a
             rate-limit flood, credential stuffing, or a misconfigured client.
             Check the route label to identify the affected endpoint.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#7-rate-limit-flood-429-spike"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#7-rate-limit-flood-429-spike"
           tested_on: ""
 
       # Auth failure spike: > 50 failures in 5 min — possible credential stuffing.
@@ -850,7 +850,7 @@ groups:
             causes: credential stuffing attack, JWT secret rotation without
             rolling deploy, or Supabase auth outage. Check whether failures are
             concentrated on a single IP or spread across many.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#5-authentication-failures-401403-spike"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#5-authentication-failures-401403-spike"
           tested_on: ""
 
       # Overall p99 latency > 2 s for 5 min.
@@ -874,7 +874,7 @@ groups:
             indicator; check journey-specific latency alerts for the affected
             routes. Common causes: DB query regression, Redis miss, or Stellar
             RPC latency.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#8-high-latency--slow-requests"
           tested_on: ""
 
       # Client error boundary flood: > 20 client errors in 5 min.
@@ -895,7 +895,7 @@ groups:
             to POST /api/v1/client-errors. A common cause is a bad API response
             shape after a backend deploy. Check the 'context' field in client
             error reports to identify the failing UI component.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#9-frontend-error-boundary-flood"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#9-frontend-error-boundary-flood"
           tested_on: ""
 
       # Wallet approval errors > 5 in 5 min.
@@ -914,5 +914,5 @@ groups:
             More than 5 wallet approval errors per 5 min. This affects
             Stellar wallet auth and escrow signing. Check Stellar RPC
             connectivity and Freighter extension compatibility.
-          runbook: "https://github.com/Mansa147/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
+          runbook: "https://github.com/Rentars/Rentars/blob/main/apps/backend/RUNBOOKS.md#4-blockchain--stellar-rpc-connection-issues"
           tested_on: ""

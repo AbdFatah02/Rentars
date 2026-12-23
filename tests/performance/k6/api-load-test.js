@@ -11,7 +11,9 @@
 import http from 'k6/http';
 import { check, sleep, group } from 'k6';
 import { Rate, Trend, Counter } from 'k6/metrics';
-import { BASE_URL, globalThresholds, loadTestStages } from './config.js';
+import { assertNonProductionTarget, BASE_URL, globalThresholds, loadTestStages, searchBudgetThresholds } from './config.js';
+
+assertNonProductionTarget(BASE_URL);
 
 // ── Custom metrics ────────────────────────────────────────────────────────────
 
